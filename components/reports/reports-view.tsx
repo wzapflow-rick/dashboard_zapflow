@@ -7,17 +7,17 @@ import { Skeleton } from '@/components/ui/skeleton';
 import {
     DollarSign,
     TrendingUp,
-    TrendingDown,
     ShoppingBag,
     CreditCard,
     Truck,
     Calendar,
     Download,
-    ChevronDown,
     PieChart,
     BarChart3
 } from 'lucide-react';
 import { getSalesReport } from '@/app/actions/reports';
+import { makeReportCsv } from '@/lib/sales-report-csv';
+import { isReportDate, reportDateKey, shiftReportDate } from '@/lib/report-dates';
 import { ZapflowLineChart } from '@/components/charts/zapflow-line-chart';
 
 export interface MonthlyRow {
@@ -47,11 +47,12 @@ export interface ReportData {
     totalDescontos: number;
     totalTaxasEntrega: number;
     quantidadePedidos: number;
+    quantidadeConcluidos: number;
     mediaPorPedido: number;
     pedidoMaisCaro: { id: number; valor: number; cliente: string; data: string } | null;
     statusCounts: Record<string, number>;
     pagamentos: Record<string, number>;
-    entregas: Record<string, number>;
+    entregas: { delivery: number; retirada: number; mesa: number };
     vendasPorDia: Record<string, number>;
     topProdutos: { nome: string; qtd: number }[];
 }
@@ -59,10 +60,10 @@ export interface ReportData {
 const formatCurrency = (value: number | null | undefined) => `R$ ${Number(value ?? 0).toFixed(2).replace('.', ',')}`;
 
 const quickRanges = [
-    { label: 'Hoje', days: 0 },
-    { label: 'Ontem', days: 1 },
-    { label: 'Últimos 7 dias', days: 7 },
-    { label: 'Últimos 30 dias', days: 30 },
+    { label: 'Hoje', length: 1, offset: 0 },
+    { label: 'Ontem', length: 1, offset: 1 },
+    { label: 'Últimos 7 dias', length: 7, offset: 0 },
+    { label: 'Últimos 30 dias', length: 30, offset: 0 },
 ];
 
 export function ReportsView({ initialRange, initialReport, monthlyData }: ReportsViewProps) {
@@ -80,53 +81,29 @@ export function ReportsView({ initialRange, initialReport, monthlyData }: Report
 function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'initialReport'>) {
     const [dateRange, setDateRange] = useState(initialRange);
 
-    const { data: report, isLoading, isValidating } = useSWR(reportKey(dateRange), fetchReport, {
-        keepPreviousData: true,
+    const validRange = isReportDate(dateRange.start) && isReportDate(dateRange.end) && dateRange.start <= dateRange.end;
+    const { data: report, error, isLoading, isValidating } = useSWR(validRange ? reportKey(dateRange) : null, fetchReport, {
+        keepPreviousData: false,
         revalidateOnFocus: false,
         onError: (err) => console.error('Erro ao carregar relatório:', err),
     });
     const loading = isLoading && !report;
 
-    const handleQuickRange = (days: number) => {
-        const end = new Date();
-        const start = new Date();
-        start.setDate(start.getDate() - days);
-        setDateRange({
-            start: start.toISOString().split('T')[0],
-            end: end.toISOString().split('T')[0]
-        });
+    const handleQuickRange = (range: typeof quickRanges[number]) => {
+        const end = shiftReportDate(reportDateKey(), -range.offset);
+        setDateRange({ start: shiftReportDate(end, 1 - range.length), end });
     };
 
     const handleExport = () => {
-        if (!report) return;
-
-        // Export to CSV
-        const headers = ['Data', 'Produto', 'Quantidade', 'Valor Total', 'Forma Pagamento', 'Tipo Entrega'];
-        const rows = Object.entries(report.vendasPorDia).map(([data, valor]) => [data, '', '', valor, '', '']);
-
-        const csvContent = [
-            'RELATÓRIO DE VENDAS',
-            `Período: ${report.periodo.inicio} até ${report.periodo.fim}`,
-            '',
-            'RESUMO',
-            `Faturamento Total,R$ ${Number(report.totalVendas ?? 0).toFixed(2).replace('.', ',')}`,
-            `Pedidos,${report.quantidadePedidos}`,
-            `Média por Pedido,R$ ${Number(report.mediaPorPedido ?? 0).toFixed(2).replace('.', ',')}`,
-            `Descontos,R$ ${Number(report.totalDescontos ?? 0).toFixed(2).replace('.', ',')}`,
-            `Taxas de Entrega,R$ ${Number(report.totalTaxasEntrega ?? 0).toFixed(2).replace('.', ',')}`,
-            '',
-            'TOP PRODUTOS',
-            ...report.topProdutos.map(p => `${p.nome},${p.qtd}`),
-            '',
-            'FORMA DE PAGAMENTO',
-            ...Object.entries(report.pagamentos).map(([forma, valor]) => `${forma},R$ ${Number(valor ?? 0).toFixed(2).replace('.', ',')}`),
-        ].join('\n');
-
-        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        if (!validRange || error || !report || isValidating) return;
+        const csvContent = makeReportCsv(report);
+        const blob = new Blob(['\uFEFF', csvContent], { type: 'text/csv;charset=utf-8;' });
         const link = document.createElement('a');
-        link.href = URL.createObjectURL(blob);
+        const url = URL.createObjectURL(blob);
+        link.href = url;
         link.download = `relatorio_vendas_${report.periodo.inicio}_ate_${report.periodo.fim}.csv`;
         link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
     };
 
     const monthlyChartData = monthlyData.map((month) => ({
@@ -140,11 +117,11 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
             <div className="flex items-center justify-between">
                 <div>
                     <h1 className="text-2xl font-black text-slate-900 dark:text-zinc-200">Relatórios</h1>
-                    <p className="text-slate-500 dark:text-slate-400 mt-1">Análise de vendas e desempenho</p>
+                    <p className="text-slate-500 dark:text-slate-400 mt-1">Vendas por data do pedido (horário de Brasília)</p>
                 </div>
                 <button
                     onClick={handleExport}
-                    disabled={!report}
+                    disabled={!validRange || Boolean(error) || !report || isValidating}
                     className="flex items-center gap-2 px-4 py-2 bg-primary text-white rounded-xl font-bold hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                     <Download className="size-4" />
@@ -159,7 +136,7 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                         {quickRanges.map((range) => (
                             <button
                                 key={range.label}
-                                onClick={() => handleQuickRange(range.days)}
+                                onClick={() => handleQuickRange(range)}
                                 className="px-3 py-1.5 text-sm font-medium rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 transition-colors"
                             >
                                 {range.label}
@@ -169,6 +146,7 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                     <div className="flex items-center gap-2 ml-auto">
                         <input
                             type="date"
+                            aria-label="Data inicial"
                             value={dateRange.start}
                             onChange={(e) => setDateRange({ ...dateRange, start: e.target.value })}
                             className="px-3 py-1.5 border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-200 rounded-lg text-sm"
@@ -176,6 +154,7 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                         <span className="text-slate-400 dark:text-slate-500">até</span>
                         <input
                             type="date"
+                            aria-label="Data final"
                             value={dateRange.end}
                             onChange={(e) => setDateRange({ ...dateRange, end: e.target.value })}
                             className="px-3 py-1.5 border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-200 rounded-lg text-sm"
@@ -184,7 +163,11 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                 </div>
             </div>
 
-            {loading ? (
+            {!validRange || error ? (
+                <p role="alert" className="text-sm text-slate-600 dark:text-slate-400">
+                    {!validRange ? 'Escolha um período válido, com início igual ou anterior ao fim.' : 'Não foi possível carregar o relatório deste período.'}
+                </p>
+            ) : loading ? (
                 <div className="space-y-4" aria-busy="true" aria-label="Carregando relatório">
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                         {Array.from({ length: 4 }, (_, i) => (
@@ -207,7 +190,7 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                                 <span className="text-sm font-medium">Faturamento</span>
                             </div>
                             <p className="text-2xl font-black text-green-600 dark:text-green-400">{formatCurrency(report.totalVendas)}</p>
-                            <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">{report.quantidadePedidos} pedidos</p>
+                            <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">{report.quantidadeConcluidos} {report.quantidadeConcluidos === 1 ? 'pedido concluído' : 'pedidos concluídos'}</p>
                         </div>
 
                         <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800/60 p-4">
@@ -216,7 +199,7 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                                 <span className="text-sm font-medium">Média/Pedido</span>
                             </div>
                             <p className="text-2xl font-black text-violet-600 dark:text-violet-400">{formatCurrency(report.mediaPorPedido)}</p>
-                            <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">por pedido</p>
+                            <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">por pedido concluído</p>
                         </div>
 
                         <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800/60 p-4">
@@ -265,7 +248,7 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                         <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800/60 p-4">
                             <h3 className="font-bold text-slate-900 dark:text-zinc-200 mb-4 flex items-center gap-2">
                                 <CreditCard className="size-5 text-primary" />
-                                Forma de Pagamento
+                                Pagamentos de Pedidos Concluídos
                             </h3>
                             <div className="space-y-3">
                                 {Object.entries(report.pagamentos).map(([forma, valor]) => (
@@ -290,7 +273,7 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                         <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800/60 p-4">
                             <h3 className="font-bold text-slate-900 dark:text-zinc-200 mb-4 flex items-center gap-2">
                                 <Truck className="size-5 text-primary" />
-                                Tipo de Entrega
+                                Modalidade dos Pedidos
                             </h3>
                             <div className="space-y-4">
                                 <div className="flex items-center justify-between">
@@ -307,15 +290,20 @@ function ReportsContent({ initialRange, monthlyData }: Omit<ReportsViewProps, 'i
                                     </div>
                                     <span className="font-bold text-purple-600 dark:text-purple-400">{report.entregas.retirada}</span>
                                 </div>
+                                <div className="flex items-center justify-between">
+                                    <span className="font-medium text-slate-900 dark:text-zinc-200">Mesa</span>
+                                    <span className="font-bold text-slate-700 dark:text-slate-300">{report.entregas.mesa}</span>
+                                </div>
                             </div>
                         </div>
 
-                        {/* Status dos Pedidos */}
+                        {/* Todos os pedidos, inclusive não concluídos */}
                         <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800/60 p-4">
                             <h3 className="font-bold text-slate-900 dark:text-zinc-200 mb-4 flex items-center gap-2">
                                 <PieChart className="size-5 text-primary" />
                                 Status dos Pedidos
                             </h3>
+                            <p className="text-xs text-slate-500 mb-2">{report.quantidadePedidos} pedidos no período</p>
                             <div className="space-y-2">
                                 {Object.entries(report.statusCounts).map(([status, count]) => (
                                     <div key={status} className="flex items-center justify-between text-sm">

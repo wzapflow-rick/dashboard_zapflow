@@ -1,0 +1,15 @@
+BEGIN;
+
+ALTER TABLE empresas
+  ADD COLUMN IF NOT EXISTS versao_senha INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS recuperacao_senha (
+  empresa_id INTEGER PRIMARY KEY REFERENCES empresas(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  versao_senha INTEGER NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  solicitado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expira_em TIMESTAMPTZ NOT NULL
+);
+
+COMMIT;

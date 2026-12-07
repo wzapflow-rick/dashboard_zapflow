@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
-import { getMeEdge } from './lib/session-edge'
+import { resolveDashboardSession } from './lib/dashboard-session'
+import { canAccessDashboardInsights, isDashboardInsightsPath } from './lib/insights-access'
 
 const protectedRoutes = ['/dashboard']
 const authRoutes = ['/login', '/signup', '/register']
@@ -22,13 +23,23 @@ export async function middleware(req: NextRequest) {
         return NextResponse.next()
     }
     
-    const isProtectedRoute = protectedRoutes.some(route => path.startsWith(route))
-    const isAuthRoute = authRoutes.some(route => path.startsWith(route)) || path === '/'
+    const isProtectedRoute = protectedRoutes.some(route => path === route || path.startsWith(`${route}/`))
+    const isAuthRoute = authRoutes.some(route => path === route || path.startsWith(`${route}/`)) || path === '/'
+    const isOnboarding = path === '/onboarding' || path.startsWith('/onboarding/')
+    if (!isProtectedRoute && !isAuthRoute && !isOnboarding) return NextResponse.next()
 
-    const session = await getMeEdge()
+    let session: Awaited<ReturnType<typeof resolveDashboardSession>>
+    try {
+        session = await resolveDashboardSession(req.cookies.get('session')?.value)
+    } catch {
+        if (!isProtectedRoute && !isOnboarding) return NextResponse.next()
+        return new NextResponse('Não foi possível verificar a sessão. Tente novamente em instantes.', {
+            status: 503, headers: { 'Cache-Control': 'no-store' },
+        })
+    }
 
     // 1. Se não logado e tentar acessar rota protegida -> login
-    if (isProtectedRoute && !session) {
+    if ((isProtectedRoute || isOnboarding) && !session) {
         const loginUrl = new URL('/login', req.nextUrl)
         loginUrl.searchParams.set('from', path)
         return NextResponse.redirect(loginUrl)
@@ -64,8 +75,14 @@ export async function middleware(req: NextRequest) {
     // marcou a empresa (o JWT da sessao pode estar desatualizado). Por isso nao fazemos
     // mais o redirect aqui — a fonte unica de verdade e o layout.
 
+    // Inteligência usa a mesma política do menu e das consultas do servidor.
+    if (isDashboardInsightsPath(path)) {
+        if (session?.empresaId && canAccessDashboardInsights(session.role)) return NextResponse.next()
+        return NextResponse.redirect(new URL('/dashboard/expedition', req.nextUrl))
+    }
+
     // 5. Controle de permissões por Role
-    if (session && session.role !== 'admin') {
+    if (isProtectedRoute && session && session.role !== 'admin') {
         const allowed = roleRoutes[session.role as keyof typeof roleRoutes] || []
         
         // Verifica se a rota atual é restrita a admin
@@ -76,7 +93,8 @@ export async function middleware(req: NextRequest) {
         }
 
         // Verifica se a rota está na lista de permissões do role
-        const isAllowedRoute = allowed.some(route => path.startsWith(route));
+        const isAllowedRoute = allowed.some(route => path === route || path === `${route}/`
+            || (route !== '/dashboard' && path.startsWith(`${route}/`)));
         const isDashboardHome = path === '/dashboard' || path === '/dashboard/';
         
         // Se for cozinheiro ou atendente e tentar acessar a home do dashboard, manda direto pra expedição
@@ -95,5 +113,6 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
+    runtime: 'nodejs',
     matcher: ['/((?!api|_next/static|_next/image|.*\\.png$).*)'],
 }

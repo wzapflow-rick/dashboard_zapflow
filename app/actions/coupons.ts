@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache';
 import { getMe, requireAdmin } from '@/lib/session-server';
 import { CouponSchema } from '@/lib/validations';
 import { logAction } from '@/lib/audit';
+import { CheckoutCouponError, getCouponForSubtotal } from '@/lib/checkout-coupon';
 import { pg } from '@/lib/postgres';
 import { CUPONS_TABLE } from '@/lib/tables';
 
@@ -13,10 +14,10 @@ export interface Coupon {
     tipo: 'percentual' | 'valor_fixo';
     valor: number;
     valor_minimo_pedido: number;
-    limite_uso?: number;
+    limite_uso?: number | null;
     usos_atuais: number;
-    data_inicio?: string;
-    data_fim?: string;
+    data_inicio?: string | null;
+    data_fim?: string | null;
     ativo: boolean;
     empresa_id: number | string;
 }
@@ -26,12 +27,15 @@ export async function getCoupons(): Promise<Coupon[]> {
         const user = await getMe();
         if (!user?.empresaId) return [];
 
-        const data = await pg.list(CUPONS_TABLE, {
-            where: { empresa_id: user.empresaId },
-            sort: '-id',
-            limit: 1000,
-        });
-        return (data.list || []).map((c: any) => ({ ...c, id: c.id }));
+        // DATE representa um dia, não um instante no fuso horário do servidor.
+        const rows = await pg.raw<Coupon>(
+            `SELECT id, empresa_id, codigo, tipo, valor, valor_minimo_pedido, limite_uso, usos_atuais, ativo,
+                    to_char(data_inicio::date, 'YYYY-MM-DD') AS data_inicio,
+                    to_char(data_fim::date, 'YYYY-MM-DD') AS data_fim
+               FROM "${CUPONS_TABLE}" WHERE empresa_id = $1 ORDER BY id DESC LIMIT 1000`,
+            [user.empresaId],
+        );
+        return rows.map(c => ({ ...c, valor: Number(c.valor), valor_minimo_pedido: Number(c.valor_minimo_pedido) }));
     } catch (error) {
         console.error('getCoupons error:', error);
         return [];
@@ -56,23 +60,11 @@ export async function upsertCoupon(couponData: any) {
             throw new Error('Já existe um cupom com este código');
         }
 
-        const payload: any = {
+        const payload = {
             ...validated.data,
             empresa_id: user.empresaId,
+            limite_uso: validated.data.limite_uso ?? null,
         };
-
-        // Datas vazias ('') quebram colunas DATE no Postgres
-        // (invalid input syntax for type date: ""). Converte para null.
-        if (!payload.data_inicio || String(payload.data_inicio).trim() === '') {
-            payload.data_inicio = null;
-        }
-        if (!payload.data_fim || String(payload.data_fim).trim() === '') {
-            payload.data_fim = null;
-        }
-        // limite_uso vazio/indefinido tambem vira null (coluna INTEGER).
-        if (payload.limite_uso === undefined || payload.limite_uso === '' || payload.limite_uso === null) {
-            payload.limite_uso = null;
-        }
 
         let result;
         if (couponData.id || existingCoupon?.id) {
@@ -113,116 +105,11 @@ export async function deleteCoupon(id: number | string) {
 export async function validateCoupon(codigo: string, valorPedido: number) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
-
-        // Busca cupom ativo com o código
-        const allCoupons = await pg.list(CUPONS_TABLE, {
-            where: { empresa_id: user.empresaId, ativo: true },
-            limit: 1000,
-        });
-        
-        const cupom = (allCoupons.list || []).find((c: any) => 
-            c.codigo?.toUpperCase() === codigo.toUpperCase()
-        ) as any;
-
-        if (!cupom) {
-            return { valid: false, error: 'Cupom não encontrado' };
-        }
-
-        console.log('[Cupom DEBUG] Dados recebidos:', {
-            id: cupom.id, codigo: cupom.codigo, ativo: cupom.ativo,
-            data_inicio: cupom.data_inicio, data_fim: cupom.data_fim,
-            usos_atuais: cupom.usos_atuais, limite_uso: cupom.limite_uso
-        });
-
-        if (cupom.limite_uso && cupom.usos_atuais >= cupom.limite_uso) {
-            return { valid: false, error: 'Limite de uso do cupom atingido' };
-        }
-
-        const agora = new Date();
-
-        let dataFimValida = true;
-        let dataInicioValida = true;
-
-        if (cupom.data_fim && cupom.data_fim.trim() !== '') {
-            const parts = cupom.data_fim.split('T')[0].split('-');
-            if (parts.length === 3) {
-                const dataFimFimDia = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]), 23, 59, 59);
-                dataFimValida = dataFimFimDia > agora;
-            }
-        }
-
-        if (cupom.data_inicio && cupom.data_inicio.trim() !== '') {
-            const parts = cupom.data_inicio.split('T')[0].split('-');
-            if (parts.length === 3) {
-                const dataInicioInicioDia = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]), 0, 0, 0);
-                dataInicioValida = agora >= dataInicioInicioDia;
-            }
-        }
-
-        if (!dataFimValida) return { valid: false, error: 'Cupom expirado' };
-        if (!dataInicioValida) {
-            if (cupom.data_inicio) {
-                const parts = cupom.data_inicio.split('T')[0].split('-');
-                if (parts.length === 3) {
-                    const dia = String(parseInt(parts[2])).padStart(2, '0');
-                    const mes = String(parseInt(parts[1])).padStart(2, '0');
-                    const ano = parts[0];
-                    return { valid: false, error: `Cupom válido a partir de ${dia}/${mes}/${ano}` };
-                }
-            }
-            return { valid: false, error: 'Cupom ainda não está válido' };
-        }
-
-        if (cupom.valor_minimo_pedido && valorPedido < cupom.valor_minimo_pedido) {
-            return {
-                valid: false,
-                error: `Valor mínimo do pedido: R$ ${cupom.valor_minimo_pedido.toFixed(2).replace('.', ',')}`
-            };
-        }
-
-        let desconto = 0;
-        if (cupom.tipo === 'percentual') {
-            desconto = valorPedido * (cupom.valor / 100);
-        } else {
-            desconto = cupom.valor;
-        }
-
-        const maxDescontoPermitido = valorPedido - 100;
-        const descontoFinal = Math.min(desconto, maxDescontoPermitido);
-
-        return {
-            valid: true,
-            cupom: {
-                id: cupom.id,
-                codigo: cupom.codigo,
-                tipo: cupom.tipo,
-                valor: cupom.valor,
-                desconto: Math.max(descontoFinal, 0),
-            }
-        };
-    } catch (error: any) {
-        return { valid: false, error: 'Erro ao validar cupom' };
-    }
-}
-
-export async function incrementCouponUsage(couponId: number | string) {
-    try {
-        const cupom = await pg.findById(CUPONS_TABLE, couponId) as any;
-        const novosUsos = (cupom?.usos_atuais || 0) + 1;
-
-        const shouldDeactivate = cupom?.limite_uso && novosUsos >= cupom.limite_uso;
-
-        await pg.update(CUPONS_TABLE, {
-            id: couponId,
-            usos_atuais: novosUsos,
-            ativo: shouldDeactivate ? false : cupom?.ativo
-        });
-
-        return { success: true };
+        if (!user?.empresaId) return { valid: false, error: 'Não autorizado' };
+        const cupom = await getCouponForSubtotal(user.empresaId, codigo, valorPedido);
+        return { valid: true, cupom };
     } catch (error) {
-        console.error('incrementCouponUsage error:', error);
-        return { success: false };
+        return { valid: false, error: error instanceof CheckoutCouponError ? error.message : 'Erro ao validar cupom' };
     }
 }
 

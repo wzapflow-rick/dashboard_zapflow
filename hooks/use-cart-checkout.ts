@@ -8,7 +8,7 @@ import { toast } from 'sonner';
 export type CheckoutStep = 'cart' | 'customer' | 'payment' | 'success';
 
 interface Cupom {
-  id: number;
+  id: number | string;
   codigo: string;
   desconto: number;
   tipo: string;
@@ -60,7 +60,7 @@ export function useCartCheckout(empresaId?: number) {
         setCupom({
           id: result.cupom.id,
           codigo: result.cupom.codigo,
-          desconto: result.cupom.valor,
+          desconto: result.cupom.desconto,
           tipo: result.cupom.tipo
         });
         toast.success(`Cupom ${result.cupom.codigo} aplicado!`);

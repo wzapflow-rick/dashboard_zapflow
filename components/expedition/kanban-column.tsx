@@ -7,15 +7,17 @@ interface KanbanColumnProps {
     columnOrders: any[];
     onOpenPrintModal: (order: any) => void;
     onMoveOrder: (orderId: number, currentStatus: string) => void;
+    onDriverAssigned?: (orderId: number, driverId: number | null) => void;
     onRegisterCustomer: (order: any) => void;
     onOpenDetails: (order: any) => void;
+    onCheckPix?: (orderId: number) => Promise<void>;
     onCancelOrder?: (orderId: number) => void;
     onEditOrder?: (order: any) => void;
     selectedOrderId?: number | null;
     onSelectOrder?: (orderId: number | null) => void;
 }
 
-export function KanbanColumn({ col, columnOrders, onOpenPrintModal, onMoveOrder, onRegisterCustomer, onOpenDetails, onCancelOrder, onEditOrder, selectedOrderId, onSelectOrder }: KanbanColumnProps) {
+export function KanbanColumn({ col, columnOrders, onOpenPrintModal, onMoveOrder, onRegisterCustomer, onOpenDetails, onDriverAssigned, onCheckPix, onCancelOrder, onEditOrder, selectedOrderId, onSelectOrder }: KanbanColumnProps) {
     return (
         <section
             className="flex h-full min-h-0 w-80 min-w-80 shrink-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-slate-100/50 dark:border-zinc-800/60 dark:bg-zinc-800/50"
@@ -67,9 +69,11 @@ export function KanbanColumn({ col, columnOrders, onOpenPrintModal, onMoveOrder,
                         order={order}
                         columnId={col.id}
                         onOpenPrintModal={onOpenPrintModal}
-                        onMoveOrder={onMoveOrder as any}
+                        onMoveOrder={onMoveOrder}
+                        onDriverAssigned={onDriverAssigned}
                         onRegisterCustomer={onRegisterCustomer}
                         onOpenDetails={onOpenDetails}
+                        onCheckPix={onCheckPix}
                         onCancelOrder={onCancelOrder}
                         onEditOrder={onEditOrder}
                         isSelected={selectedOrderId === order.id}

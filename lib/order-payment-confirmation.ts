@@ -1,23 +1,40 @@
+import { PIX_CREATION_PENDING, PIX_RESERVATION_RELEASED, PIX_RESERVATION_RENEWING } from '@/lib/pix-reservation-state';
 import { pg } from '@/lib/postgres';
 import { notifyNewOrder } from '@/lib/push';
+import { SCHEDULE_IS_DUE } from '@/lib/scheduled-order-status';
 import { sendOrderStatusMessage, sendOwnerNewOrderMessage } from '@/lib/whatsapp';
 
 /**
- * Promove um pedido público para a fila de produção uma única vez.
+ * Confirma o pagamento sem adiantar um preparo agendado.
  * A atualização condicional torna webhook, retorno do pagamento e polling idempotentes.
  */
-export async function confirmPublicOrderPayment(orderId: number): Promise<boolean> {
+export async function confirmPublicOrderPayment(orderId: number, expectedPaymentId?: string): Promise<boolean> {
   if (!Number.isInteger(orderId) || orderId <= 0) return false;
 
   const result = await pg.query(
     `UPDATE pedidos
-        SET status_pagamento = 'aprovado', status = 'pendente'
+        SET status_pagamento = 'aprovado',
+            status = CASE
+              WHEN status = 'cancelado' THEN status
+              WHEN data_agendamento IS NOT NULL AND NOT ${SCHEDULE_IS_DUE}
+                AND status IN ('agendado', 'pendente', 'pagamento_pendente', 'aguardando_pagamento') THEN 'agendado'
+              WHEN status = 'agendado' AND data_agendamento IS NULL THEN status
+              WHEN status IN ('agendado', 'pagamento_pendente', 'aguardando_pagamento') THEN 'pendente'
+              ELSE status
+            END
       WHERE id = $1 AND status_pagamento IS DISTINCT FROM 'aprovado'
-      RETURNING *`,
-    [orderId],
+        AND ($2::text IS NULL OR payment_id::text = $2)
+        AND status_pagamento IS DISTINCT FROM $3
+        AND status_pagamento IS DISTINCT FROM $4
+        AND status_pagamento IS DISTINCT FROM $5
+      RETURNING *, data_agendamento::text AS horario_agendado`,
+    [orderId, expectedPaymentId ?? null, PIX_RESERVATION_RELEASED, PIX_RESERVATION_RENEWING, PIX_CREATION_PENDING],
   );
   const order = result.rows?.[0] as Record<string, any> | undefined;
   if (!order) return false;
+  // Um Pix que chega depois do cancelamento não ressuscita o pedido nem
+  // dispara avisos. O valor recebido ainda fica registrado no financeiro.
+  if (order.status === 'cancelado') return true;
 
   const empresaId = Number(order.empresa_id);
   const customerPhone = String(order.telefone_cliente || '').trim();
@@ -25,12 +42,15 @@ export async function confirmPublicOrderPayment(orderId: number): Promise<boolea
 
   if (customerPhone) {
     tasks.push(
-      sendOrderStatusMessage(customerPhone, orderId, 'aprovado', empresaId, order.tipo_entrega)
+      sendOrderStatusMessage(
+        customerPhone, orderId, 'aprovado', empresaId, order.tipo_entrega,
+        order.status === 'agendado' ? String(order.horario_agendado || '') : undefined,
+      )
         .catch((error) => console.error('[OrderPayment] Falha no WhatsApp de confirmação ao cliente:', error)),
     );
   }
 
-  tasks.push(
+  if (order.status !== 'agendado') tasks.push(
     notifyNewOrder(empresaId, {
       id: orderId,
       clienteNome: order.cliente_nome,

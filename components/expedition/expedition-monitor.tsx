@@ -2,7 +2,9 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Printer, Eye, WifiOff, RefreshCw, CloudOff, Cloud, Keyboard } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import { KanbanColumn } from '@/components/expedition/kanban-column';
-import { getOrders, updateOrderStatus, verificarEstoqueDoPedido } from '@/app/actions/orders';
+import { DRIVER_REQUIRED_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, getOrderFulfillment, isOrderOnRoute, nextExpeditionStatus } from '@/lib/order-fulfillment';
+import { cancelOrderFromExpedition, getOrders, updateOrderStatus, verificarEstoqueDoPedido } from '@/app/actions/orders';
+import { checkExpeditionPix } from '@/app/actions/mercadopago';
 import RegisterCustomerModal from '@/components/expedition/register-customer-modal';
 import StockWarningModal from '@/components/expedition/stock-warning-modal';
 import OrderDetailsModal from '@/components/expedition/order-details-modal';
@@ -14,6 +16,8 @@ import { useOffline } from '@/hooks/use-offline';
 import { useActionFeedback } from '@/components/ui/action-feedback';
 import { ContextualBanner } from '@/components/ui/contextual-banner';
 import { getOnboardingStatus, OnboardingStatus } from '@/app/actions/onboarding-status';
+import { PIX_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-pix';
+import { EARLY_SCHEDULE_MESSAGE, scheduledOrderMoveError, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
 
 const PrintModal = dynamic(() => import('@/components/expedition/print-modal'), {
   ssr: false,
@@ -28,10 +32,34 @@ const columns = [
   { id: 'pagamento_pendente', title: 'Aguardando Pagamento', color: 'orange' },
   { id: 'pendente', title: 'Novos Pedidos', color: 'red' },
   { id: 'preparando', title: 'Preparando', color: 'amber' },
+  { id: 'pronto', title: 'Prontos', color: 'green' },
   { id: 'entrega', title: 'Saiu para Entrega', color: 'blue' },
   { id: 'finalizado', title: 'Concluídos', color: 'green' },
   { id: 'cancelado', title: 'Cancelados', color: 'gray' },
 ];
+
+function playNotificationSound() {
+  try {
+    const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
+    const oscillator = audioContext.createOscillator();
+    const gainNode = audioContext.createGain();
+    oscillator.connect(gainNode);
+    gainNode.connect(audioContext.destination);
+    oscillator.frequency.value = 800;
+    oscillator.type = 'sine';
+    gainNode.gain.value = 0.3;
+    oscillator.onended = () => { void audioContext.close().catch(() => {}); };
+    oscillator.start();
+    setTimeout(() => {
+      oscillator.frequency.value = 1000;
+    }, 100);
+    setTimeout(() => {
+      oscillator.stop();
+    }, 200);
+  } catch (e) {
+    // ignore
+  }
+}
 
 export default function ExpeditionMonitor() {
   const [orders, setOrders] = useState<any[]>([]);
@@ -75,12 +103,30 @@ export default function ExpeditionMonitor() {
     getOnboardingStatus().then(setOnboardingStatus);
   }, []);
 
+  const requestNumber = React.useRef(0);
+  const previousOnlineSchedules = React.useRef<Map<number, boolean> | null>(null);
+
   const loadOrders = useCallback(async () => {
+    const request = ++requestNumber.current;
     try {
       // Tenta buscar do servidor
+      if (navigator.onLine === false) throw new Error('Painel offline');
       const data = await getOrders();
-      setOrders(data || []);
+      if (request !== requestNumber.current) return;
+      setOrders(data);
       setUsingCache(false);
+
+      // Novos pedidos são avisados pelo cabeçalho, inclusive nesta tela.
+      // Aqui avisamos só a liberação de agendamentos entre duas leituras do servidor.
+      const previous = previousOnlineSchedules.current;
+      const schedules = new Map(data.filter(order => order.status === 'agendado')
+        .map(order => [order.id, !scheduledOrderMoveError(order)]));
+      previousOnlineSchedules.current = schedules;
+      const dueCount = [...schedules].filter(([id, due]) => due && previous?.get(id) === false).length;
+      if (dueCount) {
+        playNotificationSound();
+        toast.info(dueCount === 1 ? 'Um pedido agendado já pode ser liberado.' : 'Há pedidos agendados prontos para liberar.');
+      }
       
       // Salva no cache para uso offline
       if (isOfflineReady && data && data.length > 0) {
@@ -88,6 +134,15 @@ export default function ExpeditionMonitor() {
           id: o.id,
           codigo: o.codigo,
           status: o.status,
+          tipo_entrega: o.tipo_entrega,
+          endereco_entrega: o.endereco_entrega,
+          bairro_entrega: o.bairro_entrega,
+          entregador_id: o.entregador_id,
+          data_agendamento: o.data_agendamento,
+          agendamento_liberado: o.agendamento_liberado,
+          aguarda_confirmacao_pix: o.aguarda_confirmacao_pix,
+          status_pix_expedicao: o.status_pix_expedicao,
+          aguarda_cartao_agendado: o.aguarda_cartao_agendado,
           cliente_nome: o.cliente_nome,
           cliente_telefone: o.cliente_telefone,
           total: o.total,
@@ -98,13 +153,14 @@ export default function ExpeditionMonitor() {
         })));
       }
     } catch (err) {
+      if (request !== requestNumber.current) return;
       console.error('Erro ao carregar pedidos:', err);
       
       // Se falhar e tivermos cache, usa os dados do cache
       if (isOfflineReady) {
         try {
           const cachedData = await getCachedOrders();
-          if (cachedData && cachedData.length > 0) {
+          if (request === requestNumber.current && cachedData && cachedData.length > 0) {
             setOrders(cachedData);
             setUsingCache(true);
             toast.warning('Usando dados offline. Algumas informacoes podem estar desatualizadas.');
@@ -114,34 +170,13 @@ export default function ExpeditionMonitor() {
         }
       }
     } finally {
-      setLoading(false);
+      if (request === requestNumber.current) setLoading(false);
     }
   }, [isOfflineReady, getCachedOrders, saveOrdersToCache]);
 
-  const playNotificationSound = () => {
-    try {
-      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
-      const oscillator = audioContext.createOscillator();
-      const gainNode = audioContext.createGain();
-      oscillator.connect(gainNode);
-      gainNode.connect(audioContext.destination);
-      oscillator.frequency.value = 800;
-      oscillator.type = 'sine';
-      gainNode.gain.value = 0.3;
-      oscillator.start();
-      setTimeout(() => {
-        oscillator.frequency.value = 1000;
-      }, 100);
-      setTimeout(() => {
-        oscillator.stop();
-      }, 200);
-    } catch (e) {
-      // ignore
-    }
-  };
-
   useEffect(() => {
-    queueMicrotask(loadOrders);
+    let cancelled = false;
+    queueMicrotask(() => { if (!cancelled) void loadOrders(); });
 
     // Polling para novos pedidos a cada 10 segundos.
     // Pausa quando a aba esta em segundo plano para economizar CPU/rede em maquinas fracas.
@@ -160,6 +195,8 @@ export default function ExpeditionMonitor() {
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
+      cancelled = true;
+      requestNumber.current++;
       clearInterval(interval);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
@@ -177,26 +214,6 @@ export default function ExpeditionMonitor() {
       });
     }
   }, [isOnline, pendingCount, forceSync, loadOrders]);
-
-  // Referencia para rastrear pedidos anteriores (para detectar novos)
-  const prevOrdersRef = React.useRef<any[]>([]);
-
-  // Som de notificacao para NOVOS pedidos chegando
-  useEffect(() => {
-    if (orders.length > 0 && prevOrdersRef.current.length > 0) {
-      const prevIds = new Set(prevOrdersRef.current.map(o => o.id));
-      const newOrders = orders.filter(o => !prevIds.has(o.id) && o.status === 'pendente');
-      
-      if (newOrders.length > 0) {
-        // Toca som para novos pedidos
-        playNotificationSound();
-        toast.success(`${newOrders.length} novo(s) pedido(s) chegou!`, {
-          duration: 5000,
-        });
-      }
-    }
-    prevOrdersRef.current = orders;
-  }, [orders]);
 
   // Filtra pedidos pela busca
   const filteredOrders = React.useMemo(() => {
@@ -235,19 +252,19 @@ export default function ExpeditionMonitor() {
   }, [selectedOrderId]);
 
   const handleMoveOrder = async (orderId: number, currentStatus: string) => {
-    const statusFlow: { [key: string]: string } = {
-      'agendado': 'pagamento_pendente',
-      'pagamento_pendente': 'pendente',
-      'pendente': 'preparando',
-      'preparando': 'entrega',
-      'entrega': 'finalizado'
-    };
-
-    const nextStatus = statusFlow[currentStatus];
+    const currentOrder = orders.find(order => order.id === orderId && order.status === currentStatus);
+    if (!currentOrder) return;
+    const nextStatus = nextExpeditionStatus(currentStatus, getOrderFulfillment(currentOrder));
     if (!nextStatus) return;
-
-    // Não permitir mover pedidos cancelados
-    if (currentStatus === 'cancelado') return;
+    if (nextStatus === 'entrega' && !currentOrder.entregador_id) {
+      showError(DRIVER_REQUIRED_MESSAGE);
+      return;
+    }
+    const blocked = scheduledOrderMoveError(currentOrder);
+    if (blocked) {
+      showError(blocked);
+      return;
+    }
 
     // Tocar som ao confirmar pagamento
     if (currentStatus === 'pagamento_pendente') {
@@ -274,34 +291,32 @@ export default function ExpeditionMonitor() {
       }
     }
 
-    await executeMove(orderId, nextStatus);
+    await executeMove(orderId, nextStatus, currentStatus === 'agendado');
   };
 
-  const executeMove = async (orderId: number, nextStatus: string) => {
+  const executeMove = async (orderId: number, nextStatus: string, releasingSchedule = false) => {
     const statusMessages: { [key: string]: string } = {
       'pagamento_pendente': 'Pedido liberado para pagamento',
       'pendente': 'Pagamento confirmado',
       'preparando': 'Pedido em preparo',
+      'pronto': 'Preparo finalizado',
       'entrega': 'Pedido saiu para entrega',
       'finalizado': 'Pedido finalizado',
     };
 
     try {
-      // Atualização otimista
+      // Só mostra o pedido na próxima coluna após a confirmação do servidor.
+      await updateOrderStatus(orderId, nextStatus);
       setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: nextStatus } : o));
 
-      // Persistir no banco
-      await updateOrderStatus(orderId, nextStatus);
-
       // Feedback visual flutuante
-      showSuccess(statusMessages[nextStatus] || 'Status atualizado');
-
-      if (nextStatus === 'finalizado') {
-        toast.success('Pedido finalizado e estoque deduzido!');
-      }
+      showSuccess(releasingSchedule ? 'Pedido agendado liberado' : statusMessages[nextStatus] || 'Status atualizado');
     } catch (err) {
       console.error('Erro ao mover pedido:', err);
-      showError('Erro ao mover pedido');
+      showError(err instanceof Error && [PIX_AWAITING_PROVIDER_MESSAGE, EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE,
+        DRIVER_REQUIRED_MESSAGE, ORDER_NOT_READY_MESSAGE, ORDER_CHANGED_MESSAGE].some(message => err.message.startsWith(message))
+        ? err.message
+        : 'Erro ao mover pedido');
       loadOrders();
     }
   };
@@ -326,6 +341,48 @@ export default function ExpeditionMonitor() {
     setIsEditModalOpen(true);
   };
 
+  const handleCheckPix = async (orderId: number) => {
+    try {
+      const result = await checkExpeditionPix(orderId);
+      switch (result.state) {
+        case 'approved':
+          toast.success('Pix confirmado pelo Mercado Pago.');
+          await loadOrders();
+          break;
+        case 'closed':
+          toast.info('O Mercado Pago confirmou o encerramento da cobrança Pix.');
+          await loadOrders();
+          break;
+        case 'order_cancelled':
+          toast.info('Este pedido foi cancelado.');
+          await loadOrders();
+          break;
+        case 'not_started':
+          toast.info('O cliente ainda não gerou o Pix.');
+          await loadOrders();
+          break;
+        case 'waiting':
+          toast.info('O Mercado Pago ainda aguarda o pagamento.');
+          await loadOrders();
+          break;
+        case 'awaiting_expiry':
+          toast.info('O horário do Pix passou, mas o Mercado Pago ainda não confirmou o encerramento.');
+          await loadOrders();
+          break;
+        case 'verifying':
+          toast.info('Ainda não foi possível confirmar o Pix. Aguarde antes de orientar outro pagamento.');
+          break;
+        case 'cooldown':
+          toast.info('Aguarde alguns segundos antes de consultar este Pix novamente.');
+          break;
+        default:
+          toast.error('Não foi possível consultar o Pix deste pedido.');
+      }
+    } catch {
+      toast.error('Não foi possível consultar o Pix deste pedido.');
+    }
+  };
+
   const handleCancelOrder = (orderId: number) => {
     setOrderToCancel(orderId);
     setIsCancelModalOpen(true);
@@ -335,15 +392,22 @@ export default function ExpeditionMonitor() {
     if (!orderToCancel) return;
 
     try {
-      await updateOrderStatus(orderToCancel, 'cancelado', motivo);
+      const result = await cancelOrderFromExpedition(orderToCancel, motivo);
+      if (!result.ok) {
+        toast.error(result.message);
+        void loadOrders();
+        return false;
+      }
       toast.success('Pedido cancelado!');
 
       loadOrders();
       setIsCancelModalOpen(false);
       setOrderToCancel(null);
+      return true;
     } catch (err) {
       console.error('Erro ao cancelar pedido:', err);
       toast.error('Erro ao cancelar pedido');
+      return false;
     }
   };
 
@@ -355,7 +419,7 @@ export default function ExpeditionMonitor() {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, button, a, select, [contenteditable]')) return;
       if (isPrintModalOpen || isRegisterModalOpen || isStockModalOpen || isOrderCreatorOpen || isDetailsOpen || isCancelModalOpen || isEditModalOpen) return;
 
       const activeOrders = filteredOrders.filter(order => order.status !== 'finalizado' && order.status !== 'cancelado');
@@ -419,7 +483,7 @@ export default function ExpeditionMonitor() {
             )}
             {usingCache && (
               <span className="px-2 py-1 rounded-full bg-blue-100 dark:bg-blue-900/50 text-[10px] font-medium text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/50">
-                Cache
+                Dados salvos
               </span>
             )}
             {pendingCount > 0 && (
@@ -486,7 +550,7 @@ export default function ExpeditionMonitor() {
         aria-label="Quadro Kanban de pedidos"
       >
         {columns.map((col) => {
-          const columnOrders = filteredOrders.filter(o => o.status === col.id);
+          const columnOrders = filteredOrders.filter(o => col.id === 'entrega' ? isOrderOnRoute(o.status) : o.status === col.id);
           return (
             <KanbanColumn
               key={col.id}
@@ -494,8 +558,13 @@ export default function ExpeditionMonitor() {
               columnOrders={columnOrders}
               onOpenPrintModal={openPrintModal}
               onMoveOrder={handleMoveOrder}
+              onDriverAssigned={(id, driverId) => {
+                setOrders(prev => prev.map(o => o.id === id ? { ...o, entregador_id: driverId } : o));
+                void loadOrders();
+              }}
               onRegisterCustomer={openRegisterModal}
               onOpenDetails={openDetailsModal}
+              onCheckPix={isOnline && !usingCache ? handleCheckPix : undefined}
               onCancelOrder={handleCancelOrder}
               onEditOrder={openEditModal}
               selectedOrderId={selectedOrderId}
@@ -545,13 +614,11 @@ export default function ExpeditionMonitor() {
         />
       )}
 
-      {isOrderCreatorOpen && (
-        <OrderCreatorModal
-          isOpen={isOrderCreatorOpen}
-          onClose={() => setIsOrderCreatorOpen(false)}
-          onSuccess={loadOrders}
-        />
-      )}
+      <OrderCreatorModal
+        isOpen={isOrderCreatorOpen}
+        onClose={() => setIsOrderCreatorOpen(false)}
+        onSuccess={loadOrders}
+      />
 
       {isDetailsOpen && (
         <OrderDetailsModal

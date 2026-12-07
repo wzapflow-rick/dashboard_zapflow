@@ -3,6 +3,8 @@
  * Gerencia cache local usando IndexedDB para funcionamento offline
  */
 
+import type { ExpeditionPixStatus } from '@/lib/integrated-pix';
+
 const DB_NAME = 'zapflow-offline';
 const DB_VERSION = 1;
 
@@ -319,6 +321,15 @@ export interface CachedOrder {
   id: number;
   codigo: string;
   status: string;
+  data_agendamento?: string | null;
+  agendamento_liberado?: boolean;
+  aguarda_confirmacao_pix?: boolean;
+  status_pix_expedicao?: ExpeditionPixStatus | null;
+  aguarda_cartao_agendado?: boolean;
+  tipo_entrega?: string;
+  endereco_entrega?: string;
+  bairro_entrega?: string;
+  entregador_id?: number | string | null;
   cliente_nome?: string;
   cliente_telefone?: string;
   total: number;

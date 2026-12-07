@@ -1,3 +1,4 @@
+import { redirect } from 'next/navigation';
 import DashboardClientLayout from '@/components/dashboard/dashboard-client-layout';
 import { BlockScreen } from '@/components/dashboard/block-screen';
 import { getMe } from '@/lib/session-server';
@@ -16,6 +17,7 @@ export default async function DashboardSegmentLayout({
   children: React.ReactNode;
 }) {
   const user = await getMe();
+  if (!user) redirect('/login');
   // A sessão não carrega plano; usamos os dados atuais da empresa no banco.
   let planAccess = getPlanAccess('iniciante');
 
@@ -41,5 +43,5 @@ export default async function DashboardSegmentLayout({
     planAccess = getPlanAccess(activePlan, isTestCompanyRecord(company));
   }
 
-  return <DashboardClientLayout planAccess={planAccess}>{children}</DashboardClientLayout>;
+  return <DashboardClientLayout planAccess={planAccess} initialUser={user}>{children}</DashboardClientLayout>;
 }

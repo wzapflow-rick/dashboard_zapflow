@@ -23,6 +23,7 @@ interface MenuClientWrapperProps {
   pagamentoIntegrado?: boolean;
   aceitaDelivery?: boolean;
   aceitaDinheiro?: boolean;
+  aceitaCupom?: boolean;
   lojaAberta?: boolean;
   proximaAberturaIso?: string | null;
   proximaAberturaLabel?: string | null;
@@ -40,14 +41,16 @@ export default function MenuClientWrapper({
   pagamentoIntegrado = true,
   aceitaDelivery = true,
   aceitaDinheiro = true,
+  aceitaCupom = false,
   lojaAberta = true,
   proximaAberturaIso = null,
   proximaAberturaLabel = null
 }: MenuClientWrapperProps) {
   return (
-    <CartProvider pontosPorReal={pontosPorReal} empresaId={empresaId}>
+    <CartProvider key={empresaId} pontosPorReal={pontosPorReal} empresaId={empresaId}>
       {children}
-      <Cart 
+      <Cart
+        key={empresaId}
         whatsappNumber={whatsappNumber} 
         empresaNome={empresaNome}
         empresaId={empresaId}
@@ -57,6 +60,7 @@ export default function MenuClientWrapper({
         pagamentoIntegrado={pagamentoIntegrado}
         aceitaDelivery={aceitaDelivery}
         aceitaDinheiro={aceitaDinheiro}
+        aceitaCupom={aceitaCupom}
         lojaAberta={lojaAberta}
         proximaAberturaIso={proximaAberturaIso}
         proximaAberturaLabel={proximaAberturaLabel}

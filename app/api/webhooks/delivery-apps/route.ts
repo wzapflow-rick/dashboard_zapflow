@@ -1,7 +1,9 @@
 import { notifyNewOrder } from '@/lib/push';
 import { NextRequest, NextResponse } from 'next/server';
+import { customerPhoneIdentity } from '@/lib/customer-phone';
+import { saveCustomerByPhone } from '@/lib/customer-records';
 import { pg } from '@/lib/postgres';
-import { PEDIDOS_TABLE, CLIENTES_TABLE, EMPRESAS_TABLE } from '@/lib/tables';
+import { PEDIDOS_TABLE, EMPRESAS_TABLE } from '@/lib/tables';
 import { notifyCustom } from '@/lib/discord';
 import crypto from 'crypto';
 
@@ -121,36 +123,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Criar ou atualizar cliente
-    let clienteId = null;
-    if (body.cliente_telefone) {
-      const telefone = body.cliente_telefone.replace(/\D/g, '');
-      
-      const clienteExistente: any = await pg.query(
-        `SELECT id FROM ${CLIENTES_TABLE} WHERE empresa_id = $1 AND telefone = $2 LIMIT 1`,
-        [empresa.id, telefone]
-      );
-
-      if (clienteExistente.rows?.length > 0 || clienteExistente?.length > 0) {
-        clienteId = clienteExistente.rows?.[0]?.id || clienteExistente?.[0]?.id;
-      } else {
-        // Criar novo cliente
-        const novoCliente = await pg.create(CLIENTES_TABLE, {
-          empresa_id: empresa.id,
-          nome: body.cliente_nome,
-          telefone: telefone,
-          endereco: body.endereco,
-          bairro: body.bairro,
-          cidade: body.cidade,
-          estado: body.estado,
-          numero: body.numero,
-          complemento: body.complemento,
-          referencia: body.referencia,
-          origem: body.plataforma,
-        });
-        clienteId = novoCliente.id;
-      }
-    }
+    const cliente = await saveCustomerByPhone(empresa.id, body.cliente_telefone, {
+      nome: body.cliente_nome,
+      endereco: body.endereco,
+      bairro: body.bairro,
+      cidade: body.cidade,
+      estado: body.estado,
+      numero: body.numero,
+      complemento: body.complemento,
+      referencia: body.referencia,
+      origem: body.plataforma,
+    });
+    const clienteId = cliente?.id ?? null;
 
     // Formatar itens para o padrao do sistema
     const itensFormatados = body.itens.map(item => ({
@@ -164,7 +148,7 @@ export async function POST(request: NextRequest) {
     // Criar pedido
     const novoPedido = await pg.create(PEDIDOS_TABLE, {
       empresa_id: empresa.id,
-      telefone_cliente: body.cliente_telefone?.replace(/\D/g, '') || null,
+      telefone_cliente: customerPhoneIdentity(body.cliente_telefone)?.stored ?? null,
       cliente_nome: body.cliente_nome,
       itens: JSON.stringify(itensFormatados),
       subtotal: body.subtotal,

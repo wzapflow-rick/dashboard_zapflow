@@ -1,3 +1,4 @@
+import { formatarHorarioPedido } from '@/lib/horarios';
 // Mensagens do WhatsApp - ZapFlash
 // Edite as mensagens abaixo conforme necessário
 
@@ -80,6 +81,11 @@ _Qualquer dúvida, é só chamar! 😊_
         'Mãos na massa! Seu pedido está em produção e logo estará prontinho no balcão esperando por você. 🏪✨',
         'Quase pronto! Estamos finalizando o preparo do seu pedido. Não vai demorar — avisaremos no momento exato da retirada! 🔔🙌'
       ]
+    },
+
+    pronto: {
+      delivery: ['Seu pedido está pronto e aguarda a saída para entrega. Avisaremos assim que estiver a caminho.'],
+      retirada: ['Seu pedido está pronto e já pode ser retirado na loja.'],
     },
 
     entrega: {
@@ -204,13 +210,20 @@ export function getStatusMessage(
   orderId: number,
   isDelivery: boolean,
   trackUrl: string,
-  empresaId?: number
+  empresaId?: number,
+  confirmadoPara?: string,
 ): string {
+  if (status === 'aprovado' && confirmadoPara !== undefined) {
+    const formato = formatarHorarioPedido(confirmadoPara.replace(' ', 'T').slice(0, 16) + ':00');
+    return `✅ *Pagamento confirmado! Pedido #${orderId}*\n\nSeu pedido continua agendado${formato ? ` para ${formato}` : ''}.\n\n📱 *Acompanhe seu pedido:*\n${trackUrl}`;
+  }
+
   const statusConfig: Record<string, { emoji: string; title: string }> = {
     'pagamento_pendente': { emoji: '⏳', title: 'Pagamento Pendente' },
     'aprovado': { emoji: '✅', title: 'Pagamento Confirmado!' },
     'pendente': { emoji: '✅', title: 'Pedido Confirmado!' },
     'preparando': { emoji: '👨‍🍳', title: 'Em Preparo' },
+    'pronto': { emoji: '🛍️', title: isDelivery ? 'Pedido Pronto!' : 'Pronto para Retirada!' },
     'entrega': { 
       emoji: isDelivery ? '🛵' : '🛍️', 
       title: isDelivery ? 'Saiu para Entrega!' : 'Pronto para Retirada!' 
@@ -234,7 +247,9 @@ export function getStatusMessage(
     ? '\n⏳ *Pedido aguardando pagamento*'
     : status === 'aprovado'
       ? (isDelivery ? '\n🛵 *Modalidade: entrega*' : '\n🏪 *Modalidade: retirada*')
-      : isDelivery ? '\n📍 *Entrega em andamento*' : '\n🏪 *Retirada no local*';
+      : isDelivery
+        ? (status === 'entrega' ? '\n📍 *Entrega em andamento*' : '\n🛵 *Modalidade: entrega*')
+        : '\n🏪 *Retirada no local*';
 
   let message = `${config.emoji} *Pedido #${orderId} — ${config.title}*
 

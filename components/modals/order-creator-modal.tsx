@@ -9,6 +9,7 @@ import { getProducts, getCategories, type Category } from '@/app/actions/product
 import { getCompositeProducts, type CompositeProduct, type CompositeItem } from '@/app/actions/grupos-slots';
 import { createManualOrder } from '@/app/actions/orders';
 import { toast } from 'sonner';
+import { customerPhoneIdentity } from '@/lib/customer-phone';
 import { checkCustomerByPhone } from '@/app/actions/public-orders';
 import RegisterCustomerModal from '@/components/expedition/register-customer-modal';
 import { getMe } from '@/app/actions/auth';
@@ -32,31 +33,38 @@ interface OrderCreatorModalProps {
     isOpen: boolean;
     onClose: () => void;
     onSuccess: () => void;
+    initialCustomer?: { nome: string; telefone: string };
 }
 
-export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderCreatorModalProps) {
+export default function OrderCreatorModal({ isOpen, onClose, onSuccess, initialCustomer }: OrderCreatorModalProps) {
+    const initialPhoneIdentity = customerPhoneIdentity(initialCustomer?.telefone);
+    const initialPhone = initialPhoneIdentity ? initialCustomer?.telefone ?? '' : '';
+    const initialName = initialCustomer?.nome ?? '';
     const [products, setProducts] = useState<Product[]>([]);
     const [categories, setCategories] = useState<Category[]>([]);
     const [compositeProducts, setCompositeProducts] = useState<CompositeProduct[]>([]);
     const [search, setSearch] = useState('');
     const [selectedCategory, setSelectedCategory] = useState<number | null>(null);
     const [cart, setCart] = useState<CartItem[]>([]);
-    const [clienteNome, setClienteNome] = useState('');
-    const [clienteTelefone, setClienteTelefone] = useState('');
+    const [clienteNome, setClienteNome] = useState(initialName);
+    const [clienteTelefone, setClienteTelefone] = useState(initialPhone);
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const submittingOrder = useRef(false);
+    const orderRetryKey = useRef<string | null>(null);
     const [isLoadingProducts, setIsLoadingProducts] = useState(true);
     const [isCompositeModalOpen, setIsCompositeModalOpen] = useState(false);
     const [selectedComposite, setSelectedComposite] = useState<CompositeProduct | null>(null);
     const [selectedItems, setSelectedItems] = useState<CompositeItem[]>([]);
 
     // Customer verification states
-    const [isExistingCustomer, setIsExistingCustomer] = useState(false);
+    const [isExistingCustomer, setIsExistingCustomer] = useState(Boolean(initialPhone));
     const [checkingCustomer, setCheckingCustomer] = useState(false);
-    const [phoneChecked, setPhoneChecked] = useState(false);
+    const [phoneChecked, setPhoneChecked] = useState(Boolean(initialPhone));
     const [showRegisterModal, setShowRegisterModal] = useState(false);
     const [customerToRegister, setCustomerToRegister] = useState<any>(null);
     const [empresaId, setEmpresaId] = useState<number | null>(null);
-    const lastCheckedPhoneRef = useRef<string>('');
+    const lastCheckedPhoneRef = useRef(initialPhoneIdentity?.stored ?? '');
+    const lookupRequest = useRef(0);
     const hasOpenedRegisterModalRef = useRef<boolean>(false);
 
     const fetchUser = async () => {
@@ -97,8 +105,8 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
     }, [isOpen]);
 
     const checkCustomerExists = useCallback(async (telefone: string) => {
-        const cleanPhone = telefone.replace(/\D/g, '');
-        if (cleanPhone.length < 10 || !empresaId) {
+        const cleanPhone = customerPhoneIdentity(telefone)?.stored;
+        if (!cleanPhone || !empresaId) {
             setPhoneChecked(false);
             setIsExistingCustomer(false);
             hasOpenedRegisterModalRef.current = false;
@@ -111,9 +119,11 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
             return;
         }
 
+        const request = ++lookupRequest.current;
         setCheckingCustomer(true);
         try {
             const customer = await checkCustomerByPhone(empresaId, cleanPhone);
+            if (request !== lookupRequest.current) return;
 
             if (customer) {
                 setIsExistingCustomer(true);
@@ -127,23 +137,25 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
             setPhoneChecked(true);
             lastCheckedPhoneRef.current = cleanPhone;
         } catch (error) {
+            if (request !== lookupRequest.current) return;
             console.error('Erro ao verificar cliente:', error);
             setIsExistingCustomer(false);
             setPhoneChecked(true);
         } finally {
-            setCheckingCustomer(false);
+            if (request === lookupRequest.current) setCheckingCustomer(false);
         }
     }, [empresaId, phoneChecked]);
 
     // Debounce para verificar cliente quando telefone muda
     useEffect(() => {
+        if (!isOpen) return;
         const timer = setTimeout(() => {
             if (clienteTelefone && empresaId) {
                 checkCustomerExists(clienteTelefone);
             }
         }, 500);
         return () => clearTimeout(timer);
-    }, [clienteTelefone, empresaId, checkCustomerExists]);
+    }, [isOpen, clienteTelefone, empresaId, checkCustomerExists]);
 
     const addToCart = (product: Product) => {
         setCart(prev => {
@@ -167,12 +179,36 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
 
     const total = cart.reduce((acc, item) => acc + (item.preco * item.quantidade), 0);
 
+    const resetDraft = () => {
+        setCart([]);
+        setClienteNome(initialName);
+        setClienteTelefone(initialPhone);
+        setSearch('');
+        setSelectedCategory(null);
+        setSelectedComposite(null);
+        setSelectedItems([]);
+        lookupRequest.current++;
+        setCheckingCustomer(false);
+        setPhoneChecked(Boolean(initialPhone));
+        setIsExistingCustomer(Boolean(initialPhone));
+        lastCheckedPhoneRef.current = initialPhoneIdentity?.stored ?? '';
+        hasOpenedRegisterModalRef.current = false;
+    };
+
+    const handleClose = () => {
+        if (submittingOrder.current) return;
+        if (!orderRetryKey.current) resetDraft();
+        onClose();
+    };
+
     const handleSubmit = async () => {
+        if (submittingOrder.current) return;
         if (cart.length === 0) {
             toast.error('Adicione pelo menos um produto');
             return;
         }
 
+        submittingOrder.current = true;
         setIsSubmitting(true);
         try {
             // Payload seguindo o estilo solicitado pelo usuário
@@ -206,20 +242,27 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
                 return baseItem;
             });
 
+            orderRetryKey.current ??= crypto.randomUUID();
             await createManualOrder({
+                chaveReenvio: orderRetryKey.current,
                 cliente_nome: clienteNome || 'Cliente Manual',
                 telefone_cliente: clienteTelefone || '00000000000',
                 itens: JSON.stringify(itensJson),
                 valor_total: total,
             });
 
-            toast.success('Pedido criado com sucesso!');
+            orderRetryKey.current = null;
+            resetDraft();
+            toast.success('Pedido registrado com sucesso!');
             onSuccess();
             onClose();
         } catch (error) {
             console.error('Erro ao criar pedido:', error);
-            toast.error('Erro ao criar pedido manual');
+            const message = error instanceof Error ? error.message : '';
+            toast.error(message.includes('Já existe um pedido')
+                ? message : 'Não foi possível confirmar o envio. Tente novamente nesta tela.');
         } finally {
+            submittingOrder.current = false;
             setIsSubmitting(false);
         }
     };
@@ -321,7 +364,7 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
-                    onClick={onClose}
+                    onClick={handleClose}
                     className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
                 />
 
@@ -329,6 +372,9 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
                     initial={{ opacity: 0, scale: 0.95, y: 20 }}
                     animate={{ opacity: 1, scale: 1, y: 0 }}
                     exit={{ opacity: 0, scale: 0.95, y: 20 }}
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Novo Pedido"
                     className="relative w-full max-w-5xl h-[95dvh] md:h-[85vh] bg-white rounded-t-[32px] md:rounded-[32px] shadow-2xl overflow-hidden flex flex-col md:flex-row dark:bg-zinc-900"
                 >
                     {/* Lista de Produtos */}
@@ -338,7 +384,7 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
                                 <h2 className="text-xl md:text-2xl font-black text-slate-900 tracking-tight dark:text-white">Novo Pedido</h2>
                                 <p className="text-xs md:text-sm text-slate-500 font-bold uppercase tracking-wider dark:text-slate-400">Criacao Manual</p>
                             </div>
-                            <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-full transition-colors md:hidden dark:hover:bg-zinc-800">
+                            <button type="button" aria-label="Fechar novo pedido" onClick={handleClose} className="p-2 hover:bg-slate-100 rounded-full transition-colors md:hidden dark:hover:bg-zinc-800">
                                 <X className="size-6 text-slate-400" />
                             </button>
                         </header>
@@ -471,7 +517,7 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
                                 </div>
                                 <h3 className="font-black text-slate-900 dark:text-white">Carrinho</h3>
                             </div>
-                            <button onClick={onClose} className="p-2 hover:bg-slate-100 rounded-full transition-colors dark:hover:bg-zinc-800">
+                            <button type="button" aria-label="Fechar novo pedido" onClick={handleClose} className="p-2 hover:bg-slate-100 rounded-full transition-colors dark:hover:bg-zinc-800">
                                 <X className="size-6 text-slate-400" />
                             </button>
                         </div>
@@ -520,6 +566,7 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
                                             <User className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-slate-300 dark:text-slate-500" />
                                             <input
                                                 type="text"
+                                                aria-label="Nome Completo"
                                                 placeholder="Ex: João Silva"
                                                 className="w-full h-11 pl-10 bg-slate-50 border-2 border-slate-50 rounded-xl text-sm font-bold outline-none focus:border-primary/20 transition-all dark:bg-zinc-800 dark:border-zinc-700 dark:text-white dark:placeholder:text-slate-400"
                                                 value={clienteNome}
@@ -532,11 +579,22 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess }: OrderC
                                         <div className="relative">
                                             <Phone className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-slate-300 dark:text-slate-500" />
                                             <input
-                                                type="text"
+                                                type="tel"
+                                                aria-label="WhatsApp"
                                                 placeholder="(79) 99999-9999"
                                                 className="w-full h-11 pl-10 bg-slate-50 border-2 border-slate-50 rounded-xl text-sm font-bold outline-none focus:border-primary/20 transition-all dark:bg-zinc-800 dark:border-zinc-700 dark:text-white dark:placeholder:text-slate-400"
                                                 value={clienteTelefone}
-                                                onChange={(e) => setClienteTelefone(e.target.value)}
+                                                onChange={(e) => {
+                                                    const value = e.target.value;
+                                                    if (customerPhoneIdentity(value)?.key !== customerPhoneIdentity(clienteTelefone)?.key) {
+                                                        lookupRequest.current++;
+                                                        setCheckingCustomer(false);
+                                                        setPhoneChecked(false);
+                                                        if (initialCustomer && isExistingCustomer) setClienteNome('');
+                                                        setIsExistingCustomer(false);
+                                                    }
+                                                    setClienteTelefone(value);
+                                                }}
                                             />
                                             {checkingCustomer && (
                                                 <MorphingInfinity className="absolute right-3 top-1/2 -translate-y-1/2 size-4 text-primary" />

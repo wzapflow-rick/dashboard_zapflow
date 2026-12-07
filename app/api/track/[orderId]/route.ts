@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
+import { isOrderOnRoute } from '@/lib/order-fulfillment';
 import { pg } from '@/lib/postgres';
-import { isTrackingToken } from '@/lib/order-tracking';
+import { getTrackingFulfillment, isTrackingToken } from '@/lib/order-tracking';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
@@ -20,7 +21,10 @@ export async function GET(
 
         if (isTrackingToken(identificador)) {
             const rows = await pg.raw<any>(
-                'SELECT * FROM pedidos WHERE token_rastreio = $1 LIMIT 1',
+                // data_agendamento é TIMESTAMP sem fuso, no relógio de Brasília.
+                // Leia como texto para evitar a conversão automática do driver pg.
+                `SELECT p.*, to_jsonb(p)->>'data_agendamento' AS horario_agendado_local
+                   FROM pedidos p WHERE p.token_rastreio = $1 LIMIT 1`,
                 [identificador]
             );
             const order = rows[0];
@@ -28,16 +32,21 @@ export async function GET(
                 return NextResponse.json({ error: 'Pedido não encontrado' }, { status: 404, headers: NO_STORE });
             }
 
-            let driver: any = null;
-            if (order.entregador_id) {
-                driver = await pg.findById('entregadores', order.entregador_id).catch(() => null);
+            const fulfillment = getTrackingFulfillment(order);
+            let driver: { nome: string; veiculo: string } | undefined;
+            if (fulfillment === 'delivery' && order.entregador_id && isOrderOnRoute(order.status)) {
+                [driver] = await pg.raw<{ nome: string; veiculo: string }>(
+                    'SELECT nome, veiculo FROM entregadores WHERE id = $1 AND empresa_id = $2 LIMIT 1',
+                    [order.entregador_id, order.empresa_id],
+                ).catch(() => []);
             }
 
             return NextResponse.json({
                 id: order.id,
                 limitado: false,
                 status: order.status,
-                tipo_entrega: order.tipo_entrega,
+                tipo_entrega: fulfillment,
+                ...(order.status === 'agendado' ? { horario_agendado_local: order.horario_agendado_local ?? null } : {}),
                 endereco_entrega: order.endereco_entrega,
                 bairro_entrega: order.bairro_entrega,
                 taxa_entrega: order.taxa_entrega,
@@ -47,7 +56,7 @@ export async function GET(
                 forma_pagamento: order.forma_pagamento,
                 itens: order.itens,
                 criado_em: order.criado_em,
-                tem_entregador: !!order.entregador_id,
+                tem_entregador: !!driver,
                 entregador_nome: driver?.nome || null,
                 entregador_veiculo: driver?.veiculo || null,
             }, { headers: NO_STORE });
@@ -66,7 +75,7 @@ export async function GET(
             id: order.id,
             limitado: true,
             status: order.status,
-            tipo_entrega: order.tipo_entrega,
+            tipo_entrega: getTrackingFulfillment(order),
             criado_em: order.criado_em,
         }, { headers: NO_STORE });
     } catch (error) {

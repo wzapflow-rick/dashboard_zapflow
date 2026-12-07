@@ -11,16 +11,21 @@ import {
   Phone, 
   Truck, 
   CheckCircle,
+  XCircle,
+  CalendarClock,
   ChefHat,
   Circle,
   User
 } from 'lucide-react';
+import { formatarHorarioPedido } from '@/lib/horarios';
+import { isOrderOnRoute } from '@/lib/order-fulfillment';
 import { motion } from 'motion/react';
 
-const statusSteps = [
+const deliverySteps = [
   { id: 'pagamento_pendente', label: 'Pagamento Pendente', icon: Clock, color: 'orange' },
   { id: 'pendente', label: 'Pedido Confirmado', icon: CheckCircle, color: 'blue' },
   { id: 'preparando', label: 'Preparando', icon: ChefHat, color: 'amber' },
+  { id: 'pronto', label: 'Pronto', icon: Package, color: 'blue' },
   { id: 'entrega', label: 'Saiu para Entrega', icon: Truck, color: 'purple' },
   { id: 'finalizado', label: 'Entregue', icon: CheckCircle, color: 'green' },
 ];
@@ -55,10 +60,6 @@ export default function TrackOrderPage() {
     }
   }, [orderId]);
 
-  const getCurrentStepIndex = () => {
-    if (!order) return -1;
-    return statusSteps.findIndex(s => s.id === order.status);
-  };
 
   const formatPrice = (price: number) => `R$ ${Number(price || 0).toFixed(2).replace('.', ',')}`;
 
@@ -97,7 +98,21 @@ export default function TrackOrderPage() {
     );
   }
 
-  const currentStepIndex = getCurrentStepIndex();
+  const isPickup = order.tipo_entrega === 'retirada';
+  const status = isOrderOnRoute(order.status) ? (isPickup ? 'pronto' : 'entrega')
+    : order.status === 'aguardando_pagamento' ? 'pagamento_pendente' : order.status;
+  const statusSteps = isPickup
+    ? deliverySteps.filter(step => step.id !== 'entrega').map(step => ({
+        ...step, label: step.id === 'pronto' ? 'Pronto para retirada' : step.id === 'finalizado' ? 'Retirado' : step.label,
+      }))
+    : deliverySteps;
+  const isCancelled = status === 'cancelado';
+  const isScheduled = status === 'agendado';
+  const localSchedule = order.horario_agendado_local;
+  // O horário é local, sem conversão de fuso no navegador.
+  const scheduledTime = isScheduled && !order.limitado && typeof localSchedule === 'string'
+    ? formatarHorarioPedido(localSchedule.slice(0, 16) + ':00') : null;
+  const currentStepIndex = statusSteps.findIndex(step => step.id === status);
 
   // Parse items
   let items: any[] = [];
@@ -139,6 +154,30 @@ export default function TrackOrderPage() {
             Status do Pedido
           </h2>
           
+          {isCancelled ? (
+            <div role="status" className="flex items-start gap-3 rounded-xl bg-red-50 p-4">
+              <XCircle className="mt-0.5 size-5 shrink-0 text-red-600" aria-hidden="true" />
+              <div>
+                <p className="text-sm font-bold text-red-900">Pedido cancelado</p>
+                <p className="mt-1 text-sm text-red-800">
+                  {isPickup ? 'Você não precisa ir à loja para retirar este pedido.' : 'Você não precisa mais aguardar este pedido.'}{' '}
+                  Se tiver dúvidas, fale com a loja pelo WhatsApp.
+                </p>
+              </div>
+            </div>
+          ) : isScheduled ? (
+            <div role="status" className="flex items-start gap-3 rounded-xl bg-violet-50 p-4">
+              <CalendarClock className="mt-0.5 size-5 shrink-0 text-violet-700" aria-hidden="true" />
+              <div>
+                <p className="text-sm font-bold text-violet-900">Pedido agendado</p>
+                <p className="mt-1 text-sm text-violet-800">
+                  {scheduledTime
+                    ? `Horário agendado: ${scheduledTime} (horário de Brasília).`
+                    : 'O pedido está agendado e ainda não entrou em preparo.'}
+                </p>
+              </div>
+            </div>
+          ) : (
           <div className="space-y-0">
             {statusSteps.map((step, index) => {
               const isCompleted = index <= currentStepIndex;
@@ -146,7 +185,7 @@ export default function TrackOrderPage() {
               const StepIcon = step.icon;
 
               return (
-                <div key={step.id} className="flex gap-4">
+                <div key={step.id} aria-current={isCurrent ? 'step' : undefined} className="flex gap-4">
                   {/* Timeline line and icon */}
                   <div className="flex flex-col items-center">
                     <div className={`
@@ -177,10 +216,11 @@ export default function TrackOrderPage() {
                     {isCurrent && (
                       <p className="text-xs text-green-600 mt-1">
                         {order.status === 'preparando' && 'Seu pedido está sendo preparado com carinho!'}
-                        {order.status === 'entrega' && 'Seu pedido está a caminho!'}
+                        {status === 'pronto' && (isPickup ? 'Já pode retirar seu pedido na loja!' : 'Seu pedido está pronto e aguarda a saída para entrega.')}
+                        {status === 'entrega' && 'Seu pedido está a caminho!'}
                         {order.status === 'pendente' && 'Pedido confirmado! Aguardando preparo.'}
-                        {order.status === 'pagamento_pendente' && 'Aguardando confirmação do pagamento.'}
-                        {order.status === 'finalizado' && 'Pedido entregue! Bom apetite!'}
+                        {status === 'pagamento_pendente' && 'Aguardando confirmação do pagamento.'}
+                        {status === 'finalizado' && (isPickup ? 'Pedido retirado! Bom apetite!' : 'Pedido entregue! Bom apetite!')}
                       </p>
                     )}
                   </div>
@@ -188,6 +228,7 @@ export default function TrackOrderPage() {
               );
             })}
           </div>
+          )}
         </motion.div>
 
         {/* Entregador (se atribuído) */}
@@ -198,7 +239,7 @@ export default function TrackOrderPage() {
           </div>
         )}
 
-        {order.tem_entregador && order.status === 'entrega' && (
+        {order.tem_entregador && status === 'entrega' && (
           <motion.div 
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}

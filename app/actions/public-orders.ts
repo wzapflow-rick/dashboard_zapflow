@@ -1,12 +1,26 @@
 'use server';
 
+import { CheckoutCouponError, isCouponReservationUnavailable, type CheckoutCouponPreview } from '@/lib/checkout-coupon';
+import { getActivePublicMenuPlan } from '@/lib/public-menu-plan';
+import { getPlanAccess } from '@/lib/plan-access';
+import { findCustomerByPhone, saveCustomerByPhone } from '@/lib/customer-records';
 import { notifyNewOrder } from '@/lib/push';
 import { revalidatePath } from 'next/cache';
-import { incrementCouponUsage } from './coupons';
 import { sendOrderCreatedMessage, sendOrderStatusMessage, sendOwnerNewOrderMessage } from '@/lib/whatsapp';
+import { cancelDriverOrder, updateOpenOrderStatus } from '@/lib/driver-workload';
 import { pg } from '@/lib/postgres';
+import { moveReleasedScheduledOrder, needsScheduleGuard } from '@/lib/scheduled-order-status';
+import { findSubmittedOrder, insertSubmittedOrder, orderAttempt } from '@/lib/order-retry';
 import { getMe } from '@/lib/session-server';
+import { assertCanMoveOrderWithPix, isPixPaymentApproved } from '@/lib/integrated-pix';
+import { PIX_NOT_SUBMITTED } from '@/lib/pix-reservation-state';
+import { formatarHorarioPedido } from '@/lib/horarios';
+import { checkPublicOrderHours } from './public-order-hours';
 import { calculatePublicDeliveryFee, calculatePublicOrderPricing } from './public-order-pricing';
+import { isControleEstoqueAtivo, type PedidoRow } from '@/lib/types/domain';
+import { CheckoutStockError, reservePublicOrderStock } from '@/lib/public-checkout-stock';
+import { splitCheckoutAddress, validateCheckoutContact } from '@/lib/public-checkout-contact';
+import { checkoutCents, checkoutQuoteMatches, type PublicCheckoutQuote } from '@/lib/public-checkout-quote';
 
 interface OrderItem {
     id: number;
@@ -31,6 +45,7 @@ interface OrderItem {
 
 interface CreatePublicOrderData {
     empresaId: number;
+    chaveReenvio?: string;
     clienteTelefone: string;
     clienteNome: string;
     clienteEndereco?: string;
@@ -42,7 +57,6 @@ interface CreatePublicOrderData {
     desconto: number;
     total: number;
     cupomCodigo?: string;
-    cupomId?: number | string;
     pontosGanhos: number;
     pontosUsados?: number;
     descontoPontos?: number;
@@ -55,33 +69,8 @@ interface CreatePublicOrderData {
 
 export async function checkCustomerByPhone(empresaId: number, telefone: string) {
     try {
-        if (!Number.isInteger(Number(empresaId)) || Number(empresaId) <= 0 || typeof telefone !== 'string') {
-            return null;
-        }
-
-        const cleanPhone = telefone.replace(/\D/g, '');
-        if (cleanPhone.length < 10 || cleanPhone.length > 15) {
-            return null;
-        }
-
-        const phoneVariations = [...new Set([
-            cleanPhone,
-            cleanPhone.slice(-11),
-            cleanPhone.slice(-10),
-            `55${cleanPhone}`,
-        ])];
-
-        const data = await pg.query(
-            `SELECT id, nome, endereco, bairro_entrega, cidade
-             FROM clientes
-             WHERE empresa_id = $1
-               AND regexp_replace(COALESCE(telefone, ''), '[^0-9]', '', 'g') = ANY($2::text[])
-             ORDER BY id DESC
-             LIMIT 1`,
-            [Number(empresaId), phoneVariations]
-        );
-
-        return data.rows?.[0] || null;
+        if (!Number.isSafeInteger(Number(empresaId)) || Number(empresaId) <= 0) return null;
+        return await findCustomerByPhone(Number(empresaId), telefone);
     } catch (error) {
         console.error('Erro ao verificar cliente:', error);
         return null;
@@ -90,41 +79,109 @@ export async function checkCustomerByPhone(empresaId: number, telefone: string) 
 
 async function ensureCliente(empresaId: number, telefone: string, nome: string, endereco?: string, bairro?: string) {
     try {
-        const data = await pg.list('clientes', {
-            where: { empresa_id: empresaId, telefone },
-        });
-
-        if (data.list && data.list.length > 0) {
-            const existing = data.list[0] as any;
-            await pg.update('clientes', existing.id, {
-                nome: nome || existing.nome,
-                endereco: endereco || existing.endereco,
-                bairro_entrega: bairro || existing.bairro_entrega,
-            });
-            return existing.id;
-        } else {
-            const created = await pg.create('clientes', {
-                empresa_id: empresaId,
-                nome: nome || 'Cliente Cardápio',
-                telefone,
-                endereco: endereco || '',
-                bairro_entrega: bairro || '',
-            }) as any;
-            return created.id;
-        }
+        const customer = await saveCustomerByPhone(empresaId, telefone, {
+            nome, endereco, bairro_entrega: bairro,
+        }, true);
+        return customer?.id ?? null;
     } catch (error) {
         console.error('Erro ao garantir cliente:', error);
         return null;
     }
 }
 
-export async function createPublicOrder(data: CreatePublicOrderData) {
-    let redeemedPoints: { empresaId: number; telefone: string; points: number } | null = null;
-    let orderCreated = false;
+function recoveredPublicOrder(
+    order: { id: number; taxa_entrega?: string | number | null; valor_total?: unknown },
+    dataAgendamento?: string | null,
+) {
+    return {
+        success: true as const,
+        orderId: order.id,
+        total: order.valor_total == null ? null : Number(order.valor_total),
+        taxaEntrega: Number(order.taxa_entrega || 0),
+        taxaEntregaFallback: false,
+        recuperado: true,
+        dataAgendamento: dataAgendamento || null,
+        message: 'O pedido já estava salvo.',
+    };
+}
+
+async function verifyCheckoutHours(data: CreatePublicOrderData) {
     try {
-        if (!data.empresaId || !data.clienteTelefone || !data.itens?.length) {
+        const hours = await checkPublicOrderHours(Number(data.empresaId), data.dataAgendamento);
+        if (hours.accepted) return { success: true as const, scheduledFor: hours.scheduledFor };
+        return { success: false as const, reason: 'store_schedule_changed' as const, availability: hours.availability };
+    } catch (error) {
+        console.error('[PublicOrder] Não foi possível verificar os horários da loja:', error);
+        return {
+            success: false as const,
+            reason: 'store_hours_unavailable' as const,
+            message: 'Não foi possível confirmar o horário da loja. Tente novamente em instantes.',
+        };
+    }
+}
+
+async function assertPublicCouponEnabled(empresa: { id: number; planos?: string; plano?: string }) {
+    const plan = await getActivePublicMenuPlan(empresa);
+    if (!plan || !getPlanAccess(plan).features.coupons) {
+        throw new CheckoutCouponError('Esta loja não está aceitando cupons no cardápio.');
+    }
+}
+
+export async function previewPublicCheckoutCoupon(input: {
+    empresaId: number;
+    codigo: string;
+    itens: OrderItem[];
+}): Promise<{ ok: true; cupom: CheckoutCouponPreview } | { ok: false; message: string }> {
+    try {
+        if (!Number.isSafeInteger(input?.empresaId) || input.empresaId <= 0 || !Array.isArray(input.itens) ||
+            input.itens.length === 0 || typeof input.codigo !== 'string' ||
+            input.codigo.trim().length < 3 || input.codigo.trim().length > 20) {
+            return { ok: false, message: 'Confira o código e os itens do carrinho.' };
+        }
+        const empresa = await pg.findById('empresas', input.empresaId);
+        if (!empresa) return { ok: false, message: 'Loja indisponível.' };
+        // Somente leitura. O valor dos itens vem do catálogo da própria loja.
+        await assertPublicCouponEnabled({ ...empresa, id: input.empresaId });
+        const pricing = await calculatePublicOrderPricing({
+            empresaId: input.empresaId, telefone: '', itens: input.itens, cupomCodigo: input.codigo,
+        });
+        if (!pricing.couponCode || pricing.couponDiscount <= 0) {
+            return { ok: false, message: 'Este cupom não gera desconto para os itens do carrinho.' };
+        }
+        return { ok: true, cupom: {
+            codigo: pricing.couponCode, subtotal: pricing.subtotal, desconto: pricing.couponDiscount,
+        } };
+    } catch (error) {
+        if (error instanceof CheckoutCouponError) return { ok: false, message: error.message };
+        console.error('[Checkout] Erro ao conferir cupom:', error);
+        return { ok: false, message: 'Não foi possível conferir o cupom. Confira os itens e tente novamente.' };
+    }
+}
+
+export async function createPublicOrder(data: CreatePublicOrderData) {
+    let attempt: ReturnType<typeof orderAttempt> = null;
+    try {
+        if (!data.empresaId || !data.itens?.length) {
             throw new Error('Dados incompletos para criar pedido');
         }
+
+        attempt = orderAttempt(Number(data.empresaId), data.chaveReenvio, {
+            canal: 'cardapio_publico',
+            nome: data.clienteNome, telefone: data.clienteTelefone, endereco: data.clienteEndereco,
+            bairro: data.clienteBairro, tipoEntrega: data.tipoEntrega, itens: data.itens,
+            cupom: data.cupomCodigo, pontos: data.pontosUsados, pagamento: data.formaPagamento,
+            agendamento: data.dataAgendamento, troco: data.troco, integrado: data.pagamentoIntegrado,
+        });
+        const previous = await findSubmittedOrder(attempt);
+        if (previous) return recoveredPublicOrder(previous, data.dataAgendamento);
+
+        if (data.tipoEntrega !== 'delivery' && data.tipoEntrega !== 'retirada') {
+            throw new Error('Escolha entrega ou retirada para continuar.');
+        }
+        const contact = validateCheckoutContact(
+            data.clienteTelefone, data.tipoEntrega, data.clienteBairro, splitCheckoutAddress(data.clienteEndereco),
+        );
+        if (!contact.ok) return { success: false as const, reason: 'invalid_contact' as const, issue: contact };
 
         const empresa = await pg.findById('empresas', data.empresaId) as any;
         if (!empresa) {
@@ -135,78 +192,85 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             throw new Error('Esta loja não aceita pagamento em dinheiro');
         }
 
+        const pixIntegrado = data.formaPagamento === 'pix' && empresa.pagamento_integrado !== false;
+        if (data.formaPagamento === 'pix' && typeof data.pagamentoIntegrado === 'boolean' &&
+            data.pagamentoIntegrado !== pixIntegrado) {
+            throw new Error('A loja mudou a forma de receber Pix. Atualize o cardápio e tente novamente.');
+        }
+
+        if (data.tipoEntrega === 'delivery' && empresa.aceita_delivery === false) {
+            return {
+                success: false as const,
+                reason: 'delivery_unavailable' as const,
+                message: 'A loja não está mais aceitando entregas. Volte e escolha retirada para continuar.',
+            };
+        }
+
+        const initialHours = await verifyCheckoutHours(data);
+        if (!initialHours.success) return initialHours;
+
+        if (data.cupomCodigo?.trim()) await assertPublicCouponEnabled({ ...empresa, id: Number(data.empresaId) });
         const pricing = await calculatePublicOrderPricing({
             empresaId: Number(data.empresaId),
-            telefone: data.clienteTelefone,
+            telefone: contact.telefone,
             itens: data.itens,
             cupomCodigo: data.cupomCodigo,
             pontosUsados: data.pontosUsados,
         });
 
-        const tipoEntregaEfetivo: 'delivery' | 'retirada' =
-            data.tipoEntrega === 'delivery' && empresa.aceita_delivery !== false
-                ? 'delivery'
-                : 'retirada';
+        const tipoEntregaEfetivo = data.tipoEntrega;
         const deliveryPricing = await calculatePublicDeliveryFee({
             empresaId: Number(data.empresaId),
             empresa,
             tipoEntrega: tipoEntregaEfetivo,
-            endereco: data.clienteEndereco,
-            bairro: data.clienteBairro,
+            endereco: contact.endereco,
+            bairro: contact.bairro,
         });
-        const taxaEntregaEfetiva = deliveryPricing.taxa;
-        const clienteEnderecoEfetivo = tipoEntregaEfetivo === 'delivery'
-            ? data.clienteEndereco
-            : undefined;
-        const clienteBairroEfetivo = tipoEntregaEfetivo === 'delivery'
-            ? data.clienteBairro
-            : undefined;
-        const subtotalEfetivo = pricing.subtotal;
-        const descontoEfetivo = pricing.discount;
-        const telefonePontos = data.clienteTelefone.replace(/\D/g, '');
-        if (pricing.pointsUsed > 0) {
-            const redemption = await pg.raw<any>(
-                `UPDATE "loyalty_points"
-                 SET pontos_acumulados = COALESCE(pontos_acumulados, 0) - $3
-                 WHERE empresa_id = $1 AND cliente_telefone = $2
-                   AND COALESCE(pontos_acumulados, 0) >= $3
-                   AND COALESCE(pontos_acumulados, 0) - COALESCE(pontos_gastos, 0) >= $3
-                 RETURNING id`,
-                [Number(data.empresaId), telefonePontos, pricing.pointsUsed]
-            );
-            if (!redemption?.length) throw new Error('Os pontos acabaram de ser utilizados. Atualize o carrinho.');
-            redeemedPoints = { empresaId: Number(data.empresaId), telefone: telefonePontos, points: pricing.pointsUsed };
+        const taxaCentavos = checkoutCents(deliveryPricing.taxa);
+        const subtotalCentavos = checkoutCents(pricing.subtotal);
+        const descontoCentavos = checkoutCents(pricing.discount);
+        if (taxaCentavos === null || subtotalCentavos === null || descontoCentavos === null) {
+            throw new Error('Não foi possível calcular o total do pedido. Tente novamente.');
         }
-        const totalEfetivo = Math.max(
-            0,
-            subtotalEfetivo - descontoEfetivo + taxaEntregaEfetiva
-        );
-        const dadosEfetivos: CreatePublicOrderData = {
+        const quote: PublicCheckoutQuote = {
+            subtotal: subtotalCentavos / 100,
+            desconto: descontoCentavos / 100,
+            taxaEntrega: taxaCentavos / 100,
+            total: Math.max(0, subtotalCentavos - descontoCentavos + taxaCentavos) / 100,
+            taxaEntregaFallback: deliveryPricing.fallback,
+        };
+
+        // A different quote is read-only. Neither the order nor its payment
+        // should exist before the person accepts the actual amount.
+        if (!checkoutQuoteMatches(data, quote)) {
+            return { success: false as const, reason: 'quote_changed' as const, quote };
+        }
+
+        // Pricing, including Maps, can outlast a change of opening status.
+        // Verify again close to the write, without repricing an already saved retry.
+        const finalHours = await verifyCheckoutHours(data);
+        if (!finalHours.success) return finalHours;
+
+        const telefonePontos = contact.telefone;
+        const dadosEfetivos = {
             ...data,
+            clienteTelefone: contact.telefone,
             itens: pricing.itens,
-            cupomId: pricing.couponId,
             cupomCodigo: pricing.couponCode,
             pontosUsados: pricing.pointsUsed,
             descontoPontos: pricing.pointsDiscount,
             pontosGanhos: pricing.pointsEarned,
-            subtotal: subtotalEfetivo,
-            desconto: descontoEfetivo,
+            subtotal: quote.subtotal,
+            desconto: quote.desconto,
             tipoEntrega: tipoEntregaEfetivo,
-            taxaEntrega: taxaEntregaEfetiva,
-            clienteEndereco: clienteEnderecoEfetivo,
-            clienteBairro: clienteBairroEfetivo,
-            total: totalEfetivo,
+            taxaEntrega: quote.taxaEntrega,
+            clienteEndereco: contact.endereco,
+            clienteBairro: contact.bairro,
+            total: quote.total,
+            dataAgendamento: finalHours.scheduledFor,
         };
 
-        await ensureCliente(
-            dadosEfetivos.empresaId,
-            dadosEfetivos.clienteTelefone,
-            dadosEfetivos.clienteNome,
-            dadosEfetivos.clienteEndereco,
-            dadosEfetivos.clienteBairro
-        );
-
-        const itensFormatados = dadosEfetivos.itens.map((item: any) => {
+        const itensFormatados = dadosEfetivos.itens.map(item => {
             let produtoNome = item.nome || 'Produto';
             const tamanho = item.tamanho || '';
 
@@ -216,7 +280,7 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
 
             if (item.complementos && item.complementos.length > 0) {
                 const complementosStr = item.complementos
-                    .map((c: any) => c.items.map((i: any) => i.nome).join(', '))
+                    .map(c => c.items.map(i => i.nome).join(', '))
                     .join(' + ');
                 if (complementosStr) {
                     produtoNome += ` (${complementosStr})`;
@@ -224,6 +288,10 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             }
 
             return {
+                id: item.id,
+                isComposite: item.isComposite ?? false,
+                sabores_ids: item.saboresIds ?? [],
+                complements: item.receitaComplementos ?? [],
                 produto: produtoNome,
                 nome: produtoNome,
                 quantidade: item.quantidade,
@@ -255,44 +323,63 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             // Quando o pagamento integrado esta DESATIVADO, a loja recebe o pagamento por fora,
             // entao o pedido vai direto para o painel (Kanban) como 'pendente', sem etapa de cobranca online.
             // Quando ATIVADO, mantem o comportamento anterior: dinheiro vai direto, demais aguardam pagamento.
-            status: dadosEfetivos.pagamentoIntegrado !== false && dadosEfetivos.formaPagamento !== 'dinheiro'
+            status: (dadosEfetivos.formaPagamento === 'pix'
+                ? pixIntegrado
+                : dadosEfetivos.pagamentoIntegrado !== false && dadosEfetivos.formaPagamento !== 'dinheiro')
                 ? 'pagamento_pendente'
                 : (dadosEfetivos.dataAgendamento ? 'agendado' : 'pendente'),
+            ...(pixIntegrado ? { status_pagamento: PIX_NOT_SUBMITTED } : {}),
             origem: 'cardapio_publico',
             criado_em: new Date().toISOString(),
             endereco_entrega: enderecoCompleto,
             bairro_entrega: dadosEfetivos.tipoEntrega === 'retirada' ? '' : (dadosEfetivos.clienteBairro || ''),
         };
 
+        const notes = [dadosEfetivos.observacoes];
         if (dadosEfetivos.dataAgendamento) {
             orderPayload.data_agendamento = dadosEfetivos.dataAgendamento;
-            orderPayload.observacoes = dadosEfetivos.observacoes
-                ? `${dadosEfetivos.observacoes}\n📅 Agendado para: ${new Date(dadosEfetivos.dataAgendamento).toLocaleString('pt-BR')}`
-                : `📅 Agendado para: ${new Date(dadosEfetivos.dataAgendamento).toLocaleString('pt-BR')}`;
+            notes.push(`📅 Agendado para: ${formatarHorarioPedido(dadosEfetivos.dataAgendamento)}`);
         }
-
         if (dadosEfetivos.tipoEntrega === 'delivery' && enderecoCompleto && enderecoCompleto !== 'Retirada no balcão') {
-            orderPayload.observacoes = dadosEfetivos.observacoes
-                ? `${dadosEfetivos.observacoes}\n📍 Endereço: ${enderecoCompleto}`
-                : `📍 Endereço: ${enderecoCompleto}`;
+            notes.push(`📍 Endereço: ${enderecoCompleto}`);
         }
+        if (notes.some(Boolean)) orderPayload.observacoes = notes.filter(Boolean).join('\n');
 
-        console.log('[createPublicOrder] Payload being sent:', {
-            endereco_entrega: orderPayload.endereco_entrega,
-            bairro_entrega: orderPayload.bairro_entrega,
-            tipo_entrega: orderPayload.tipo_entrega,
-            observacoes: orderPayload.observacoes,
-        });
+        const verifyStock = isControleEstoqueAtivo(empresa);
+        const { order, created } = await insertSubmittedOrder(orderPayload, attempt,
+            verifyStock || pricing.pointsUsed > 0 || pricing.couponId != null ? async (client, saved) => {
+                if (verifyStock) {
+                    await reservePublicOrderStock({ id: saved.id, empresa_id: dadosEfetivos.empresaId, itens: itensFormatados }, client);
+                }
+                if (pricing.couponId != null) {
+                    // Só o vencedor da inserção idempotente reserva/consome o uso.
+                    await client.query(
+                        'UPDATE pedidos SET cupom_checkout_id = $3 WHERE id = $1 AND empresa_id = $2',
+                        [saved.id, dadosEfetivos.empresaId, pricing.couponId],
+                    );
+                }
+                if (!(pricing.pointsUsed > 0)) return;
+                const redemption = await client.query(
+                    `UPDATE "loyalty_points"
+                     SET pontos_acumulados = COALESCE(pontos_acumulados, 0) - $3
+                     WHERE empresa_id = $1 AND cliente_telefone = $2
+                       AND COALESCE(pontos_acumulados, 0) >= $3
+                       AND COALESCE(pontos_acumulados, 0) - COALESCE(pontos_gastos, 0) >= $3
+                     RETURNING id`,
+                    [Number(data.empresaId), telefonePontos, pricing.pointsUsed],
+                );
+                if (!redemption.rows.length) throw new Error('Os pontos acabaram de ser utilizados. Atualize o carrinho.');
+            } : undefined,
+        );
+        if (!created) return recoveredPublicOrder(order, finalHours.scheduledFor);
 
-        const order = await pg.create('pedidos', orderPayload) as any;
-        orderCreated = true;
-        redeemedPoints = null;
-
-        if (pricing.couponId) {
-            incrementCouponUsage(pricing.couponId).catch(err =>
-                console.error('Erro ao incrementar uso do cupom:', err)
-            );
-        }
+        await ensureCliente(
+            dadosEfetivos.empresaId,
+            dadosEfetivos.clienteTelefone,
+            dadosEfetivos.clienteNome === 'Cliente Cardápio' ? '' : dadosEfetivos.clienteNome,
+            dadosEfetivos.clienteEndereco,
+            dadosEfetivos.clienteBairro
+        );
 
         const aguardaPagamento = orderPayload.status === 'pagamento_pendente';
         const mensagemCliente = aguardaPagamento
@@ -306,7 +393,7 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             notifyOwnerNewOrder(dadosEfetivos, order.id, itensFormatados, enderecoCompleto)
                 .catch(err => console.error('Erro ao notificar dono sobre novo pedido:', err));
 
-            notifyNewOrder(Number(dadosEfetivos.empresaId), {
+            if (orderPayload.status !== 'agendado') notifyNewOrder(Number(dadosEfetivos.empresaId), {
                 id: order.id,
                 clienteNome: dadosEfetivos.clienteNome,
                 total: dadosEfetivos.total,
@@ -316,24 +403,24 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
         revalidatePath('/dashboard/expedition');
 
         return {
-            success: true,
+            success: true as const,
             orderId: order.id,
-            taxaEntrega: taxaEntregaEfetiva,
+            total: quote.total,
+            taxaEntrega: quote.taxaEntrega,
             taxaEntregaFallback: deliveryPricing.fallback,
+            recuperado: false,
+            dataAgendamento: finalHours.scheduledFor,
             message: 'Pedido criado com sucesso!',
         };
     } catch (error: any) {
-        if (redeemedPoints && !orderCreated) {
-            try {
-                await pg.raw<any>(
-                    `UPDATE "loyalty_points"
-                     SET pontos_acumulados = COALESCE(pontos_acumulados, 0) + $3
-                     WHERE empresa_id = $1 AND cliente_telefone = $2`,
-                    [redeemedPoints.empresaId, redeemedPoints.telefone, redeemedPoints.points]
-                );
-            } catch (rollbackError) {
-                console.error('Erro ao restaurar pontos após falha no pedido:', rollbackError);
-            }
+        if (error instanceof CheckoutCouponError || isCouponReservationUnavailable(error)) {
+            const previous = await findSubmittedOrder(attempt);
+            if (previous) return recoveredPublicOrder(previous, data.dataAgendamento);
+            const message = error instanceof CheckoutCouponError ? error.message : 'O cupom acabou de ficar indisponível para este pedido.';
+            return { success: false as const, reason: 'coupon_unavailable' as const, message };
+        }
+        if (error instanceof CheckoutStockError) {
+            return { success: false as const, reason: error.reason, message: error.message };
         }
         console.error('Erro ao criar pedido público:', error);
         throw new Error(error.message || 'Erro ao criar pedido');
@@ -347,7 +434,7 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
  * - Remetente: numero central da ZapFlash (zapflow_ativacao)
  */
 async function notifyOwnerNewOrder(
-    data: CreatePublicOrderData,
+    data: Pick<CreatePublicOrderData, 'empresaId' | 'clienteNome' | 'clienteTelefone' | 'tipoEntrega' | 'total' | 'formaPagamento' | 'observacoes'>,
     orderId: number,
     itensFormatados: any[],
     enderecoCompleto: string,
@@ -410,22 +497,47 @@ export async function getOrderStatus(orderId: number) {
     }
 }
 
+async function hasPublicPaymentConfirmation(orderId: number, method: 'pix' | 'cartao'): Promise<boolean> {
+    if (!Number.isInteger(orderId) || orderId <= 0) return false;
+    const result = await pg.query(
+        `SELECT status_pagamento
+           FROM pedidos
+          WHERE id = $1 AND origem = 'cardapio_publico'
+            AND COALESCE(NULLIF(forma_pagamento, ''), tipo_pagamento) = $2`,
+        [orderId, method],
+    );
+    const order = result.rows[0];
+    return !!order && isPixPaymentApproved(order);
+}
+
+export async function hasPixPaymentConfirmation(orderId: number): Promise<boolean> {
+    return hasPublicPaymentConfirmation(orderId, 'pix');
+}
+
+export async function hasCardPaymentConfirmation(orderId: number): Promise<boolean> {
+    return hasPublicPaymentConfirmation(orderId, 'cartao');
+}
+
 export async function updateOrderStatusPublic(orderId: number, status: string) {
     const user = await getMe();
     if (!user?.empresaId) {
         throw new Error('Nao autorizado');
     }
+    if (status !== 'pendente' && status !== 'cancelado') throw new Error('Status não permitido nesta ação');
     try {
-        const order = await pg.findById('pedidos', orderId) as any;
+        const order = await pg.findById<PedidoRow>('pedidos', orderId);
         if (!order || Number(order.empresa_id) !== Number(user.empresaId)) {
             throw new Error('Pedido nao encontrado');
         }
-        await pg.update('pedidos', orderId, { status });
+        assertCanMoveOrderWithPix(order, status);
+        if (status === 'cancelado') await cancelDriverOrder(orderId, user.empresaId);
+        else if (needsScheduleGuard(order, status)) await moveReleasedScheduledOrder(order, status);
+        else await updateOpenOrderStatus(order, status);
         revalidatePath('/dashboard/expedition');
         return { success: true };
     } catch (error) {
         console.error('Erro ao atualizar status:', error);
-        throw new Error('Erro ao atualizar status');
+        throw error;
     }
 }
 

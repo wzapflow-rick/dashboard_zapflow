@@ -12,14 +12,14 @@ interface Rating {
     pedido_id: number;
     telefone_cliente: string;
     nota_comida: number;
-    nota_entrega: number;
+    nota_entrega: number | null;
     comentario?: string;
     created_at: string;
 }
 
 interface AverageData {
     media_comida: string;
-    media_entrega: string;
+    media_entrega: string | null;
     total_avaliacoes: number;
     notas_comida: Record<string, number>;
     notas_entrega: Record<string, number>;
@@ -145,8 +145,10 @@ export default function RatingsPage() {
                                 </div>
                                 <span className="text-sm text-slate-500 dark:text-slate-400">Média Entrega</span>
                             </div>
-                            <p className="text-3xl font-black text-blue-600">{average?.media_entrega || '0.0'}</p>
-                            <p className="text-xs text-slate-400 mt-1">{getStarDisplay(Math.round(Number(average?.media_entrega || 0)))}</p>
+                            <p className="text-3xl font-black text-blue-600">{average?.media_entrega ?? 'Sem notas'}</p>
+                            {average?.media_entrega != null && (
+                                <p className="text-xs text-slate-400 mt-1">{getStarDisplay(Math.round(Number(average.media_entrega)))}</p>
+                            )}
                         </div>
 
                         <div className="bg-white dark:bg-zinc-900 p-6 rounded-2xl border border-slate-200 dark:border-zinc-800/60">
@@ -199,7 +201,7 @@ export default function RatingsPage() {
                                                 </div>
                                                 <div>
                                                     <p className="text-xs text-slate-500 dark:text-slate-400 mb-1">Entrega</p>
-                                                    <div className="text-lg">{getStarDisplay(rating.nota_entrega)}</div>
+                                                    <div className="text-lg">{rating.nota_entrega == null ? 'Não se aplica' : getStarDisplay(rating.nota_entrega)}</div>
                                                 </div>
                                             </div>
 

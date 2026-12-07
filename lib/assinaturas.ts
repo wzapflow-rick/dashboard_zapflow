@@ -24,7 +24,10 @@ export interface Assinatura {
 /**
  * Busca assinatura por empresa_id
  */
-export async function getAssinaturaByEmpresaId(empresaId: number): Promise<Assinatura | null> {
+export async function getAssinaturaByEmpresaId(
+  empresaId: number,
+  { failOnError = false }: { failOnError?: boolean } = {},
+): Promise<Assinatura | null> {
   try {
     const result = await db.query(
       `SELECT * FROM assinaturas WHERE empresa_id = $1 ORDER BY created_at DESC LIMIT 1`,
@@ -33,6 +36,7 @@ export async function getAssinaturaByEmpresaId(empresaId: number): Promise<Assin
     return result.rows[0] || null;
   } catch (error) {
     console.error('[Assinaturas] Erro ao buscar por empresa_id:', error);
+    if (failOnError) throw new Error('Não foi possível confirmar o preço da assinatura. Tente novamente.');
     return null;
   }
 }

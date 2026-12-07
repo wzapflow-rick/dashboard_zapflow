@@ -1,4 +1,6 @@
-import { getDashboardNavigation, isDashboardRouteActive } from './dashboard-navigation';
+import { getDashboardMobileNavigation, getDashboardNavigation, isDashboardRouteActive } from './dashboard-navigation';
+
+import { getPlanAccess } from './plan-access';
 
 function itemNames(items: ReturnType<typeof getDashboardNavigation>['main']) {
   return items.map((item) => item.name);
@@ -6,13 +8,14 @@ function itemNames(items: ReturnType<typeof getDashboardNavigation>['main']) {
 
 describe('getDashboardNavigation', () => {
   it('keeps all admin routes except inventory when inventory control is disabled', () => {
-    const { main, management } = getDashboardNavigation({ role: 'admin', controle_estoque: false });
+    const { main, management } = getDashboardNavigation({ role: 'admin', controle_estoque: false, planFeatures: getPlanAccess('elite').features });
 
     expect(itemNames(main)).toEqual([
       'Visão Geral',
       'Cardápio',
       'Expedição',
       'Mesas',
+      'Inteligência',
       'Clientes',
       'Marketing',
     ]);
@@ -33,9 +36,9 @@ describe('getDashboardNavigation', () => {
   });
 
   it('keeps only manager routes for a manager', () => {
-    const { main, management } = getDashboardNavigation({ role: 'gerente', controle_estoque: true });
+    const { main, management } = getDashboardNavigation({ role: 'gerente', controle_estoque: true, planFeatures: getPlanAccess('elite').features });
 
-    expect(itemNames(main)).toEqual(['Visão Geral', 'Expedição', 'Mesas', 'Clientes']);
+    expect(itemNames(main)).toEqual(['Visão Geral', 'Expedição', 'Mesas', 'Inteligência', 'Clientes']);
     expect(itemNames(management)).toEqual(['Avaliações', 'Acertos', 'Relatórios']);
   });
 
@@ -45,6 +48,29 @@ describe('getDashboardNavigation', () => {
     expect(itemNames(main)).toEqual(['Expedição', 'Mesas', 'Clientes']);
     expect(management).toEqual([]);
   });
+  it.each([
+    ['admin', true],
+    ['gerente', true],
+    ['atendente', false],
+    ['cozinheiro', false],
+    ['desconhecido', false],
+    [undefined, false],
+  ] as const)('alinha Inteligência no desktop, dock e atalho móvel legado para %s', (role, allowed) => {
+    const user = { role, planFeatures: getPlanAccess('start').features };
+    const main = getDashboardNavigation(user).main;
+    const mobile = getDashboardMobileNavigation(user);
+    expect(main.some(item => item.href === '/dashboard/insights')).toBe(allowed);
+    expect(mobile.some(item => item.href === '/dashboard/insights')).toBe(allowed);
+  });
+
+  it('mantém a regra separada de Relatórios conforme o plano', () => {
+    const { main, management } = getDashboardNavigation({
+      role: 'admin', planFeatures: getPlanAccess('start').features,
+    });
+    expect(itemNames(main)).toContain('Inteligência');
+    expect(itemNames(management)).not.toContain('Relatórios');
+  });
+
 });
 
 describe('isDashboardRouteActive', () => {

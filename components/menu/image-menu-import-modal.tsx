@@ -461,10 +461,14 @@ export default function ImageMenuImportModal({
   };
 
   const deleteCategory = async (category: MenuCategory) => {
-    if (!window.confirm(`Excluir a categoria “${category.nome}”? Os produtos vinculados ficarão sem categoria.`)) return;
+    if (!window.confirm(`Excluir a categoria “${category.nome}”? Ela só será excluída se não tiver produtos.`)) return;
     setDeletingCategoryId(category.id);
     try {
-      await deleteCompanyCategoryForAdmin(empresaId, category.id);
+      const result = await deleteCompanyCategoryForAdmin(empresaId, category.id);
+      if (!result.success) {
+        toast.error(result.message);
+        return;
+      }
       await refreshMenu();
       toast.success('Categoria excluída.');
     } catch (error) {

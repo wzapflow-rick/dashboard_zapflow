@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { requireAdminSession } from '@/lib/admin-session';
 import { getMe } from '@/lib/session-server';
 import { pg } from '@/lib/postgres';
+import { deleteEmptyCategory } from '@/lib/category-removal';
 import { CategorySchema, ProductSchema } from '@/lib/validations';
 import {
   CATEGORIAS_TABLE,
@@ -338,14 +339,10 @@ export async function deleteCompanyCategoryForAdmin(empresaId: number, categoryI
   await findCompany(empresaId);
   if (!Number.isInteger(categoryId) || categoryId <= 0) throw new Error('Categoria inválida.');
 
-  const category = await pg.findById(CATEGORIAS_TABLE, categoryId) as any;
-  if (!category || Number(category.empresa_id) !== empresaId) {
-    throw new Error('A categoria não pertence à empresa selecionada ou já foi removida.');
-  }
-
-  await pg.delete(CATEGORIAS_TABLE, categoryId);
+  const result = await deleteEmptyCategory(empresaId, categoryId);
+  if (!result.success) return result;
   revalidatePath('/admin/empresas');
-  return { success: true };
+  return { success: true as const };
 }
 
 /**

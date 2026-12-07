@@ -2,7 +2,9 @@
 
 import { pg } from '@/lib/postgres';
 import { getPlatformMpAccessToken } from '@/lib/mercadopago-token';
-import { SUBSCRIPTION_PLANS, type SubscriptionPlanId } from '@/lib/constants';
+import { SUBSCRIPTION_PLANS, isTrialPlan, normalizePlanName, type SubscriptionPlanId } from '@/lib/constants';
+import { getAssinaturaByEmpresaId } from '@/lib/assinaturas';
+import { isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 import { getMe } from '@/lib/session-server';
 
 const MP_ACCESS_TOKEN = getPlatformMpAccessToken();
@@ -107,19 +109,12 @@ export async function generatePixPayment(empresaId: number, plano: SubscriptionP
       return { success: false, error: 'Empresa nao encontrada' };
     }
 
-    // Buscar valor personalizado da assinatura
-    const assinaturaResult = await pg.query(
-      'SELECT valor FROM assinaturas WHERE empresa_id = $1 LIMIT 1',
-      [empresaId]
-    );
-    
-    // Usar valor personalizado se existir e for maior que 0, senao usa preco do plano
-    const assinatura = assinaturaResult?.rows?.[0];
-    const valorCobranca = assinatura?.valor && Number(assinatura.valor) > 0 
-      ? Number(assinatura.valor) 
-      : plan.price;
-
-    console.log(`[Billing] Gerando PIX para empresa ${empresaId}: valor personalizado = ${assinatura?.valor}, valor final = ${valorCobranca}`);
+    const assinatura = await getAssinaturaByEmpresaId(empresaId, { failOnError: true });
+    if (!assinatura && isTrialPlan(empresa.planos)) {
+      return { success: false, error: 'Não foi possível confirmar a promoção desta conta.' };
+    }
+    const valorCobranca = resolveSubscriptionPrice(plano, assinatura);
+    if (valorCobranca === null) return { success: false, error: 'Plano inválido para cobrança' };
 
     const preference = {
       items: [
@@ -200,20 +195,15 @@ export async function generateCheckoutLink(empresaId: number) {
       return { success: false, error: 'Empresa nao encontrada' };
     }
 
-    // Busca plano e valor da assinatura
-    const assinaturaResult = await pg.query(
-      'SELECT plano, valor FROM assinaturas WHERE empresa_id = $1 ORDER BY id DESC LIMIT 1',
-      [empresaId]
-    );
-    const assinatura = assinaturaResult?.rows?.[0] as any;
-
-    const planoId = (assinatura?.plano || empresa.planos || 'start') as SubscriptionPlanId;
-    const plan = SUBSCRIPTION_PLANS[String(planoId).toUpperCase() as keyof typeof SUBSCRIPTION_PLANS];
-
-    // Usa valor personalizado se existir e for maior que 0, senao usa preco do plano
-    const valorCobranca = assinatura?.valor && Number(assinatura.valor) > 0
-      ? Number(assinatura.valor)
-      : (plan?.price || 0);
+    const assinatura = await getAssinaturaByEmpresaId(empresaId, { failOnError: true });
+    if (!assinatura && isTrialPlan(empresa.planos)) {
+      return { success: false, error: 'Não foi possível confirmar a promoção desta conta.' };
+    }
+    const planoId = isPartnershipTrial(assinatura)
+      ? 'start'
+      : normalizePlanName(assinatura?.plano || empresa.planos || 'start');
+    const plan = SUBSCRIPTION_PLANS[planoId.toUpperCase() as keyof typeof SUBSCRIPTION_PLANS];
+    const valorCobranca = resolveSubscriptionPrice(planoId, assinatura);
 
     if (!valorCobranca || valorCobranca <= 0) {
       return { success: false, error: 'Valor da assinatura invalido' };

@@ -6,6 +6,7 @@ import { getStatusLoja, type Horario } from '@/lib/horarios';
 import { CRM_INSTANCE } from '@/lib/crm-consentimento';
 import { tratarMensagemCrm } from '@/lib/crm-entrada';
 import { maskPhoneForLog } from '@/lib/logger';
+import { customerHasHumanMode } from '@/lib/customer-records';
 
 const EVO_API_URL = process.env.EVOLUTION_API_URL || 'https://evo.wzapflow.com.br';
 const EVO_API_KEY = process.env.EVOLUTION_API_KEY || '';
@@ -82,19 +83,44 @@ function resolveSenderPhone(key: any): string {
   return alt ? extractPhoneFromJid(alt) : remoteJid;
 }
 
+type GreetingBlock = 'human_mode' | 'customer_mode_unavailable';
+type GreetingSendResult = 'sent' | 'failed' | GreetingBlock;
+
+async function getGreetingBlock(empresaId: number, phone: string): Promise<GreetingBlock | null> {
+  try {
+    return await customerHasHumanMode(empresaId, phone) ? 'human_mode' : null;
+  } catch (error) {
+    console.error('[BOT] Não foi possível verificar o modo de atendimento:', error);
+    // Falha de consulta não é a mesma coisa que ausência de uma preferência.
+    return 'customer_mode_unavailable';
+  }
+}
+
+function greetingBlockedResponse(block: GreetingBlock, sent = 0) {
+  if (block === 'customer_mode_unavailable' && sent === 0) {
+    return NextResponse.json({ received: false, reason: block, retryable: true }, { status: 503 });
+  }
+  return NextResponse.json({ received: true, ignored: block, messages_sent: sent });
+}
+
 /**
  * Enviar mensagem via Evolution API
  */
-async function sendMessage(instanceName: string, phone: string, text: string): Promise<boolean> {
+async function sendMessage(empresaId: number, instanceName: string, phone: string, text: string): Promise<GreetingSendResult> {
   const url = `${EVO_API_URL}/message/sendText/${instanceName}`;
   const MAX_TENTATIVAS = 3;
 
   if (!EVO_API_KEY) {
     console.error('[BOT] EVOLUTION_API_KEY ausente — impossivel enviar mensagem. Configure a variavel de ambiente.');
-    return false;
+    return 'failed';
   }
 
   for (let tentativa = 1; tentativa <= MAX_TENTATIVAS; tentativa++) {
+    // Releia a preferência antes de cada envio externo, inclusive depois de
+    // um intervalo entre mensagens ou de uma espera para nova tentativa.
+    const block = await getGreetingBlock(empresaId, phone);
+    if (block) return block;
+
     try {
       console.log(`[BOT] Enviando mensagem para ${maskPhoneForLog(phone)} via ${instanceName} (tentativa ${tentativa}/${MAX_TENTATIVAS})`);
 
@@ -117,7 +143,7 @@ async function sendMessage(instanceName: string, phone: string, text: string): P
 
       if (response.ok) {
         console.log(`[BOT] Mensagem enviada com sucesso`);
-        return true;
+        return 'sent';
       }
 
       const errorText = await response.text();
@@ -125,7 +151,7 @@ async function sendMessage(instanceName: string, phone: string, text: string): P
 
       // Erros 4xx (exceto 429) sao definitivos — nao adianta repetir.
       if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-        return false;
+        return 'failed';
       }
     } catch (error) {
       console.error(`[BOT] Falha de rede ao enviar (tentativa ${tentativa}):`, error);
@@ -138,7 +164,7 @@ async function sendMessage(instanceName: string, phone: string, text: string): P
   }
 
   console.error(`[BOT] Esgotadas as ${MAX_TENTATIVAS} tentativas de envio para ${maskPhoneForLog(phone)}`);
-  return false;
+  return 'failed';
 }
 
 /**
@@ -700,6 +726,10 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ received: true, bot_disabled: true });
       }
       
+      // Modo humano não deve consumir a trava de saudação ou o cooldown.
+      const block = await getGreetingBlock(empresa.id, phone);
+      if (block) return greetingBlockedResponse(block);
+
       // 4. Verificar se ja foi contatado recentemente (verificacao completa no banco - 1 hora)
       const fullCheckResult = await wasRecentlyContacted(empresa.id, phone);
       if (fullCheckResult) {
@@ -780,8 +810,18 @@ export async function POST(req: NextRequest) {
       let enviadas = 0;
       
       for (let i = 0; i < mensagens.length; i++) {
-        const success = await sendMessage(instanceName, phone, mensagens[i]);
-        if (success) enviadas++;
+        const result = await sendMessage(empresa.id, instanceName, phone, mensagens[i]);
+        if (result === 'human_mode' || result === 'customer_mode_unavailable') {
+          if (enviadas === 0) {
+            await releaseSaudacao(empresa.id, phone);
+            recentContactsCache.delete(lockKey);
+          } else {
+            // Já houve envio: preserve o cooldown para não repetir a saudação parcial.
+            await markAsContacted(empresa.id, phone);
+          }
+          return greetingBlockedResponse(result, enviadas);
+        }
+        if (result === 'sent') enviadas++;
         
         // Delay entre mensagens (exceto na ultima)
         if (i < mensagens.length - 1) {

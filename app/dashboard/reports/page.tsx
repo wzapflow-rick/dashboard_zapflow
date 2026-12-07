@@ -4,16 +4,13 @@ import { getMe } from '@/lib/session-server';
 import { EMPRESAS_TABLE } from '@/lib/tables';
 import { pg } from '@/lib/postgres';
 import { getPlanAccess, isTestCompanyRecord } from '@/lib/plan-access';
+import { reportDateKey } from '@/lib/report-dates';
 import { notFound } from 'next/navigation';
 import { ReportsView, type DateRange, type MonthlyRow, type ReportData } from '@/components/reports/reports-view';
 
 function currentMonthRange(): DateRange {
-    const today = new Date();
-    const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
-    return {
-        start: firstDay.toISOString().split('T')[0],
-        end: today.toISOString().split('T')[0],
-    };
+    const end = reportDateKey();
+    return { start: `${end.slice(0, 7)}-01`, end };
 }
 
 export default async function ReportsPage() {

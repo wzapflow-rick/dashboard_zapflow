@@ -2,16 +2,20 @@
 
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useId, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { ShoppingCart, X, Plus, Minus, Trash2, Tag, Star, Check, Sparkles, CreditCard, Banknote, QrCode, MapPin, Phone, User, ChevronRight, ArrowLeft, AlertCircle, Copy, CheckCircle, Edit2, MessageSquare } from 'lucide-react';
 import { useCart } from './cart-context';
 import { cn } from '@/lib/utils';
-import { validateCoupon } from '@/app/actions/coupons';
-import { createPublicOrder } from '@/app/actions/public-orders';
+import { formatarHorarioPedido } from '@/lib/horarios';
+import { normalizeCheckoutPhone, splitCheckoutAddress, validateCheckoutAddress, validateCheckoutContact, type CheckoutContactField } from '@/lib/public-checkout-contact';
+import type { PublicCheckoutQuote } from '@/lib/public-checkout-quote';
+import { createPublicOrder, previewPublicCheckoutCoupon } from '@/app/actions/public-orders';
 import { getClientPoints, getLoyaltyConfig } from '@/app/actions/loyalty';
 import { calculateDeliveryFee, geocodeAddress, getDeliveryConfig, getAvailableBairros, getDeliveryRateByBairro } from '@/app/actions/delivery';
-import { createPayment } from '@/app/actions/mercadopago';
+import { createPayment, getCheckoutPixStatus, resumeCheckoutPix } from '@/app/actions/mercadopago';
+import { forgetPixCheckoutKey, readPixCheckoutKey, storePixCheckoutKey } from '@/lib/pix-checkout-session';
+import { canReplaceCheckoutPix, type PixCheckoutStatus } from '@/lib/pix-checkout-state';
 import { toast } from 'sonner';
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
@@ -29,6 +33,7 @@ interface CartProps {
   pagamentoIntegrado?: boolean;
   aceitaDelivery?: boolean;
   aceitaDinheiro?: boolean;
+  aceitaCupom?: boolean;
   lojaAberta?: boolean;
   proximaAberturaIso?: string | null;
   proximaAberturaLabel?: string | null;
@@ -48,28 +53,42 @@ const formatPrice = (price: number) => {
   return `R$ ${price.toFixed(2).replace('.', ',')}`;
 };
 
-const formatPhone = (value: string) => {
-  const numbers = value.replace(/\D/g, '').slice(0, 11);
-  if (numbers.length <= 2) return numbers;
-  if (numbers.length <= 7) return `(${numbers.slice(0, 2)}) ${numbers.slice(2)}`;
-  return `(${numbers.slice(0, 2)}) ${numbers.slice(2, 7)}-${numbers.slice(7)}`;
-};
-
-export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCidade, empresaEstado, clienteTelefone, upsellProducts = [], pagamentoIntegrado = true, aceitaDelivery = true, aceitaDinheiro = true, lojaAberta = true, proximaAberturaIso = null, proximaAberturaLabel = null }: CartProps) {
+export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCidade, empresaEstado, clienteTelefone, upsellProducts = [], pagamentoIntegrado = true, aceitaDelivery = true, aceitaDinheiro = true, aceitaCupom = false, lojaAberta = true, proximaAberturaIso = null, proximaAberturaLabel = null }: CartProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [step, setStep] = useState<CheckoutStep>('cart');
   const [cupomInput, setCupomInput] = useState('');
-  const [loadingCupom, setLoadingCupom] = useState(false);
+  const couponFieldId = useId();
+  const [couponRequest, setCouponRequest] = useState<{ code: string; attempt: number } | null>(null);
+  const [couponResponse, setCouponResponse] = useState<{
+    key: string; value: Awaited<ReturnType<typeof previewPublicCheckoutCoupon>>;
+  } | null>(null);
   const [cupomError, setCupomError] = useState('');
   const [showUpsell, setShowUpsell] = useState(false);
   const [loading, setLoading] = useState(false);
   const [orderId, setOrderId] = useState<number | null>(null);
+  const [savedOrderTotal, setSavedOrderTotal] = useState<number | null>(null);
+  const [updatedQuote, setUpdatedQuote] = useState<{
+    selection: string;
+    previousTotal: number;
+    quote: PublicCheckoutQuote;
+  } | null>(null);
+  const checkoutAttempt = useRef<string | null>(null);
+  const retainedPixAttempt = useRef(false);
+  const submittingOrder = useRef(false);
+  const [pixRecovery, setPixRecovery] = useState<'checking' | 'missing' | 'unavailable' | 'idle'>('checking');
+  const [restoredPix, setRestoredPix] = useState(false);
+  const restoredPixRef = useRef(false);
+  const [recoveryRun, setRecoveryRun] = useState(0);
 
   // Customer data
+  const contactFormId = useId();
+  const [contactIssue, setContactIssue] = useState<{ field: CheckoutContactField; message: string } | null>(null);
   const [customerData, setCustomerData] = useState({
     nome: '',
     telefone: clienteTelefone || '',
-    endereco: '',
+    logradouro: '',
+    numero: '',
+    complemento: '',
     bairro: '',
     cidade: '',
   });
@@ -97,9 +116,10 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
   });
 
   // Mercado Pago payment state
-  const [mpLoading, setMpLoading] = useState(false);
-  const [mpQrCode, setMpQrCode] = useState<string | null>(null);
-  const [mpQrCodeBase64, setMpQrCodeBase64] = useState<string | null>(null);
+  const [pixStatus, setPixStatus] = useState<PixCheckoutStatus | null>(null);
+  const [pixQr, setPixQr] = useState<{ attemptId: string; code: string; base64?: string } | null>(null);
+  const pixVersion = useRef(0);
+  const pixChecking = useRef(false);
   const [mpCopied, setMpCopied] = useState(false);
   const [showCardForm, setShowCardForm] = useState(false);
   const [cardPaymentPending, setCardPaymentPending] = useState(false);
@@ -108,25 +128,89 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
   const [usePoints, setUsePoints] = useState(false);
   const [loyaltyConfig, setLoyaltyConfig] = useState<{ pontos_para_desconto: number; desconto_valor: number } | null>(null);
 
-  // Scheduling
-  const [agendarPedido, setAgendarPedido] = useState(false);
-  const [dataAgendamento, setDataAgendamento] = useState('');
-  const [horaAgendamento, setHoraAgendamento] = useState('');
+  const [scheduleUpdate, setScheduleUpdate] = useState<{
+    aberto: boolean;
+    proximaAbertura: { iso: string; label: string } | null;
+  } | null>(null);
+  const [savedSchedule, setSavedSchedule] = useState<string | null>(null);
+  const openForCheckout = scheduleUpdate?.aberto ?? lojaAberta;
+  const openingForCheckout = scheduleUpdate
+    ? scheduleUpdate.proximaAbertura
+    : proximaAberturaIso ? { iso: proximaAberturaIso, label: proximaAberturaLabel } : null;
+  const scheduledFor = openForCheckout ? null : openingForCheckout?.iso ?? null;
+  const scheduleLabel = openingForCheckout?.label || (scheduledFor && formatarHorarioPedido(scheduledFor));
+  const closingBlocksCheckout = !orderId && !openForCheckout && !scheduledFor;
+  const savedScheduleLabel = savedSchedule && formatarHorarioPedido(savedSchedule);
 
   const {
     items,
-    cupom,
     addItem,
     removeItem,
     updateQuantity,
-    setCupom,
     clearCart,
     subtotal,
-    desconto,
-    total,
     pontosGanhos,
     itemCount
   } = useCart();
+
+  const checkoutItems = useMemo(() => items.map(item => ({
+    id: item.productId,
+    nome: item.nome,
+    preco: item.preco,
+    quantidade: item.quantidade,
+    complementos: item.complementos,
+    tamanho: item.tamanho,
+    isComposite: item.isComposite,
+    sabores: item.sabores,
+    observacao: item.observacao,
+  })), [items]);
+
+  const couponKey = aceitaCupom && empresaId && checkoutItems.length && couponRequest && !orderId
+    ? JSON.stringify([empresaId, couponRequest, checkoutItems]) : null;
+  const currentCoupon = couponKey && couponResponse?.key === couponKey ? couponResponse.value : null;
+  const loadingCupom = Boolean(couponKey && !currentCoupon);
+  const couponReviewRequired = couponKey !== null && currentCoupon?.ok === false;
+  const cupom = currentCoupon?.ok ? currentCoupon.cupom : null;
+  const couponFeedback = cupomError || (currentCoupon?.ok === false ? currentCoupon.message : '');
+  const desconto = cupom?.desconto ?? 0;
+  const pricedSubtotal = cupom?.subtotal ?? subtotal;
+
+  useEffect(() => {
+    if (!couponKey || !empresaId || !couponRequest) return;
+    let active = true;
+    // Uma mudança de quantidade/refeição invalida o desconto exibido imediatamente.
+    const timer = setTimeout(() => {
+      void previewPublicCheckoutCoupon({ empresaId, codigo: couponRequest.code, itens: checkoutItems })
+        .then(value => { if (active) setCouponResponse({ key: couponKey, value }); })
+        .catch(() => {
+          if (active) setCouponResponse({ key: couponKey, value: {
+            ok: false, message: 'Não foi possível conferir o cupom. Tente novamente ou remova o código.',
+          } });
+        });
+    }, 200);
+    return () => { active = false; clearTimeout(timer); };
+  }, [couponKey, couponRequest, checkoutItems, empresaId]);
+
+  const removeCoupon = () => {
+    setCouponRequest(null);
+    setCouponResponse(null);
+    setCupomInput('');
+    setCupomError('');
+    setUpdatedQuote(null);
+  };
+
+  const applyCoupon = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const code = cupomInput.trim().toUpperCase();
+    if (code.length < 3 || code.length > 20) {
+      setCupomError('Digite um código de 3 a 20 caracteres.');
+      return;
+    }
+    setCupomError('');
+    setUpdatedQuote(null);
+    setCouponResponse(null);
+    setCouponRequest(previous => ({ code, attempt: (previous?.attempt ?? 0) + 1 }));
+  };
 
   // Cálculo do desconto por pontos
   const pontosDisponiveis = clientPoints || 0;
@@ -137,15 +221,30 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
   }, [pontosDisponiveis, loyaltyConfig]);
 
   const descontoPontos = usePoints && pontosDisponiveis >= (loyaltyConfig?.pontos_para_desconto || 100)
-    ? Math.min(maxDescontoPorPontos, subtotal - desconto)
+    ? Math.min(maxDescontoPorPontos, pricedSubtotal - desconto)
     : 0;
 
   const pontosASeremUsados = usePoints && descontoPontos > 0 && loyaltyConfig
     ? Math.floor(descontoPontos / loyaltyConfig.desconto_valor) * loyaltyConfig.pontos_para_desconto
     : 0;
 
-  const effectiveDeliveryFee = aceitaDelivery && isDelivery ? deliveryFee : 0;
-  const totalFinal = Math.max(0, subtotal - desconto - descontoPontos + effectiveDeliveryFee);
+  const deliverySelected = aceitaDelivery && isDelivery;
+  const deliveryDetails = deliverySelected ? validateCheckoutAddress(customerData.bairro, customerData) : null;
+  const deliveryAddress = deliveryDetails?.ok ? deliveryDetails.endereco : '';
+  const deliveryNeighborhood = deliveryDetails?.ok ? deliveryDetails.bairro : '';
+  const contact = validateCheckoutContact(
+    customerData.telefone, deliverySelected ? 'delivery' : 'retirada', customerData.bairro, customerData,
+  );
+  const checkoutSelection = JSON.stringify([
+    empresaId, deliverySelected, deliveryAddress, deliveryNeighborhood, items, cupom?.codigo,
+    normalizeCheckoutPhone(customerData.telefone), pontosASeremUsados,
+  ]);
+  const activeQuote = updatedQuote?.selection === checkoutSelection ? updatedQuote : null;
+  const effectiveDeliveryFee = deliverySelected ? (activeQuote?.quote.taxaEntrega ?? deliveryFee) : 0;
+  const shownSubtotal = activeQuote?.quote.subtotal ?? pricedSubtotal;
+  const shownDiscount = activeQuote?.quote.desconto ?? (desconto + descontoPontos);
+  const totalFinal = activeQuote?.quote.total
+    ?? Math.max(0, shownSubtotal - shownDiscount + effectiveDeliveryFee);
 
   // Fetch configs
   useEffect(() => {
@@ -160,8 +259,8 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
   }, [empresaId, aceitaDelivery]);
 
   const fetchClientPoints = async (phone: string) => {
-    const cleanPhone = phone.replace(/\D/g, '');
-    if (cleanPhone.length < 10) return;
+    const cleanPhone = normalizeCheckoutPhone(phone);
+    if (!cleanPhone) return;
 
     setLoadingPoints(true);
     try {
@@ -181,11 +280,31 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     }
   }, [customerData.telefone, step, phoneChecked]);
 
-  const calculateDelivery = async () => {
-    if (!isDelivery || !customerData.bairro) {
+  const fieldId = (field: CheckoutContactField) => `${contactFormId}-${field}`;
+  const reportContactIssue = (issue: { field: CheckoutContactField; message: string }) => {
+    setContactIssue(issue);
+    if (step === 'customer') document.getElementById(fieldId(issue.field))?.focus();
+    else setStep('customer');
+  };
+  const contactAttrs = (field: CheckoutContactField) => ({
+    id: fieldId(field),
+    'aria-invalid': contactIssue?.field === field,
+    'aria-describedby': contactIssue?.field === field ? `${contactFormId}-erro` : undefined,
+  });
+
+  const updateContact = (field: keyof typeof customerData, value: string) => {
+    setCustomerData(prev => ({ ...prev, [field]: value }));
+    setContactIssue(null);
+    if (field === 'bairro' || (deliveryConfig?.auto_radius && field !== 'nome' && field !== 'telefone')) {
       setDeliveryFee(0);
-      setDeliveryCoords(null);
       setDeliveryInfo(null);
+    }
+  };
+
+  const calculateDelivery = async () => {
+    if (!deliveryDetails) return;
+    if (!deliveryDetails.ok) {
+      reportContactIssue(deliveryDetails);
       return;
     }
 
@@ -193,7 +312,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     try {
       // Se NAO usa raio automatico, calcula por bairro
       if (!deliveryConfig?.auto_radius && empresaId) {
-        const bairroRate = await getDeliveryRateByBairro(empresaId, customerData.bairro);
+        const bairroRate = await getDeliveryRateByBairro(empresaId, deliveryDetails.bairro);
         if (bairroRate) {
           setDeliveryFee(bairroRate.taxa);
           setDeliveryInfo({ tempo_estimado: bairroRate.tempo_estimado });
@@ -212,17 +331,10 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
         return;
       }
 
-      // Usa raio automatico (Google Maps)
-      if (!customerData.endereco) {
-        setDeliveryFee(0);
-        setDeliveryLoading(false);
-        return;
-      }
-
       // Usa a cidade/estado da empresa para precisao no geocoding
       const cidadeParaGeocode = empresaCidade || customerData.cidade || '';
       const estadoParaGeocode = empresaEstado || '';
-      const fullAddress = `${customerData.endereco}, ${customerData.bairro}, ${cidadeParaGeocode}`;
+      const fullAddress = `${deliveryDetails.endereco}, ${deliveryDetails.bairro}, ${cidadeParaGeocode}`;
       
       const coords = await geocodeAddress(
         fullAddress,
@@ -267,8 +379,8 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
   };
 
   const checkCustomerExists = async () => {
-    const cleanPhone = customerData.telefone.replace(/\D/g, '');
-    if (cleanPhone.length < 10) return;
+    const cleanPhone = normalizeCheckoutPhone(customerData.telefone);
+    if (!cleanPhone) return;
 
     setCheckingCustomer(true);
     try {
@@ -280,7 +392,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
         setCustomerData(prev => ({
           ...prev,
           nome: String(customer.nome || ''),
-          endereco: String(customer.endereco || ''),
+          ...splitCheckoutAddress(customer.endereco),
           bairro: String(customer.bairro_entrega || ''),
           cidade: String(customer.cidade || ''),
         }));
@@ -296,44 +408,117 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     }
   };
 
-  const copyPixCode = () => {
-    if (mpQrCode) {
-      navigator.clipboard.writeText(mpQrCode);
+  const pixCheckout = orderId != null && (restoredPix || (paymentData.forma === 'pix' && pagamentoIntegrado));
+  const showPixQr = pixStatus?.state === 'waiting' && pixQr && pixStatus.attemptId === pixQr.attemptId &&
+    (!pixStatus.expiresAt || Date.parse(pixStatus.expiresAt) > Date.now());
+  const copyPixCode = async () => {
+    if (!showPixQr || !pixQr || (pixStatus?.expiresAt && Date.parse(pixStatus.expiresAt) <= Date.now())) return;
+    try {
+      await navigator.clipboard.writeText(pixQr.code);
       setMpCopied(true);
-      toast.success('Codigo PIX copiado!');
+      toast.success('Código Pix copiado!');
       setTimeout(() => setMpCopied(false), 2000);
+    } catch {
+      toast.error('Não foi possível copiar o código Pix.');
     }
   };
 
-  // Polling automatico para verificar pagamento PIX a cada 5 segundos
-  useEffect(() => {
-    if (!mpQrCode || !orderId || step === 'success') return;
-
-    const pollInterval = setInterval(async () => {
-      try {
-        const { getOrderStatus } = await import('@/app/actions/public-orders');
-        const status = await getOrderStatus(orderId);
-        if (status === 'pendente' || status === 'pago' || status === 'producao' || status === 'pronto') {
-          clearInterval(pollInterval);
-          setStep('success');
-          clearCart();
-          toast.success('Pagamento confirmado!');
-        }
-      } catch (error) {
-        // Silenciosamente ignora erros de polling
+  const applyPixStatus = useCallback((result: PixCheckoutStatus, qr?: { code: string; base64?: string }, restoring = false) => {
+    setPixStatus(result);
+    setPixQr(previous => {
+      if (result.state === 'waiting' && result.attemptId) {
+        if (qr) return { attemptId: result.attemptId, ...qr };
+        return previous?.attemptId === result.attemptId ? previous : null;
       }
-    }, 5000); // Verifica a cada 5 segundos
+      return result.state === 'verifying' ? previous : null;
+    });
+    if (result.state === 'approved') {
+      pixVersion.current += 1;
+      setStep('success');
+      if (!restoring && !restoredPixRef.current) clearCart();
+      if (!restoring) toast.success('Pagamento confirmado!');
+    }
+  }, [clearCart]);
 
-    // Timeout de 10 minutos para parar de verificar
-    const timeout = setTimeout(() => {
-      clearInterval(pollInterval);
-    }, 10 * 60 * 1000);
+  const applyRestoredPix = useCallback((saved: Extract<Awaited<ReturnType<typeof resumeCheckoutPix>>, { state: 'restored' }>) => {
+    pixVersion.current += 1;
+    setOrderId(saved.orderId);
+    setSavedOrderTotal(saved.total);
+    setSavedSchedule(saved.scheduledFor);
+    restoredPixRef.current = true;
+    setRestoredPix(true);
+    setStep('payment');
+    setIsOpen(true);
+    applyPixStatus(saved.pix, saved.qr, true);
+  }, [applyPixStatus]);
 
+  // When the same tab reloads, recover by the random checkout key, without
+  // depending on cart contents or re-sending customer/payment information.
+  useEffect(() => {
+    const key = empresaId ? readPixCheckoutKey(empresaId) : null;
+    if (!empresaId || !key) {
+      setPixRecovery('idle');
+      return;
+    }
+    checkoutAttempt.current = key;
+    retainedPixAttempt.current = true;
+    let active = true;
+    setPixRecovery('checking');
+    void (async () => {
+      try {
+        const saved = await resumeCheckoutPix(empresaId, key);
+        if (!active || checkoutAttempt.current !== key) return;
+        if (saved.state === 'restored') applyRestoredPix(saved);
+        setPixRecovery(saved.state === 'restored' ? 'idle' : saved.state);
+      } catch {
+        if (active) setPixRecovery('unavailable');
+      }
+    })();
+    return () => { active = false; };
+  }, [empresaId, recoveryRun, applyRestoredPix]);
+
+  const refreshPix = useCallback(async (manual = false) => {
+    if (!orderId || !checkoutAttempt.current || pixChecking.current || submittingOrder.current) return;
+    pixChecking.current = true;
+    const version = pixVersion.current;
+    if (manual) setLoading(true);
+    try {
+      const result = await getCheckoutPixStatus(orderId, checkoutAttempt.current);
+      if (version !== pixVersion.current) return;
+      applyPixStatus(result, result.qr);
+      if (manual && result.state === 'waiting') toast.info('Ainda nao recebemos a confirmacao. Aguarde um instante.');
+    } catch {
+      if (version === pixVersion.current) applyPixStatus({ state: 'verifying' });
+    } finally {
+      pixChecking.current = false;
+      if (manual) setLoading(false);
+    }
+  }, [orderId, applyPixStatus]);
+
+  const pollPix = pixStatus?.state === 'waiting' || pixStatus?.state === 'verifying' || pixStatus?.state === 'awaiting_expiry';
+  useEffect(() => {
+    if (!isOpen || step !== 'payment' || !pixCheckout || !pollPix) return;
+    const tick = () => { if (!document.hidden) void refreshPix(); };
+    const timer = window.setInterval(tick, 10000);
+    document.addEventListener('visibilitychange', tick);
     return () => {
-      clearInterval(pollInterval);
-      clearTimeout(timeout);
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
     };
-  }, [mpQrCode, orderId, step, clearCart]);
+  }, [isOpen, step, pixCheckout, pollPix, refreshPix]);
+
+  useEffect(() => {
+    if (pixStatus?.state !== 'waiting' || !pixStatus.expiresAt) return;
+    const expires = Date.parse(pixStatus.expiresAt);
+    const attemptId = pixStatus.attemptId;
+    const timer = window.setTimeout(() => {
+      if (Date.now() < expires) return;
+      setPixStatus(previous => previous?.state === 'waiting' && previous.attemptId === attemptId
+        ? { ...previous, state: 'awaiting_expiry' } : previous);
+      void refreshPix();
+    }, Math.min(2_147_000_000, Math.max(0, expires - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [pixStatus?.state, pixStatus?.attemptId, pixStatus?.expiresAt, refreshPix]);
 
   // A confirmação do cartão pode chegar depois da resposta inicial do Mercado Pago.
   // Mantemos o checkout bloqueado contra uma segunda tentativa e consultamos o pedido.
@@ -343,11 +528,11 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     let active = true;
     const checkCardPayment = async () => {
       try {
-        const { getOrderStatus } = await import('@/app/actions/public-orders');
-        const status = await getOrderStatus(orderId);
+        const { getOrderStatus, hasCardPaymentConfirmation } = await import('@/app/actions/public-orders');
+        const [status, approved] = await Promise.all([getOrderStatus(orderId), hasCardPaymentConfirmation(orderId)]);
         if (!active) return;
 
-        if (['pendente', 'pago', 'producao', 'pronto'].includes(String(status))) {
+        if (approved && status !== 'cancelado') {
           setCardPaymentPending(false);
           setShowCardForm(false);
           setStep('success');
@@ -371,58 +556,46 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     };
   }, [cardPaymentPending, orderId, clearCart]);
 
-  const checkPixPayment = async () => {
-    if (!orderId) return;
+  const requestPixPayment = async (pedidoId: number, replacePixId?: string) => {
+    if (!checkoutAttempt.current) return;
+    const version = ++pixVersion.current;
+    const paymentResult = await createPayment({
+      pedidoId,
+      paymentMethodId: 'pix',
+      checkoutKey: checkoutAttempt.current,
+      ...(replacePixId && { replacePixId }),
+    }).catch(() => null);
+
+    if (version !== pixVersion.current) return;
+    if (!paymentResult?.success || !paymentResult.pix) {
+      applyPixStatus(paymentResult?.pix ?? { state: 'verifying' });
+      toast.error(paymentResult?.error || 'Não foi possível confirmar o Pix. Confira o status antes de tentar de novo.');
+      return;
+    }
+    setMpCopied(false);
+    applyPixStatus(paymentResult.pix, paymentResult.qrCode ? {
+      code: paymentResult.qrCode,
+      base64: paymentResult.qrCodeBase64,
+    } : undefined);
+  };
+
+  const retryPix = async () => {
+    if (submittingOrder.current || !orderId || !pixStatus) return;
+    const retryPending = pixStatus.state === 'verifying' && pixStatus.retrySameAttempt;
+    const replace = canReplaceCheckoutPix(pixStatus) || retryPending ? pixStatus.attemptId : undefined;
+    if (!replace && !retryPending && pixStatus.state !== 'not_started' && pixStatus.state !== 'waiting') return;
+    submittingOrder.current = true;
     setLoading(true);
     try {
-      const { getOrderStatus } = await import('@/app/actions/public-orders');
-      const status = await getOrderStatus(orderId);
-      // Aceita qualquer status que indique pagamento confirmado:
-      // - 'pendente' = Novo Pedido (pagamento PIX confirmado, aguardando preparo)
-      // - 'pago' = Pagamento confirmado (legado)
-      // - 'producao' = Em preparo
-      // - 'pronto' = Pronto para entrega
-      if (status === 'pendente' || status === 'pago' || status === 'producao' || status === 'pronto') {
-        setStep('success');
-        clearCart();
-        toast.success('Pagamento confirmado!');
-      } else {
-        toast.info('Ainda nao recebemos a confirmacao. Aguarde um instante.');
-      }
-    } catch (error) {
-      toast.error('Erro ao verificar pagamento');
+      await requestPixPayment(orderId, replace);
     } finally {
+      submittingOrder.current = false;
       setLoading(false);
     }
   };
 
-  const requestPixPayment = async (pedidoId: number) => {
-    const paymentResult = await createPayment({
-      pedidoId,
-      paymentMethodId: 'pix',
-    });
-
-    if (!paymentResult.success) {
-      toast.error(paymentResult.error || 'Erro ao gerar PIX');
-      return;
-    }
-
-    if (paymentResult.status === 'approved') {
-      setStep('success');
-      clearCart();
-      toast.success('Pagamento confirmado!');
-      return;
-    }
-
-    setMpQrCode(paymentResult.qrCode || null);
-    setMpQrCodeBase64(paymentResult.qrCodeBase64 || null);
-
-    if (!paymentResult.qrCode) {
-      toast.info('Já existe uma tentativa de pagamento em análise. Aguarde a confirmação antes de tentar outra forma.');
-    }
-  };
-
   const finishOrder = async () => {
+    if (submittingOrder.current || loadingCupom || couponReviewRequired || closingBlocksCheckout || pixRecovery === 'checking' || pixRecovery === 'unavailable') return;
     if (!empresaId) {
       toast.error('Erro: empresa não identificada');
       return;
@@ -433,58 +606,85 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
       return;
     }
 
+    submittingOrder.current = true;
     setLoading(true);
+    let submittedKey: string | null = null;
+    let alreadyRetained = false;
     try {
       if (orderId && paymentData.forma === 'pix' && pagamentoIntegrado) {
         await requestPixPayment(orderId);
         return;
       }
 
+      if (!contact.ok) {
+        reportContactIssue(contact);
+        return;
+      }
+
+      checkoutAttempt.current ??= crypto.randomUUID();
+      submittedKey = checkoutAttempt.current;
+      alreadyRetained = retainedPixAttempt.current;
+      if (paymentData.forma === 'pix' && pagamentoIntegrado) {
+        storePixCheckoutKey(empresaId, submittedKey);
+        retainedPixAttempt.current = true;
+      }
       const orderResult = await createPublicOrder({
         empresaId,
-        clienteTelefone: customerData.telefone.replace(/\D/g, ''),
+        chaveReenvio: checkoutAttempt.current,
+        clienteTelefone: contact.telefone,
         clienteNome: customerData.nome || 'Cliente Cardápio',
-        clienteEndereco: aceitaDelivery && isDelivery ? customerData.endereco : '',
-        clienteBairro: aceitaDelivery && isDelivery ? customerData.bairro : '',
-        tipoEntrega: aceitaDelivery && isDelivery ? 'delivery' : 'retirada',
-        taxaEntrega: aceitaDelivery && isDelivery ? deliveryFee : 0,
-        itens: items.map(item => ({
-          id: item.productId,
-          nome: item.nome,
-          preco: item.preco,
-          quantidade: item.quantidade,
-          complementos: item.complementos,
-          tamanho: item.tamanho,
-          isComposite: item.isComposite,
-          sabores: item.sabores,
-          observacao: item.observacao,
-        })),
-        subtotal,
-        desconto: desconto + descontoPontos,
+        clienteEndereco: deliveryAddress,
+        clienteBairro: deliveryNeighborhood,
+        tipoEntrega: deliverySelected ? 'delivery' : 'retirada',
+        taxaEntrega: effectiveDeliveryFee,
+        itens: checkoutItems,
+        subtotal: shownSubtotal,
+        desconto: shownDiscount,
         total: totalFinal,
         cupomCodigo: cupom?.codigo,
-        cupomId: cupom?.id,
         pontosGanhos,
         pontosUsados: pontosASeremUsados,
         descontoPontos: descontoPontos,
         formaPagamento: paymentData.forma,
         troco: paymentData.troco || undefined,
-        // Prioridade: agendamento manual escolhido pelo cliente.
-        // Se a loja estiver fechada e nao houver agendamento manual, agenda
-        // automaticamente para a proxima abertura.
-        dataAgendamento: agendarPedido && dataAgendamento && horaAgendamento
-          ? `${dataAgendamento}T${horaAgendamento}:00`
-          : (!lojaAberta && proximaAberturaIso ? proximaAberturaIso : null),
+        dataAgendamento: scheduledFor,
         pagamentoIntegrado,
       });
 
-      const newOrderId = orderResult.orderId;
-      setOrderId(newOrderId);
-      if (typeof orderResult.taxaEntrega === 'number') {
-        setDeliveryFee(orderResult.taxaEntrega);
+      if (orderResult.success === false) {
+        // A definitive, read-only checkout response on the first submission
+        // can clear storage. Keep the key of an earlier uncertain request.
+        if (!alreadyRetained && retainedPixAttempt.current) {
+          forgetPixCheckoutKey(empresaId, submittedKey);
+          retainedPixAttempt.current = false;
+        }
+        if (orderResult.reason === 'invalid_contact') {
+          reportContactIssue(orderResult.issue);
+        } else if (orderResult.reason === 'coupon_unavailable') {
+          removeCoupon();
+          setCupomInput(cupom?.codigo ?? '');
+          setCupomError(orderResult.message + ' Aplique outro código ou continue sem cupom.');
+          setStep('cart');
+        } else if (orderResult.reason === 'quote_changed') {
+          setUpdatedQuote({ selection: checkoutSelection, previousTotal: totalFinal, quote: orderResult.quote });
+        } else if (orderResult.reason === 'store_schedule_changed') {
+          setScheduleUpdate(orderResult.availability);
+        } else if (orderResult.reason === 'stock_insufficient') {
+          setStep('cart');
+          toast.error(orderResult.message + ' Ajuste o carrinho antes de tentar novamente.');
+        } else {
+          toast.error(orderResult.message);
+        }
+        return;
       }
-      if (orderResult.taxaEntregaFallback) {
-        toast.warning('Não foi possível confirmar a taxa de entrega agora; usamos a taxa fixa configurada pela loja.');
+
+      const newOrderId = orderResult.orderId;
+      if (orderResult.recuperado) toast.info('Recuperei o pedido já enviado, sem criar outro.');
+      setOrderId(newOrderId);
+      setSavedOrderTotal(orderResult.total ?? totalFinal);
+      setSavedSchedule(orderResult.dataAgendamento === undefined ? scheduledFor : orderResult.dataAgendamento);
+      if (orderResult.taxaEntregaFallback && !activeQuote) {
+        toast.info('O frete foi calculado pela taxa fixa da loja.');
       }
 
       // Pagamento integrado DESATIVADO: o cliente escolhe a forma de pagamento,
@@ -503,17 +703,53 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
         clearCart();
       }
     } catch (error: any) {
-      toast.error(error?.message || 'Erro ao finalizar pedido');
+      if (submittedKey && retainedPixAttempt.current) {
+        try {
+          const saved = await resumeCheckoutPix(empresaId, submittedKey);
+          if (saved.state === 'restored') {
+            applyRestoredPix(saved);
+            setPixRecovery('idle');
+            return;
+          }
+          setPixRecovery(saved.state);
+        } catch {
+          setPixRecovery('unavailable');
+        }
+      }
+      const message = error?.message;
+      toast.error(typeof message === 'string' && !/Failed to fetch|NetworkError|Load failed/i.test(message)
+        ? message
+        : 'Não foi possível confirmar o envio. Tente novamente nesta tela.');
     } finally {
+      submittingOrder.current = false;
       setLoading(false);
     }
+  };
+
+  const returnToMenu = () => {
+    if (empresaId && checkoutAttempt.current) forgetPixCheckoutKey(empresaId, checkoutAttempt.current);
+    checkoutAttempt.current = null;
+    retainedPixAttempt.current = false;
+    if (restoredPix && pixStatus?.state === 'approved') clearCart();
+    setOrderId(null);
+    setSavedOrderTotal(null);
+    setSavedSchedule(null);
+    removeCoupon();
+    restoredPixRef.current = false;
+    setRestoredPix(false);
+    setPixRecovery('idle');
+    pixVersion.current += 1;
+    setPixStatus(null);
+    setPixQr(null);
+    setStep('cart');
+    setIsOpen(false);
   };
 
   return (
     <>
       {/* Floating Cart Button - Estilo iFood */}
       <AnimatePresence>
-        {items.length > 0 && step !== 'success' && (
+        {(items.length > 0 || pixCheckout || pixRecovery === 'unavailable') && step !== 'success' && (
           <motion.div
             initial={{ y: 100, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
@@ -535,15 +771,15 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                   </span>
                 </div>
                 <div className="text-left">
-                  <p className="text-xs text-gray-400 font-medium">Ver meu pedido</p>
-                  <p className="text-sm font-bold text-white">{itemCount} {itemCount === 1 ? 'item' : 'itens'}</p>
+                  <p className="text-xs text-gray-400 font-medium">{pixCheckout || pixRecovery === 'unavailable' ? 'Retomar Pix' : 'Ver meu pedido'}</p>
+                  <p className="text-sm font-bold text-white">{pixCheckout ? `Pedido #${orderId}` : `${itemCount} ${itemCount === 1 ? 'item' : 'itens'}`}</p>
                 </div>
               </div>
 
               {/* Lado Direito - Finalizar Pedido */}
               <div className="bg-[#22c55e] px-5 py-3 rounded-xl">
                 <p className="text-[10px] text-white/80 font-semibold uppercase tracking-wider">Finalizar</p>
-                <p className="text-sm font-black text-white">{formatPrice(totalFinal)}</p>
+                <p className="text-sm font-black text-white">{formatPrice(savedOrderTotal ?? totalFinal)}</p>
               </div>
             </button>
           </motion.div>
@@ -558,7 +794,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => step !== 'success' && !cardPaymentPending && setIsOpen(false)}
+              onClick={() => step !== 'success' && !cardPaymentPending && !loading && setIsOpen(false)}
               className="absolute inset-0 bg-black/80 backdrop-blur-sm"
             />
 
@@ -577,13 +813,16 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
               {/* Header */}
               <div className="px-5 py-4 sm:p-5 border-b border-[#1a1a1a] flex items-center justify-between shrink-0 bg-[#0a0a0a]">
                 <div className="flex items-center gap-3">
-                  {step !== 'cart' && step !== 'success' && !cardPaymentPending && (
+                  {step !== 'cart' && step !== 'success' && !cardPaymentPending && !pixCheckout && (
                     <button
+                      aria-label="Voltar"
+                      disabled={loading}
                       onClick={() => {
                         if (step === 'payment' && showCardForm) {
                           setShowCardForm(false);
                           return;
                         }
+                        setUpdatedQuote(null);
                         setStep(step === 'payment' ? 'customer' : 'cart');
                       }}
                       className="p-2 bg-[#1a1a1a] rounded-xl text-gray-400 hover:text-white transition-colors"
@@ -600,6 +839,8 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                 </div>
                 {step !== 'success' && !cardPaymentPending && (
                   <button
+                    aria-label="Fechar"
+                    disabled={loading}
                     onClick={() => setIsOpen(false)}
                     className="p-2.5 bg-[#1a1a1a] rounded-full text-gray-500 hover:text-white transition-colors"
                   >
@@ -610,21 +851,46 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
 
               {/* Content */}
               <div className="flex-1 overflow-y-auto custom-scrollbar px-5 py-4 sm:p-6">
+                {step !== 'success' && !orderId && (!openForCheckout || scheduleUpdate) && items.length > 0 && (
+                  <div role="status" className="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 flex items-start gap-3">
+                    <AlertCircle className="size-5 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-sm font-bold text-amber-300">
+                        {openForCheckout ? 'A loja está aberta agora' : 'A loja está fechada agora'}
+                      </p>
+                      <p className="text-xs text-gray-300 mt-1 leading-relaxed">
+                        {closingBlocksCheckout
+                          ? 'A loja ainda não informou quando volta a abrir. O pedido não pode ser finalizado agora.'
+                          : openForCheckout
+                            ? 'O horário mudou. Confirme novamente para pedir agora.'
+                            : `Se confirmar, seu pedido será agendado para ${scheduleLabel}.`}
+                      </p>
+                      {closingBlocksCheckout && (
+                        <button type="button" onClick={() => window.location.reload()} className="mt-2 text-sm underline text-amber-300">
+                          Atualizar cardápio
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {pixRecovery === 'checking' && (
+                  <p role="status" className="mb-4 text-sm text-gray-300">Buscando um Pix já iniciado nesta aba…</p>
+                )}
+                {pixRecovery === 'unavailable' && (
+                  <div role="alert" className="mb-4 rounded-xl bg-amber-500/10 p-4 text-sm text-white">
+                    Não foi possível verificar seu Pix anterior. Tente recuperar antes de enviar outro pedido.
+                    <button type="button" onClick={() => setRecoveryRun(run => run + 1)} className="mt-2 block font-bold underline">
+                      Tentar recuperar o Pix
+                    </button>
+                  </div>
+                )}
+                {pixRecovery === 'missing' && !orderId && (
+                  <p role="status" className="mb-4 text-sm text-gray-300">
+                    Ainda não encontramos o pedido anterior. Se você continuar, vamos usar a mesma tentativa para evitar duplicação.
+                  </p>
+                )}
                 {step === 'cart' && (
                   <div className="space-y-5">
-                    {!lojaAberta && items.length > 0 && (
-                      <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 flex items-start gap-3">
-                        <AlertCircle className="size-5 text-amber-400 shrink-0 mt-0.5" />
-                        <div>
-                          <p className="text-sm font-bold text-amber-300">A loja está fechada agora</p>
-                          <p className="text-xs text-gray-400 mt-1 leading-relaxed">
-                            {proximaAberturaLabel
-                              ? `Você pode finalizar mesmo assim — seu pedido será agendado para a próxima abertura (${proximaAberturaLabel}).`
-                              : 'Você pode finalizar mesmo assim — seu pedido será agendado para a próxima abertura.'}
-                          </p>
-                        </div>
-                      </div>
-                    )}
                     {items.length === 0 ? (
                       <div className="py-10 text-center">
                         <ShoppingCart className="size-14 text-[#1a1a1a] mx-auto mb-3" />
@@ -655,15 +921,48 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                           ))}
                         </div>
 
+                        {aceitaCupom && empresaId && !orderId && (
+                          <form onSubmit={applyCoupon} className="rounded-2xl border border-[#2a2a2a] bg-[#1a1a1a] p-4 space-y-2">
+                            <label htmlFor={couponFieldId} className="flex items-center gap-2 text-sm font-bold text-white">
+                              <Tag className="size-4" aria-hidden="true" /> Cupom de desconto
+                            </label>
+                            <div className="flex gap-2">
+                              <input
+                                id={couponFieldId}
+                                value={cupomInput}
+                                type="text"
+                                maxLength={20}
+                                autoComplete="off"
+                                aria-invalid={Boolean(couponFeedback)}
+                                aria-describedby={couponFeedback ? `${couponFieldId}-feedback` : undefined}
+                                onChange={event => { setCupomInput(event.target.value.toUpperCase()); setCupomError(''); }}
+                                placeholder="Digite o código"
+                                className="min-w-0 flex-1 rounded-lg bg-[#0a0a0a] border border-[#2a2a2a] px-3 py-2 text-sm text-white"
+                              />
+                              <button type="submit" disabled={loadingCupom} className="rounded-lg px-3 py-2 text-sm font-bold bg-green-600 text-white disabled:opacity-60">
+                                Aplicar
+                              </button>
+                            </div>
+                            {loadingCupom && <p role="status" className="text-xs text-gray-300">Conferindo cupom…</p>}
+                            {couponFeedback && <p id={`${couponFieldId}-feedback`} role="alert" className="text-xs text-red-300">{couponFeedback}</p>}
+                            {cupom && <p role="status" className="text-xs text-green-300">Cupom {cupom.codigo} aplicado.</p>}
+                            {couponRequest && (
+                              <button type="button" onClick={removeCoupon} className="text-xs text-gray-300 underline">
+                                {cupom ? 'Remover cupom' : 'Continuar sem cupom'}
+                              </button>
+                            )}
+                          </form>
+                        )}
+
                         {/* Totais */}
                         <div className="bg-[#1a1a1a] rounded-2xl p-4 space-y-2.5 border border-[#2a2a2a]">
                           <div className="flex justify-between text-sm">
                             <span className="text-gray-500">Subtotal</span>
-                            <span className="font-bold text-white">{formatPrice(subtotal)}</span>
+                            <span className="font-bold text-white">{formatPrice(shownSubtotal)}</span>
                           </div>
                           {desconto > 0 && (
                             <div className="flex justify-between text-sm text-[#22c55e]">
-                              <span>Desconto</span>
+                              <span>Desconto do cupom</span>
                               <span className="font-bold">-{formatPrice(desconto)}</span>
                             </div>
                           )}
@@ -697,7 +996,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                         <div className="grid grid-cols-2 gap-2">
                           <button
                             type="button"
-                            onClick={() => setIsDelivery(true)}
+                            onClick={() => { setIsDelivery(true); setContactIssue(null); }}
                             className={cn("p-3.5 rounded-xl border-2 transition-all flex flex-col items-center gap-1.5", isDelivery ? "border-[#22c55e] bg-[#22c55e]/10" : "border-[#2a2a2a] bg-[#1a1a1a]")}
                           >
                             <MapPin className="size-5 text-[#22c55e]" />
@@ -705,7 +1004,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                           </button>
                           <button
                             type="button"
-                            onClick={() => { setIsDelivery(false); setDeliveryFee(0); }}
+                            onClick={() => { setIsDelivery(false); setDeliveryFee(0); setContactIssue(null); }}
                             className={cn("p-3.5 rounded-xl border-2 transition-all flex flex-col items-center gap-1.5", !isDelivery ? "border-[#22c55e] bg-[#22c55e]/10" : "border-[#2a2a2a] bg-[#1a1a1a]")}
                           >
                             <ShoppingCart className="size-5 text-[#22c55e]" />
@@ -724,9 +1023,13 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                         />
                         <input
                           type="tel"
+                          autoComplete="tel"
+                          maxLength={25}
                           placeholder="WhatsApp (com DDD)"
+                          aria-label="WhatsApp com DDD"
+                          {...contactAttrs('telefone')}
                           value={customerData.telefone}
-                          onChange={(e) => setCustomerData({ ...customerData, telefone: formatPhone(e.target.value) })}
+                          onChange={(e) => updateContact('telefone', e.target.value)}
                           className="w-full p-3.5 bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#22c55e]/30 focus:border-[#22c55e] text-white placeholder:text-gray-600"
                         />
                         {isDelivery && (
@@ -734,12 +1037,13 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                             {/* Seletor de Bairro */}
                             {availableBairros.length > 0 ? (
                               <div className="space-y-1.5">
-                                <label className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Bairro</label>
+                                <label htmlFor={fieldId('bairro')} className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Bairro</label>
                                 <select
+                                  {...contactAttrs('bairro')}
                                   value={customerData.bairro}
                                   onChange={(e) => {
                                     const selectedBairro = e.target.value;
-                                    setCustomerData({ ...customerData, bairro: selectedBairro });
+                                    updateContact('bairro', selectedBairro);
                                     if (selectedBairro && empresaId) {
                                       setDeliveryLoading(true);
                                       getDeliveryRateByBairro(empresaId, selectedBairro).then((rate) => {
@@ -765,22 +1069,52 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                               <input
                                 type="text"
                                 placeholder="Bairro"
+                                aria-label="Bairro"
+                                {...contactAttrs('bairro')}
                                 value={customerData.bairro}
-                                onChange={(e) => setCustomerData({ ...customerData, bairro: e.target.value })}
+                                onChange={(e) => updateContact('bairro', e.target.value)}
                                 className="w-full p-3.5 bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#22c55e]/30 focus:border-[#22c55e] text-white placeholder:text-gray-600"
                               />
                             )}
                             
                             <input
                               type="text"
-                              placeholder="Endereco (Rua, Numero, Complemento)"
-                              value={customerData.endereco}
-                              onChange={(e) => setCustomerData({ ...customerData, endereco: e.target.value })}
+                              autoComplete="address-line1"
+                              placeholder="Rua, avenida ou estrada"
+                              aria-label="Rua, avenida ou estrada"
+                              {...contactAttrs('endereco')}
+                              value={customerData.logradouro}
+                              onChange={(e) => updateContact('logradouro', e.target.value)}
+                              onBlur={() => {
+                                // Alguns teclados/autofills colam rua e número no mesmo campo.
+                                if (customerData.numero || !customerData.logradouro.includes(',')) return;
+                                const parts = splitCheckoutAddress(customerData.logradouro);
+                                if (parts.numero) setCustomerData(prev => ({ ...prev, ...parts,
+                                  complemento: parts.complemento || prev.complemento }));
+                              }}
+                              className="w-full p-3.5 bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#22c55e]/30 focus:border-[#22c55e] text-white placeholder:text-gray-600"
+                            />
+                            <input
+                              type="text"
+                              placeholder="Número ou s/n"
+                              aria-label="Número ou s/n"
+                              {...contactAttrs('numero')}
+                              value={customerData.numero}
+                              onChange={(e) => updateContact('numero', e.target.value)}
+                              className="w-full p-3.5 bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#22c55e]/30 focus:border-[#22c55e] text-white placeholder:text-gray-600"
+                            />
+                            <input
+                              type="text"
+                              autoComplete="address-line2"
+                              placeholder="Complemento (opcional)"
+                              aria-label="Complemento (opcional)"
+                              value={customerData.complemento}
+                              onChange={(e) => updateContact('complemento', e.target.value)}
                               className="w-full p-3.5 bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl text-sm outline-none focus:ring-2 focus:ring-[#22c55e]/30 focus:border-[#22c55e] text-white placeholder:text-gray-600"
                             />
 
                             {/* Botao para calcular entrega (raio automatico) */}
-                            {deliveryConfig?.auto_radius && customerData.endereco && customerData.bairro && deliveryFee === 0 && !deliveryLoading && (
+                            {deliveryConfig?.auto_radius && customerData.logradouro && customerData.bairro && deliveryFee === 0 && !deliveryLoading && (
                               <button
                                 type="button"
                                 onClick={() => calculateDelivery()}
@@ -826,6 +1160,11 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                             )}
                           </>
                         )}
+                        {contactIssue && (
+                          <p id={`${contactFormId}-erro`} role="alert" className="text-sm font-medium text-red-300">
+                            {contactIssue.message}
+                          </p>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -833,25 +1172,58 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
 
                 {step === 'payment' && (
                   <div className="space-y-4">
-                    {mpQrCode ? (
+                    {pixCheckout ? (
                       <div className="text-center space-y-4">
-                        <div className="bg-[#22c55e]/10 p-3 rounded-xl border border-[#22c55e]/30">
-                          <p className="text-sm font-black text-[#22c55e]">PIX Gerado com Sucesso!</p>
-                        </div>
-                        {mpQrCodeBase64 && (
-                          <div className="bg-white p-3 rounded-2xl shadow-xl inline-block">
-                            <Image src={`data:image/png;base64,${mpQrCodeBase64}`} alt="PIX" width={180} height={180} />
+                        <p className="text-sm text-gray-300">
+                          Pedido #{orderId}{savedOrderTotal != null ? ` · ${formatPrice(savedOrderTotal)}` : ''}
+                        </p>
+                        {showPixQr && pixQr ? (
+                          <>
+                            <p className="text-sm font-bold text-green-300">Pix aguardando pagamento</p>
+                            {pixQr.base64 && (
+                              <div className="bg-white p-3 rounded-2xl shadow-xl inline-block">
+                                <Image src={`data:image/png;base64,${pixQr.base64}`} alt="QR Code Pix" width={180} height={180} />
+                              </div>
+                            )}
+                            <button onClick={copyPixCode} className="w-full p-3.5 bg-[#1a1a1a] rounded-xl font-bold text-gray-300 text-sm flex items-center justify-center gap-2">
+                              <Copy className="size-4" /> {mpCopied ? 'Código copiado' : 'Copiar Código Pix'}
+                            </button>
+                          </>
+                        ) : (
+                          <div role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-white">
+                            {pixStatus?.state === 'expired' ? 'Este Pix venceu.'
+                              : pixStatus?.state === 'cancelled' ? 'Este Pix foi cancelado.'
+                              : pixStatus?.state === 'rejected' ? 'Este Pix não foi aprovado.'
+                              : pixStatus?.state === 'order_cancelled' ? 'A loja cancelou este pedido. Não pague o Pix anterior.'
+                              : pixStatus?.state === 'awaiting_expiry' ? 'O código venceu. Aguarde a confirmação do encerramento antes de gerar outro.'
+                              : pixStatus?.state === 'not_started' ? 'Nenhum código aparece para este pedido. Você pode pedir o código de novo.'
+                              : pixStatus?.state === 'waiting' ? 'Há um Pix pendente para este pedido.'
+                              : 'Verificando o pagamento. Se você já pagou, não faça outro pagamento.'}
+                            {pixStatus && canReplaceCheckoutPix(pixStatus) && (
+                              <p className="mt-2 text-gray-300">Você pode gerar outro Pix sem criar um novo pedido.</p>
+                            )}
                           </div>
                         )}
-                        <button onClick={copyPixCode} className="w-full p-3.5 bg-[#1a1a1a] border border-[#2a2a2a] rounded-xl font-bold text-gray-300 text-sm flex items-center justify-center gap-2 hover:border-[#3a3a3a] transition-colors">
-                          <Copy className="size-4" /> Copiar Codigo PIX
-                        </button>
-                        <button onClick={checkPixPayment} className="w-full p-4 bg-[#22c55e] text-white font-black rounded-xl shadow-lg shadow-green-900/30 hover:bg-[#1ea34d] transition-colors">JA PAGUEI</button>
+                        {pixStatus && (canReplaceCheckoutPix(pixStatus) || pixStatus.state === 'not_started' || pixStatus.retrySameAttempt || (pixStatus.state === 'waiting' && !showPixQr)) && (
+                          <button disabled={loading} onClick={retryPix} className="w-full p-4 bg-[#22c55e] text-white font-black rounded-xl disabled:opacity-50">
+                            {pixStatus.state === 'waiting' ? 'Recuperar código Pix' : pixStatus.retrySameAttempt ? 'Tentar o mesmo Pix' : 'Gerar novo Pix'}
+                          </button>
+                        )}
+                        {pixStatus?.state === 'order_cancelled' && (
+                          <button type="button" onClick={returnToMenu} className="w-full p-4 bg-white text-black font-bold rounded-xl">
+                            Voltar ao cardápio
+                          </button>
+                        )}
+                        {(!pixStatus || pollPix) && (
+                          <button disabled={loading} onClick={() => refreshPix(true)} className="w-full p-4 bg-[#22c55e] text-white font-black rounded-xl disabled:opacity-50">
+                            {showPixQr ? 'JA PAGUEI' : 'Verificar pagamento'}
+                          </button>
+                        )}
                       </div>
                     ) : showCardForm && orderId ? (
                       <PaymentForm
                         pedidoId={orderId}
-                        total={totalFinal}
+                        total={savedOrderTotal ?? totalFinal}
                         empresaId={empresaId}
                         onSuccess={() => {
                           setCardPaymentPending(false);
@@ -863,6 +1235,37 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                       />
                     ) : (
                       <div className="space-y-3">
+                        {activeQuote ? (
+                          <div role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-white">
+                            <p className="mb-1 font-bold">Confira o valor atualizado</p>
+                            <p className="mb-3 text-gray-300">
+                              {activeQuote.quote.taxaEntregaFallback && deliverySelected
+                                ? 'Não conseguimos calcular a rota agora. Este é o frete fixo da loja.'
+                                : 'Os valores do pedido foram atualizados. Confira antes de confirmar.'}
+                            </p>
+                            <dl className="space-y-1">
+                              <div className="flex justify-between gap-2"><dt>Itens</dt><dd>{formatPrice(shownSubtotal)}</dd></div>
+                              {shownDiscount > 0 && <div className="flex justify-between gap-2"><dt>Desconto</dt><dd>-{formatPrice(shownDiscount)}</dd></div>}
+                              {deliverySelected && <div className="flex justify-between gap-2"><dt>Frete</dt><dd>{formatPrice(effectiveDeliveryFee)}</dd></div>}
+                              {activeQuote.previousTotal !== totalFinal && <div className="flex justify-between gap-2"><dt>Valor anterior</dt><dd>{formatPrice(activeQuote.previousTotal)}</dd></div>}
+                              <div className="flex justify-between gap-2 font-bold"><dt>Total atualizado</dt><dd>{formatPrice(totalFinal)}</dd></div>
+                            </dl>
+                          </div>
+                        ) : deliverySelected && (
+                          <p className="text-sm text-gray-300">
+                            Frete: {effectiveDeliveryFee > 0 ? formatPrice(effectiveDeliveryFee) : 'a confirmar'}
+                          </p>
+                        )}
+                        {!activeQuote && cupom && (
+                          <p className="text-sm text-green-300">Cupom {cupom.codigo}: −{formatPrice(desconto)}</p>
+                        )}
+                        {!activeQuote && loadingCupom && <p role="status" className="text-sm text-gray-300">Conferindo cupom…</p>}
+                        {couponReviewRequired && (
+                          <div role="alert" className="text-sm text-red-300">
+                            {couponFeedback}
+                            <button type="button" onClick={() => setStep('cart')} className="ml-2 underline">Revisar cupom</button>
+                          </div>
+                        )}
                         {!pagamentoIntegrado && (
                           <div className="rounded-xl bg-[#1a1a1a] border border-[#2a2a2a] p-3 flex items-start gap-2">
                             <AlertCircle className="size-4 text-[#22c55e] mt-0.5 shrink-0" />
@@ -875,6 +1278,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                         {(aceitaDinheiro ? ['pix', 'cartao', 'dinheiro'] : ['pix', 'cartao']).map((method) => (
                           <button
                             key={method}
+                            disabled={loading || (pixRecovery === 'missing' && pagamentoIntegrado && method !== 'pix')}
                             onClick={() => setPaymentData({ ...paymentData, forma: method as any })}
                             className={cn("w-full p-5 rounded-2xl border-2 transition-all flex items-center gap-4", paymentData.forma === method ? "border-[#22c55e] bg-[#22c55e]/10" : "border-[#2a2a2a] bg-[#1a1a1a]")}
                           >
@@ -902,29 +1306,42 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                     <div>
                       <h2 className="text-2xl font-black text-white">Pedido Recebido!</h2>
                       <p className="text-gray-500 mt-2">
-                        {!lojaAberta && proximaAberturaLabel
-                          ? `Seu pedido foi agendado para a próxima abertura (${proximaAberturaLabel}).`
+                        {savedScheduleLabel
+                          ? `Seu pedido foi agendado para ${savedScheduleLabel}.`
                           : 'Estamos preparando tudo com muito carinho.'}
                       </p>
                     </div>
-                    <button onClick={() => setIsOpen(false)} className="w-full p-5 bg-white text-black font-black rounded-2xl hover:bg-gray-100 transition-colors">VOLTAR AO CARDÁPIO</button>
+                    <button onClick={returnToMenu} className="w-full p-5 bg-white text-black font-black rounded-2xl hover:bg-gray-100 transition-colors">VOLTAR AO CARDÁPIO</button>
                   </div>
                 )}
               </div>
 
   {/* Footer Button */}
-  {step !== 'success' && !mpQrCode && !showCardForm && (
+  {step !== 'success' && !pixCheckout && !showCardForm && (
     <div className="px-5 py-4 sm:p-5 border-t border-[#1a1a1a] bg-[#0a0a0a] pb-8 sm:pb-5">
       <button
-        onClick={step === 'cart' ? () => setStep('customer') : step === 'customer' ? () => setStep('payment') : finishOrder}
-        disabled={loading || items.length === 0}
+        onClick={() => {
+          if (step === 'cart') setStep('customer');
+          else if (step === 'customer') {
+            if (!contact.ok) reportContactIssue(contact);
+            else {
+              setContactIssue(null);
+              setStep('payment');
+            }
+          } else void finishOrder();
+        }}
+        disabled={loading || loadingCupom || (step !== 'customer' && couponReviewRequired) || deliveryLoading || closingBlocksCheckout || pixRecovery === 'checking' || pixRecovery === 'unavailable' || items.length === 0}
         className="w-full p-4 bg-[#22c55e] hover:bg-[#1ea34d] disabled:bg-[#1a1a1a] disabled:text-gray-600 text-white font-black rounded-xl shadow-lg shadow-green-900/30 transition-all flex items-center justify-center gap-2"
       >
         {loading ? <MorphingInfinity className="size-5" /> : (
           <>
-            {step === 'cart' && 'CONTINUAR'}
-            {step === 'customer' && 'IR PARA PAGAMENTO'}
-            {step === 'payment' && `CONFIRMAR ${formatPrice(totalFinal)}`}
+            {closingBlocksCheckout ? 'PEDIDOS INDISPONÍVEIS' : (
+              <>
+                {step === 'cart' && 'CONTINUAR'}
+                {step === 'customer' && 'IR PARA PAGAMENTO'}
+                {step === 'payment' && `${activeQuote && !orderId ? 'CONFIRMAR NOVO TOTAL' : scheduledFor && !orderId ? 'CONFIRMAR AGENDAMENTO' : 'CONFIRMAR'} ${formatPrice(savedOrderTotal ?? totalFinal)}`}
+              </>
+            )}
           </>
         )}
       </button>

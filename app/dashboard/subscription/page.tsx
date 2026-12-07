@@ -17,7 +17,8 @@ import {
   type Subscription,
   type Invoice
 } from '@/app/actions/subscription';
-import { SUBSCRIPTION_PLANS, type SubscriptionPlanId, isTrialPlan } from '@/lib/constants';
+import { SUBSCRIPTION_PLANS, type SubscriptionPlanId, normalizePlanName } from '@/lib/constants';
+import { hasRecurringPreapproval, isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 
 // ============================================================
 // COMPONENTE PRINCIPAL
@@ -37,7 +38,7 @@ export default function SubscriptionPage() {
   const [selectedPlan, setSelectedPlan] = useState<SubscriptionPlanId | null>(null);
   
   // PIX
-  const [pixData, setPixData] = useState<{ qrCode?: string; qrCodeBase64?: string; copyPaste?: string; expirationDate?: string } | null>(null);
+  const [pixData, setPixData] = useState<{ qrCode?: string; qrCodeBase64?: string; copyPaste?: string; expirationDate?: string; valor?: number } | null>(null);
   const [pixCopied, setPixCopied] = useState(false);
 
   // Carrega dados
@@ -91,7 +92,7 @@ export default function SubscriptionPage() {
     setShowChangePlanModal(false);
     
     try {
-      const result = subscription?.mp_subscription_id 
+      const result = hasRecurringPreapproval(subscription)
         ? await changePlan(selectedPlan)
         : await createSubscription(selectedPlan);
       
@@ -171,17 +172,12 @@ export default function SubscriptionPage() {
   const plans = Object.values(SUBSCRIPTION_PLANS).filter(
     (p) => !('trial' in p && p.trial)
   );
-  const currentPlan = subscription?.plano || null;
-  
-  // Verifica se usuario veio do trial para mostrar preco promocional
-  const isFromTrial = isTrialPlan(currentPlan) || subscription?.cartao_bandeira === 'TRIA';
-  
-  // Retorna o preco correto (promocional para usuarios trial no plano Start)
-  function getDisplayPrice(plan: typeof plans[0]): number {
-    if (isFromTrial && plan.id === 'start' && 'promoPrice' in plan) {
-      return (plan as any).promoPrice;
-    }
-    return plan.price;
+  const currentPlan = normalizePlanName(subscription?.plano);
+  const isFromTrial = isPartnershipTrial(subscription);
+  const hasCard = /^\d{4}$/.test(subscription?.cartao_ultimos_digitos || '');
+
+  function getDisplayPrice(plan: { id: string; price: number }): number {
+    return resolveSubscriptionPrice(plan.id, subscription) ?? plan.price;
   }
 
   if (isLoading) {
@@ -206,20 +202,23 @@ export default function SubscriptionPage() {
               <div className="space-y-2">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 text-xs font-bold uppercase tracking-wider">
                   <Star className="size-3 fill-current" />
-                  Plano Atual: {subscription.plano?.toUpperCase()}
+                  Plano Atual: {isFromTrial ? 'START' : subscription.plano?.toUpperCase()}
                 </div>
                 <h2 className="text-2xl md:text-3xl font-black">
-                  {subscription.data_proxima_cobranca 
-                    ? `Próxima fatura em ${formatDate(subscription.data_proxima_cobranca)}`
-                    : 'Assinatura ativa'
-                  }
+                  {isFromTrial
+                    ? (subscription.data_proxima_cobranca
+                      ? `Teste grátis até ${formatDate(subscription.data_proxima_cobranca)}`
+                      : 'Teste grátis')
+                    : subscription.data_proxima_cobranca
+                      ? `Próxima fatura em ${formatDate(subscription.data_proxima_cobranca)}`
+                      : 'Assinatura ativa'}
                 </h2>
                 <p className="text-white/70 font-medium">
                   Valor: {formatCurrency(subscription.valor)}
-                  {subscription.cartao_ultimos_digitos && ` • Cartão final ${subscription.cartao_ultimos_digitos}`}
+                  {hasCard ? ` • Cartão final ${subscription.cartao_ultimos_digitos}` : ' • Nenhum cartão cadastrado'}
                 </p>
               </div>
-              <div className="flex gap-3 shrink-0">
+              {!isFromTrial && <div className="flex gap-3 shrink-0">
                 <button 
                   onClick={() => setShowChangePlanModal(true)}
                   className="px-4 md:px-6 py-3 bg-white text-primary font-bold rounded-xl hover:bg-slate-50 transition-all text-sm md:text-base"
@@ -233,12 +232,12 @@ export default function SubscriptionPage() {
                 >
                   {processingPlan === 'cancel' ? <MorphingInfinity className="size-5" /> : 'Cancelar'}
                 </button>
-              </div>
+              </div>}
             </div>
           )}
 
           {/* No subscription alert */}
-          {(!subscription || subscription.status === 'cancelled') && (
+          {(!subscription || (subscription.status === 'cancelled' && !isFromTrial)) && (
             <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-2xl p-6 flex items-start gap-4">
               <AlertCircle className="size-6 text-amber-600 shrink-0 mt-0.5" />
               <div>
@@ -253,7 +252,7 @@ export default function SubscriptionPage() {
           {/* Plans Grid */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 md:gap-8">
             {plans.map((plan) => {
-              const isCurrent = currentPlan === plan.id;
+              const isCurrent = !isFromTrial && subscription?.status === 'authorized' && currentPlan === plan.id;
               const isProcessing = processingPlan === plan.id;
               
               return (
@@ -338,8 +337,13 @@ export default function SubscriptionPage() {
             })}
           </div>
 
+          <p className="text-sm text-slate-600 dark:text-slate-300">
+            Cadastre um cartão de crédito para renovar automaticamente e manter sua loja ativa sem precisar pagar todo mês.
+            Se preferir Pix, o pagamento é manual.
+          </p>
+
           {/* Payment Methods */}
-          {subscription && subscription.cartao_ultimos_digitos && (
+          {subscription && hasCard && (
             <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800/60 shadow-sm overflow-hidden">
               <div className="p-6 border-b border-slate-100 dark:border-zinc-800/60 flex justify-between items-center">
                 <h4 className="font-bold text-slate-800 dark:text-white">Métodos de Pagamento</h4>
@@ -421,12 +425,10 @@ export default function SubscriptionPage() {
               <p className="text-slate-500 dark:text-slate-400 text-sm mb-6">
                 {selectedPlan && (() => {
                   const planData = SUBSCRIPTION_PLANS[selectedPlan.toUpperCase() as keyof typeof SUBSCRIPTION_PLANS];
-                  const displayPrice = isFromTrial && selectedPlan === 'start' && planData && 'promoPrice' in planData
-                    ? (planData as any).promoPrice
-                    : planData?.price || 0;
+                  const displayPrice = planData ? getDisplayPrice(planData) : 0;
                   return (
                     <>
-                      Você está prestes a {subscription?.mp_subscription_id ? 'migrar para' : 'assinar'} o plano{' '}
+                      Você está prestes a {hasRecurringPreapproval(subscription) ? 'migrar para' : 'assinar'} o plano{' '}
                       <strong>{planData?.name}</strong> por{' '}
                       <strong>{formatCurrency(displayPrice)}/mês</strong>.
                       {isFromTrial && selectedPlan === 'start' && (
@@ -502,6 +504,9 @@ export default function SubscriptionPage() {
                 <p className="text-slate-500 dark:text-slate-400 text-sm">
                   Escaneie o QR Code ou copie o código para pagar
                 </p>
+                {typeof pixData.valor === 'number' && (
+                  <p className="mt-2 font-bold">{formatCurrency(pixData.valor)}</p>
+                )}
               </div>
               
               {pixData.qrCodeBase64 && (

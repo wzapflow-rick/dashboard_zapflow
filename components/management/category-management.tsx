@@ -13,6 +13,7 @@ export default function CategoryManagement() {
     const [categories, setCategories] = useState<Category[]>([]);
     const [loading, setLoading] = useState(true);
     const [isModalOpen, setIsModalOpen] = useState(false);
+    const [deletingId, setDeletingId] = useState<number | null>(null);
     const [editingCategory, setEditingCategory] = useState<Category | null>(null);
 
     const fetchData = async () => {
@@ -33,15 +34,21 @@ export default function CategoryManagement() {
     }, []);
 
     const handleDelete = async (id: number) => {
-        if (confirm('Tem certeza que deseja excluir esta categoria? Os produtos vinculados perderão a referência.')) {
-            try {
-                await deleteCategory(id);
-                setCategories(categories.filter(c => c.id !== id));
-                toast.success('Categoria excluída com sucesso!');
-            } catch (error) {
-                console.error('Erro ao excluir:', error);
-                toast.error('Erro ao excluir a categoria.');
+        if (deletingId !== null || !confirm('Excluir esta categoria? Ela só será excluída se não tiver produtos.')) return;
+        setDeletingId(id);
+        try {
+            const result = await deleteCategory(id);
+            if (!result.success) {
+                toast.error(result.message);
+                return;
             }
+            setCategories(current => current.filter(c => c.id !== id));
+            toast.success('Categoria excluída com sucesso!');
+        } catch (error) {
+            console.error('Erro ao excluir:', error);
+            toast.error('Erro ao excluir a categoria.');
+        } finally {
+            setDeletingId(null);
         }
     };
 
@@ -117,6 +124,8 @@ export default function CategoryManagement() {
                                         </button>
                                         <button
                                             onClick={() => handleDelete(cat.id)}
+                                            disabled={deletingId !== null}
+                                            aria-label={`Excluir ${cat.nome}`}
                                             className="p-2 text-slate-400 dark:text-slate-500 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-all"
                                         >
                                             <Trash2 className="size-4" />

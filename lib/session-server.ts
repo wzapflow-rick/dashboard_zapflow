@@ -2,20 +2,13 @@
 
 import { cache } from 'react';
 import { cookies } from 'next/headers';
-import { decrypt } from './session';
-import { User } from './validations';
+import { resolveDashboardSession } from './dashboard-session';
+import type { User } from './validations';
 
-// Uma pagina do dashboard chama getMe varias vezes (layout, pagina e cada
-// action). O cache do React decodifica o JWT uma unica vez por requisicao.
+// Cache só durante a renderização, nunca entre solicitações ou abas.
 const readSession = cache(async (): Promise<User | null> => {
-    try {
-        const cookieStore = await cookies();
-        const sessionValue = cookieStore.get('session')?.value;
-        if (!sessionValue) return null;
-        return await decrypt(sessionValue) as User;
-    } catch (error) {
-        return null;
-    }
+    const cookieStore = await cookies();
+    return resolveDashboardSession(cookieStore.get('session')?.value);
 });
 
 export async function getMe(): Promise<User | null> {

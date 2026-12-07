@@ -51,6 +51,7 @@ function playNewOrderSound() {
         gain2.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
         osc2.start(ctx.currentTime + 0.15);
         osc2.stop(ctx.currentTime + 0.35);
+        osc2.onended = () => { void ctx.close().catch(() => {}); };
     } catch (_) { }
 }
 
@@ -61,8 +62,7 @@ export function Header() {
     const [newCount, setNewCount] = React.useState<number>(0);
     const [pendingCount, setPendingCount] = React.useState<number>(0);
     const [newPendingBadge, setNewPendingBadge] = React.useState<number>(0);
-    const knownIds = React.useRef<Set<number>>(new Set());
-    const isFirstLoad = React.useRef(true);
+    const knownIds = React.useRef<Set<number> | null>(null);
     const [lastSeenId, setLastSeenId] = React.useState<number>(0);
     const { theme, setTheme } = useTheme();
     const [mounted, setMounted] = React.useState(false);
@@ -93,58 +93,75 @@ export function Header() {
     }, []);
 
     React.useEffect(() => {
+        let stopped = false;
+        let checking = false;
+        let recheck = false;
+
+        const canCheck = () => !stopped && navigator.onLine !== false && !document.hidden;
+
         const checkOrders = async () => {
+            if (!canCheck()) return;
+            if (checking) {
+                recheck = true;
+                return;
+            }
+
+            checking = true;
             try {
                 const { getPendingOrderIds } = await import('@/app/actions/orders');
                 const ids = await getPendingOrderIds();
-                setPendingCount(ids.length);
+                if (ids === null || !canCheck()) return;
 
-                if (isFirstLoad.current) {
-                    ids.forEach((id: number) => knownIds.current.add(id));
-                    isFirstLoad.current = false;
+                setPendingCount(ids.length);
+                const known = knownIds.current;
+                if (known === null) {
+                    knownIds.current = new Set(ids);
                     return;
                 }
 
-                const newOrders = ids.filter((id: number) => !knownIds.current.has(id));
+                const newOrders = [...new Set(ids)].filter(id => !known.has(id));
+                newOrders.forEach(id => known.add(id));
                 if (newOrders.length > 0) {
-                    newOrders.forEach((id: number) => knownIds.current.add(id));
                     setNewPendingBadge(prev => prev + newOrders.length);
                     playNewOrderSound();
+                    toast.success(newOrders.length === 1 ? 'Chegou um novo pedido!' : `Chegaram ${newOrders.length} novos pedidos!`);
                 }
-
-                const currentSet = new Set(ids);
-                knownIds.current.forEach(id => {
-                    if (!currentSet.has(id)) knownIds.current.delete(id);
-                });
-            } catch (_) { }
+            } catch (_) {
+                // Falha de rede: manter a última leitura bem-sucedida.
+            } finally {
+                checking = false;
+                if (recheck) {
+                    recheck = false;
+                    void checkOrders();
+                }
+            }
         };
 
-        checkOrders();
-        // Pausa o polling com a aba em segundo plano: com varios celulares/abas
-        // abertos, cada um batia no servidor a cada 15s mesmo sem ninguem olhando.
-        const interval = setInterval(() => {
-            if (document.visibilityState === 'visible') checkOrders();
-        }, 15000);
-        const onVisibility = () => {
-            if (document.visibilityState === 'visible') checkOrders();
-        };
-        document.addEventListener('visibilitychange', onVisibility);
+        void checkOrders();
+        const interval = setInterval(checkOrders, 15000);
+        document.addEventListener('visibilitychange', checkOrders);
+        window.addEventListener('online', checkOrders);
 
-        // Push chegou com o painel aberto: mostra o aviso e atualiza na hora, sem esperar o próximo ciclo.
         const onSwMessage = (event: MessageEvent) => {
             if (event.data?.type !== 'PUSH_RECEIVED') return;
             const payload = event.data.payload || {};
-            toast.success(payload.title || 'Novo pedido', {
-                description: payload.body,
-                action: { label: 'Ver', onClick: () => { window.location.href = payload.url || '/dashboard/expedition'; } },
-            });
-            checkOrders();
+            // Para pedidos, o push adianta a consulta. Só a leitura confirmada
+            // mostra o aviso no painel; a notificação nativa continua independente.
+            if (!(typeof payload.tag === 'string' && /^pedido-\d+$/.test(payload.tag))) {
+                toast.success(payload.title || 'Novo pedido', {
+                    description: payload.body,
+                    action: { label: 'Ver', onClick: () => { window.location.href = payload.url || '/dashboard/expedition'; } },
+                });
+            }
+            void checkOrders();
         };
         navigator.serviceWorker?.addEventListener('message', onSwMessage);
 
         return () => {
+            stopped = true;
             clearInterval(interval);
-            document.removeEventListener('visibilitychange', onVisibility);
+            document.removeEventListener('visibilitychange', checkOrders);
+            window.removeEventListener('online', checkOrders);
             navigator.serviceWorker?.removeEventListener('message', onSwMessage);
         };
     }, []);

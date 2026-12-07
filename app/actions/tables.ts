@@ -3,6 +3,8 @@
 import { revalidatePath } from 'next/cache';
 import { getMe, requireRole } from '@/lib/session-server';
 import { pg } from '@/lib/postgres';
+import type { PoolClient } from 'pg';
+import { lockOpenComanda, lockOrderForEdit, syncComandaTotal, syncOrderComanda, withTableOrderTransaction } from '@/lib/table-order-totals';
 import {
   MESA_STATUS,
   COMANDA_STATUS,
@@ -222,26 +224,17 @@ export async function createComanda(data: {
 }): Promise<Comanda> {
   const user = await requireRole(['admin', 'gerente', 'atendente']);
 
-  const mesa = await pg.findById('mesas', data.mesa_id) as any;
-  if (!mesa) throw new Error('Mesa não encontrada');
-  
-  if (String(mesa.store_id) !== String(user.empresaId)) {
-    throw new Error('Mesa não encontrada');
-  }
-
-  const payload = {
-    mesa_id: data.mesa_id,
-    store_id: String(user.empresaId),
-    nome_cliente: data.nome_cliente || null,
-    status: COMANDA_STATUS.ABERTA,
-    total: 0,
-  };
-
-  const result = await pg.create('comandas', payload);
-
-  if (mesa.status === MESA_STATUS.LIVRE) {
-    await pg.update('mesas', mesa.id, { status: MESA_STATUS.OCUPADA });
-  }
+  const result = await withTableOrderTransaction(async (client) => {
+    const mesa = await lockMesa(client, data.mesa_id, user.empresaId);
+    const { rows: [comanda] } = await client.query(
+      'INSERT INTO comandas (mesa_id, store_id, nome_cliente, status, total) VALUES ($1, $2, $3, $4, 0) RETURNING *',
+      [mesa.id, user.empresaId, data.nome_cliente || null, COMANDA_STATUS.ABERTA],
+    );
+    if (mesa.status === MESA_STATUS.LIVRE) {
+      await client.query('UPDATE mesas SET status = $1 WHERE id = $2', [MESA_STATUS.OCUPADA, mesa.id]);
+    }
+    return comanda;
+  });
 
   revalidatePath('/dashboard/mesas');
   return normalizeRecord(result as any) as Comanda;
@@ -249,71 +242,73 @@ export async function createComanda(data: {
 
 export async function updateComanda(
   id: number,
-  data: Partial<Pick<Comanda, 'nome_cliente' | 'telefone_cliente' | 'endereco_entrega' | 'status' | 'total'>>
+  data: Partial<Pick<Comanda, 'nome_cliente' | 'telefone_cliente' | 'endereco_entrega' | 'status'>>
 ): Promise<Comanda> {
   const user = await requireRole(['admin', 'gerente', 'atendente']);
 
-  const comanda = await pg.findById('comandas', id) as any;
-  if (!comanda) throw new Error('Comanda não encontrada');
-  
-  if (String(comanda.store_id) !== String(user.empresaId)) {
-    throw new Error('Comanda não encontrada');
-  }
+  const { rows: [link] } = await pg.query<Comanda>(
+    'SELECT * FROM comandas WHERE id = $1 AND store_id = $2',
+    [id, user.empresaId],
+  );
+  if (!link) throw new Error('Comanda não encontrada');
 
-  const updatePayload: any = { ...data };
-
-  if (data.status && data.status !== COMANDA_STATUS.ABERTA) {
-    updatePayload.closed_at = new Date().toISOString();
-  }
-
-  const result = await pg.update('comandas', id, updatePayload);
-
-  if (data.status === COMANDA_STATUS.PAGA) {
-    await finalizarPedidosDaComanda(id, user.empresaId);
-    await verificarELiberarMesa(comanda.mesa_id);
-  }
+  const result = await withTableOrderTransaction(async (client) => {
+    await lockMesa(client, link.mesa_id, user.empresaId);
+    const comanda = await lockOpenComanda(client, id, user.empresaId);
+    const updates: Partial<Comanda> = {};
+    for (const field of ['nome_cliente', 'telefone_cliente', 'endereco_entrega', 'status'] as const) {
+      if (data[field] !== undefined) Object.assign(updates, { [field]: data[field] });
+    }
+    if (data.status && data.status !== COMANDA_STATUS.ABERTA) updates.closed_at = new Date().toISOString();
+    if (data.status === COMANDA_STATUS.PAGA) {
+      await pagarComanda(client, id, user.empresaId);
+    }
+    const fields = Object.keys(updates);
+    if (!fields.length) return comanda;
+    const { rows: [saved] } = await client.query(
+      `UPDATE comandas SET ${fields.map((field, index) => `${field} = $${index + 3}`).join(', ')}
+       WHERE id = $1 AND store_id = $2 RETURNING *`,
+      [id, user.empresaId, ...Object.values(updates)],
+    );
+    if (data.status === COMANDA_STATUS.PAGA) {
+      await client.query(
+        `UPDATE mesas SET status = $1 WHERE id = $2 AND store_id = $3
+         AND NOT EXISTS (SELECT 1 FROM comandas WHERE mesa_id = $5 AND store_id = $6 AND status = $4)`,
+        [MESA_STATUS.LIVRE, link.mesa_id, user.empresaId, COMANDA_STATUS.ABERTA, link.mesa_id, user.empresaId],
+      );
+    }
+    return saved;
+  });
 
   revalidatePath('/dashboard/mesas');
   revalidatePath('/dashboard/expedition');
   revalidatePath('/dashboard');
   revalidatePath('/dashboard/reports');
-  return normalizeRecord(result as any) as Comanda;
+  return normalizeRecord(result) as Comanda;
 }
 
-// Marca como "finalizado" todos os pedidos de mesa ainda ativos de uma comanda.
-// Necessario porque o faturamento do Dashboard e dos Relatorios so soma pedidos
-// com status 'finalizado'. Sem isso, pedidos de mesa (que nascem 'pendente'/'pronto')
-// nunca entram nas metricas, mesmo apos a comanda ser paga / a mesa ser fechada.
-async function finalizarPedidosDaComanda(comandaId: number, empresaId: string | number): Promise<void> {
-  try {
-    await pg.query(
-      `UPDATE pedidos
-         SET status = $1
-       WHERE comanda_id = $2
-         AND empresa_id = $3
-         AND status NOT IN ($4, $5)`,
-      [
-        ORDER_STATUS.FINALIZADO,
-        comandaId,
-        empresaId,
-        ORDER_STATUS.FINALIZADO,
-        ORDER_STATUS.CANCELADO,
-      ]
-    );
-  } catch (error) {
-    console.error('Erro ao finalizar pedidos da comanda:', error);
-  }
-}
-
-async function verificarELiberarMesa(mesaId: number): Promise<void> {
-  const comandasAbertas = await pg.query(
-    `SELECT id FROM comandas WHERE mesa_id = $1 AND status = $2 LIMIT 1`,
-    [mesaId, COMANDA_STATUS.ABERTA]
+async function lockMesa(client: PoolClient, mesaId: number, empresaId: string | number) {
+  const { rows: [mesa] } = await client.query(
+    'SELECT * FROM mesas WHERE id = $1 AND store_id = $2 FOR UPDATE',
+    [mesaId, empresaId],
   );
+  if (!mesa) throw new Error('Mesa não encontrada');
+  return mesa;
+}
 
-  if (!comandasAbertas.rows?.length) {
-    await pg.update('mesas', mesaId, { status: MESA_STATUS.LIVRE });
-  }
+async function pagarComanda(client: PoolClient, comandaId: number, empresaId: string | number) {
+  const comanda = await syncComandaTotal(client, comandaId, empresaId);
+  await client.query(
+    `UPDATE pedidos SET status = $1
+      WHERE comanda_id = $2 AND empresa_id = $3 AND tipo_entrega = 'mesa'
+        AND status NOT IN ($1, $4)`,
+    [ORDER_STATUS.FINALIZADO, comandaId, empresaId, ORDER_STATUS.CANCELADO],
+  );
+  return comanda;
+}
+
+function centavos(valor: unknown) {
+  return Math.round((Number(valor) || 0) * 100);
 }
 
 // ============================================================
@@ -374,6 +369,7 @@ export async function getMesasComDetalhes(): Promise<MesaComDetalhes[]> {
         const pedidosDaComanda = pedidosPorComanda.get(String(comanda.id)) || [];
         const comandaComPedidos: ComandaComPedidos = {
           ...comanda,
+          total: pedidosDaComanda.reduce((sum, pedido) => sum + centavos(pedido.valor_total), 0) / 100,
           pedidos: pedidosDaComanda,
         };
         const key = String(comanda.mesa_id);
@@ -384,18 +380,12 @@ export async function getMesasComDetalhes(): Promise<MesaComDetalhes[]> {
 
       return mesas.map((mesa) => {
         const comandasComPedidos = comandasPorMesa.get(String(mesa.id)) || [];
-        const totalItens = comandasComPedidos.reduce((acc, comanda) => {
-          const totalComanda = comanda.pedidos.reduce(
-            (sum, pedido: any) => sum + (Number(pedido.valor_total) || 0),
-            0
-          );
-          return acc + totalComanda;
-        }, 0);
+        const totalItens = comandasComPedidos.reduce((sum, comanda) => sum + centavos(comanda.total), 0);
 
         return {
           ...mesa,
           comandas: comandasComPedidos,
-          total_mesa: totalItens + (Number(mesa.taxa_entrega) || 0),
+          total_mesa: (totalItens + centavos(mesa.taxa_entrega)) / 100,
         };
       });
     } catch (error) {
@@ -426,75 +416,48 @@ export async function createTableOrder(data: {
 }): Promise<any> {
   const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
 
-  const comanda = await pg.findById('comandas', data.comanda_id) as any;
-  if (!comanda) throw new Error('Comanda não encontrada');
-  
-  if (String(comanda.store_id) !== String(user.empresaId)) {
-    throw new Error('Comanda não encontrada');
+  const novosItens = JSON.parse(data.itens);
+  if (!Array.isArray(novosItens) || novosItens.length === 0 ||
+      !Number.isFinite(data.valor_total) || data.valor_total < 0) {
+    throw new Error('Itens ou total inválidos');
   }
 
-  if (comanda.status !== COMANDA_STATUS.ABERTA) {
-    throw new Error('Esta comanda já foi fechada');
-  }
+  const result = await withTableOrderTransaction(async (client) => {
+    const comanda = await lockOpenComanda(client, data.comanda_id, user.empresaId);
+    if (Number(comanda.mesa_id) !== Number(data.mesa_id)) throw new Error('Comanda não encontrada nesta mesa');
+    const empresaConfig = await client.query('SELECT mesa_pedido_direto FROM empresas WHERE id = $1', [user.empresaId]);
+    const statusNovoPedido = empresaConfig.rows[0]?.mesa_pedido_direto ? ORDER_STATUS.PRONTO : ORDER_STATUS.PENDENTE;
+    const { rows: [existente] } = await client.query(
+      `SELECT * FROM pedidos WHERE comanda_id = $1 AND status = $2 AND empresa_id = $3
+        AND tipo_entrega = 'mesa' ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+      [comanda.id, ORDER_STATUS.PENDENTE, user.empresaId],
+    );
 
-  // Modo direto (opcional por loja): quando ativo, o pedido de mesa ja nasce como
-  // "pronto", pulando as etapas do Kanban (pendente -> preparando). Lojas que usam
-  // o fluxo completo mantem o status padrao "pendente".
-  const empresaConfig = await pg.query(
-    `SELECT mesa_pedido_direto FROM empresas WHERE id = $1 LIMIT 1`,
-    [user.empresaId]
-  );
-  const modoDireto = !!empresaConfig.rows?.[0]?.mesa_pedido_direto;
-  const statusNovoPedido = modoDireto ? ORDER_STATUS.PRONTO : ORDER_STATUS.PENDENTE;
-
-  const pedidoExistenteData = await pg.query(
-    `SELECT * FROM pedidos WHERE comanda_id = $1 AND status = 'pendente' AND empresa_id = $2 ORDER BY id DESC LIMIT 1`,
-    [data.comanda_id, user.empresaId]
-  );
-
-  const pedidoExistente = pedidoExistenteData.rows?.[0] as any;
-
-  let result;
-
-  if (pedidoExistente) {
-    const itensExistentes = typeof pedidoExistente.itens === 'string' 
-      ? JSON.parse(pedidoExistente.itens || '[]') 
-      : (pedidoExistente.itens || []);
-    const novosItens = typeof data.itens === 'string' 
-      ? JSON.parse(data.itens) 
-      : data.itens;
-
-    const itensMerged = [...itensExistentes, ...novosItens];
-    const novoValorTotal = (Number(pedidoExistente.valor_total) || 0) + data.valor_total;
-
-    await pg.update('pedidos', pedidoExistente.id, {
-      itens: JSON.stringify(itensMerged),
-      valor_total: novoValorTotal,
-    });
-
-    result = { ...pedidoExistente, itens: JSON.stringify(itensMerged), valor_total: novoValorTotal };
-  } else {
-    const itensString = typeof data.itens === 'string' ? data.itens : JSON.stringify(data.itens);
-    const payload = {
-      cliente_nome: data.cliente_nome || comanda.nome_cliente || `Mesa ${data.numero_mesa}`,
-      telefone_cliente: '',
-      itens: itensString,
-      valor_total: data.valor_total,
-      status: statusNovoPedido,
-      canal: 'Mesa',
-      tipo_entrega: 'mesa',
-      mesa_id: data.mesa_id,
-      numero_mesa: data.numero_mesa,
-      comanda_id: data.comanda_id,
-      empresa_id: user.empresaId,
-      criado_em: new Date().toISOString(),
-    };
-
-    result = await pg.create('pedidos', payload);
-  }
-
-  const novoTotal = (Number(comanda.total) || 0) + data.valor_total;
-  await pg.update('comandas', data.comanda_id, { total: novoTotal });
+    let pedido;
+    if (existente) {
+      const itensExistentes = typeof existente.itens === 'string' ? JSON.parse(existente.itens) : existente.itens;
+      if (!Array.isArray(itensExistentes)) throw new Error('Não foi possível ler os itens do pedido');
+      const updated = await client.query(
+        `UPDATE pedidos SET itens = $1, valor_total = COALESCE(valor_total, 0) + ROUND($2::numeric, 2)
+         WHERE id = $3 RETURNING *`,
+        [JSON.stringify([...itensExistentes, ...novosItens]), data.valor_total, existente.id],
+      );
+      pedido = updated.rows[0];
+    } else {
+      const inserted = await client.query(
+        `INSERT INTO pedidos (cliente_nome, telefone_cliente, itens, valor_total, status, canal,
+          tipo_entrega, mesa_id, numero_mesa, comanda_id, empresa_id, criado_em)
+         VALUES ($1, '', $2, ROUND($3::numeric, 2), $4, 'Mesa', 'mesa', $5, $6, $7, $8, NOW())
+         RETURNING *`,
+        [data.cliente_nome || comanda.nome_cliente || `Mesa ${data.numero_mesa}`,
+          JSON.stringify(novosItens), data.valor_total, statusNovoPedido,
+          comanda.mesa_id, data.numero_mesa, comanda.id, user.empresaId],
+      );
+      pedido = inserted.rows[0];
+    }
+    await syncComandaTotal(client, comanda.id, user.empresaId);
+    return pedido;
+  });
 
   revalidatePath('/dashboard/expedition');
   revalidatePath('/dashboard/mesas');
@@ -546,42 +509,35 @@ export async function salvarTaxaEntregaMesa(
 export async function fecharMesa(mesaId: number): Promise<{ total: number; comandas: number }> {
   const user = await requireRole(['admin', 'gerente', 'atendente']);
 
-  const mesa = await pg.findById('mesas', mesaId) as any;
-  if (!mesa) throw new Error('Mesa não encontrada');
-  
-  if (String(mesa.store_id) !== String(user.empresaId)) {
-    throw new Error('Mesa não encontrada');
-  }
+  const result = await withTableOrderTransaction(async (client) => {
+    const mesa = await lockMesa(client, mesaId, user.empresaId);
+    const { rows: comandas } = await client.query<Comanda>(
+      `SELECT * FROM comandas WHERE mesa_id = $1 AND store_id = $2 AND status = $3
+       ORDER BY id FOR UPDATE`,
+      [mesaId, user.empresaId, COMANDA_STATUS.ABERTA],
+    );
 
-  const comandasData = await pg.query(
-    `SELECT * FROM comandas WHERE mesa_id = $1 AND status = $2 LIMIT 100`,
-    [mesaId, COMANDA_STATUS.ABERTA]
-  );
-  const comandas = normalizeRecordList((comandasData.rows || []) as any[]) as Comanda[];
+    let total = centavos(mesa.taxa_entrega);
+    for (const comanda of comandas) {
+      const atualizada = await pagarComanda(client, comanda.id, user.empresaId);
+      total += centavos(atualizada.total);
+      await client.query(
+        'UPDATE comandas SET status = $1, closed_at = NOW() WHERE id = $2 AND store_id = $3',
+        [COMANDA_STATUS.PAGA, comanda.id, user.empresaId],
+      );
+    }
 
-  let totalGeral = 0;
+    await client.query('UPDATE mesas SET status = $1, taxa_entrega = 0 WHERE id = $2 AND store_id = $3',
+      [MESA_STATUS.LIVRE, mesaId, user.empresaId]);
+    return { total: total / 100, comandas: comandas.length };
+  });
 
-  for (const comanda of comandas) {
-    totalGeral += Number(comanda.total) || 0;
-    await pg.update('comandas', comanda.id, {
-      status: COMANDA_STATUS.PAGA,
-      closed_at: new Date().toISOString(),
-    });
-    // Finaliza os pedidos da comanda para que entrem no faturamento (Dashboard/Relatorios)
-    await finalizarPedidosDaComanda(comanda.id, user.empresaId);
-  }
-
-  // Inclui a taxa de entrega da mesa no total do fechamento e zera para o proximo uso.
-  const taxaMesa = Number(mesa.taxa_entrega) || 0;
-  totalGeral += taxaMesa;
-
-  await pg.update('mesas', mesaId, { status: MESA_STATUS.LIVRE, taxa_entrega: 0 });
-  
   revalidatePath('/dashboard/mesas');
+  revalidatePath('/dashboard/expedition');
   revalidatePath('/dashboard');
   revalidatePath('/dashboard/reports');
-  return { total: totalGeral, comandas: comandas.length };
-  }
+  return result;
+}
 
 // ============================================================
 // CANCELAR PEDIDO DE MESA
@@ -594,35 +550,22 @@ export async function fecharMesa(mesaId: number): Promise<{ total: number; coman
 export async function cancelarPedidoDeMesa(pedidoId: number, motivo?: string): Promise<void> {
   const user = await requireRole(['admin', 'gerente', 'atendente']);
 
-  const pedido = await pg.findById('pedidos', pedidoId) as any;
-  if (!pedido || String(pedido.empresa_id) !== String(user.empresaId)) {
-    throw new Error('Pedido não encontrado');
-  }
-
-  if (pedido.status === ORDER_STATUS.CANCELADO) return;
-
-  const nowStr = new Date().toLocaleString('pt-BR');
-  const nota = motivo?.trim()
-    ? `❌ CANCELADO (${nowStr}): ${motivo.trim()}`
-    : `❌ CANCELADO (${nowStr})`;
-
-  await pg.update('pedidos', {
-    id: pedidoId,
-    status: ORDER_STATUS.CANCELADO,
-    observacoes: pedido.observacoes ? `${pedido.observacoes}\n${nota}` : nota,
-  });
-
-  // Ajusta o total da comanda subtraindo o valor do pedido cancelado.
-  if (pedido.comanda_id) {
-    const comanda = await pg.findById('comandas', pedido.comanda_id) as any;
-    if (comanda) {
-      const novoTotal = Math.max(
-        0,
-        (Number(comanda.total) || 0) - (Number(pedido.valor_total) || 0)
-      );
-      await pg.update('comandas', pedido.comanda_id, { total: novoTotal });
+  await withTableOrderTransaction(async (client) => {
+    const pedido = await lockOrderForEdit(client, pedidoId, user.empresaId);
+    if (pedido.tipo_entrega !== 'mesa' || pedido.comanda_id == null) {
+      throw new Error('Pedido de mesa não encontrado');
     }
-  }
+    if (pedido.status === ORDER_STATUS.CANCELADO) return;
+    const nowStr = new Date().toLocaleString('pt-BR');
+    const nota = motivo?.trim()
+      ? `❌ CANCELADO (${nowStr}): ${motivo.trim()}`
+      : `❌ CANCELADO (${nowStr})`;
+    await client.query(
+      'UPDATE pedidos SET status = $1, observacoes = $2 WHERE id = $3 AND empresa_id = $4',
+      [ORDER_STATUS.CANCELADO, [pedido.observacoes, nota].filter(Boolean).join('\n'), pedidoId, user.empresaId],
+    );
+    await syncOrderComanda(client, pedido);
+  });
 
   revalidatePath('/dashboard/mesas');
   revalidatePath('/dashboard/expedition');

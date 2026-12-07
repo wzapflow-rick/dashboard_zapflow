@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   X,
@@ -184,48 +184,54 @@ const tutorialSteps: TutorialStep[] = [
   }
 ];
 
+const SEEN_KEY = 'zapflow_onboarding_seen';
+
 export default function OnboardingTutorial() {
   const [show, setShow] = useState(false);
   const [currentStep, setCurrentStep] = useState(0);
-  const [hasSeenTutorial, setHasSeenTutorial] = useState(true);
+  const [hasSeenTutorial, setHasSeenTutorial] = useState(false);
 
-  const handleFinish = () => {
-    localStorage.setItem('zapflow_onboarding_seen', 'true');
+  const closeTutorial = () => {
+    try {
+      window.localStorage.setItem(SEEN_KEY, 'true');
+    } catch {
+      // Mesmo sem armazenamento, o tutorial continua utilizável nesta página.
+    }
     setHasSeenTutorial(true);
     setShow(false);
   };
 
-  const handleSkip = () => {
-    localStorage.setItem('zapflow_onboarding_seen', 'true');
-    setHasSeenTutorial(true);
-    setShow(false);
-  };
-
-  const handleReplay = () => {
-    localStorage.removeItem('zapflow_onboarding_seen');
+  const openTutorial = useCallback(() => {
     setCurrentStep(0);
     setShow(true);
-  };
-
-  // Expor função para mostrar tutorial novamente (pode ser chamada de Settings)
-  useEffect(() => {
-    (window as any).showOnboardingTutorial = handleReplay;
-    return () => {
-      delete (window as any).showOnboardingTutorial;
-    };
   }, []);
 
-  if (hasSeenTutorial && !show) {
-    // Botão para replay do tutorial
+  useEffect(() => {
+    try {
+      setHasSeenTutorial(window.localStorage.getItem(SEEN_KEY) === 'true');
+    } catch {
+      // O botão de primeiro acesso funciona mesmo sem armazenamento.
+    }
+  }, []);
+
+  useEffect(() => {
+    const tutorialWindow = window as Window & { showOnboardingTutorial?: () => void };
+    tutorialWindow.showOnboardingTutorial = openTutorial;
+    return () => {
+      delete tutorialWindow.showOnboardingTutorial;
+    };
+  }, [openTutorial]);
+
+  if (!show) {
+    const label = hasSeenTutorial ? 'Ver tutorial novamente' : 'Ver tutorial';
     return (
       <button
         type="button"
-        onClick={handleReplay}
-        className="dashboard-fab-safe fixed right-4 z-[70] flex size-12 items-center justify-center rounded-2xl border border-emerald-500/40 bg-zinc-900/95 text-emerald-500 shadow-lg shadow-black/30 backdrop-blur-md transition-colors hover:border-emerald-500/70 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 lg:right-6"
-        title="Ver tutorial novamente"
-        aria-label="Ver tutorial novamente"
+        onClick={openTutorial}
+        className="dashboard-fab-safe fixed right-4 z-[70] flex h-12 items-center justify-center gap-2 rounded-2xl border border-emerald-500/40 bg-zinc-900/95 px-3 text-sm font-medium text-emerald-400 shadow-lg shadow-black/30 backdrop-blur-md transition-colors hover:border-emerald-500/70 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 lg:right-6"
       >
         <Sparkles className="size-5" strokeWidth={2} aria-hidden="true" />
+        {label}
       </button>
     );
   }
@@ -340,7 +346,7 @@ export default function OnboardingTutorial() {
               <div className="flex items-center justify-between mt-6 sticky bottom-0 bg-white dark:bg-zinc-900 py-4 border-t border-slate-100 dark:border-zinc-800/60">
                 {isFirstStep ? (
                   <button
-                    onClick={handleSkip}
+                    onClick={closeTutorial}
                     className="text-slate-400 hover:text-slate-600 text-sm"
                   >
                     Pular tutorial
@@ -357,7 +363,7 @@ export default function OnboardingTutorial() {
 
                 {isLastStep ? (
                   <button
-                    onClick={handleFinish}
+                    onClick={closeTutorial}
                     className="flex items-center gap-2 px-6 py-3 bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-xl font-bold hover:opacity-90 transition-opacity"
                   >
                     <Check className="size-4" />
@@ -377,7 +383,9 @@ export default function OnboardingTutorial() {
 
             {/* Close button */}
             <button
-              onClick={handleSkip}
+              type="button"
+              aria-label="Fechar tutorial"
+              onClick={closeTutorial}
               className="absolute top-4 right-4 p-2 text-white/60 hover:text-white transition-colors"
             >
               <X className="size-5" />

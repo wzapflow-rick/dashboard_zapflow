@@ -1,6 +1,8 @@
 'use client';
 
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useCallback } from 'react';
+import type { User } from '@/lib/validations';
+import { useTeamSessionMonitor } from '@/hooks/use-team-session-monitor';
 import type { PlanAccess } from '@/lib/plan-access';
 import { getPlanAccess } from '@/lib/plan-access';
 import { AppSidebar } from './layout/app-sidebar';
@@ -96,72 +98,38 @@ export function useSidebar() {
 export default function DashboardLayout({
   children,
   planAccess,
+  initialUser,
 }: {
   children: React.ReactNode;
   planAccess: PlanAccess;
+  initialUser: User & { dataInicio?: string; created_at?: string };
 }) {
   const { isOpen, setIsOpen } = useSidebar();
-  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-  const [user, setUser] = useState<any>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [checkingNewSession, setCheckingNewSession] = useState(false);
+  const user = {
+    ...initialUser,
+    plan: planAccess.plan,
+    isTestAccount: planAccess.isTestAccount,
+    planFeatures: planAccess.features,
+  };
 
-  useEffect(() => {
-    // getMe() só descriptografa o cookie de sessão (não toca no banco), então é
-    // rápido. A antiga trava de 15s corria contra as chamadas concorrentes do
-    // dashboard e disparava a tela de "Recarregar Página" à toa quando o pool
-    // estava saturado — removida.
-    import('@/app/actions/auth').then(({ getMe }) => {
-      getMe().then((userData) => {
-        setUser(userData ? {
-          ...userData,
-          plan: planAccess.plan,
-          isTestAccount: planAccess.isTestAccount,
-          planFeatures: planAccess.features,
-        } : userData);
-        setIsLoading(false);
-      }).catch((err) => {
-        console.error('[v0] Error loading user:', err);
-        setError('Erro ao carregar dados do usuario');
-        setIsLoading(false);
-      });
-    }).catch((err) => {
-      console.error('[v0] Error importing auth:', err);
-      setError('Erro ao carregar modulo de autenticacao');
-      setIsLoading(false);
-    });
-  }, [planAccess]);
+  const handleSessionChange = useCallback((state: 'ended' | 'role_changed') => {
+    setCheckingNewSession(true);
+    if (state === 'ended') window.location.replace('/login');
+    else window.location.reload();
+  }, []);
+  useTeamSessionMonitor(initialUser, handleSessionChange);
 
-  const isCozinheiro = user?.role === 'cozinheiro';
-
-  // Se houve erro, mostra tela de erro
-  if (error) {
-    return (
-      <div className="flex min-h-screen bg-background-light dark:bg-[#09090b] items-center justify-center p-4">
-        <div className="text-center max-w-md">
-          <AlertTriangle className="size-16 text-red-500 mx-auto mb-4" />
-          <h2 className="text-xl font-bold text-slate-900 dark:text-white mb-2">
-            Ops! Algo deu errado
-          </h2>
-          <p className="text-slate-600 dark:text-slate-400 mb-6">
-            {error}
-          </p>
-          <button
-            onClick={() => window.location.reload()}
-            className="px-6 py-3 bg-primary text-white rounded-lg font-medium hover:bg-primary/90 transition-colors flex items-center gap-2 mx-auto"
-          >
-            <RefreshCw className="size-5" />
-            Tentar Novamente
-          </button>
-        </div>
-      </div>
-    );
+  if (checkingNewSession) {
+    return <p role="status" className="p-6">Atualizando seu acesso ao painel…</p>;
   }
+
+  const isCozinheiro = user.role === 'cozinheiro';
 
   return (
     <PlanAccessContext.Provider value={planAccess}>
     <div className="flex min-h-screen bg-background-light dark:bg-[#09090b]">
-      {!isLoading && !isCozinheiro && (
+      {!isCozinheiro && (
         <AppSidebar user={user} collapsed={!isOpen} onToggle={() => setIsOpen(!isOpen)} />
       )}
 
@@ -182,17 +150,15 @@ export default function DashboardLayout({
         </div>
       </main>
 
-      {!isLoading && (
-        <div className={cn(!isCozinheiro && 'lg:hidden')}>
-          <DashboardDock user={user} />
-        </div>
-      )}
+      <div className={cn(!isCozinheiro && 'lg:hidden')}>
+        <DashboardDock user={user} />
+      </div>
 
       {/* Indicador global de status offline */}
       <OfflineIndicator className="bottom-28 lg:bottom-4" />
 
       {/* Banner de instalacao do PWA - so aparece apos login */}
-      {!isLoading && user && <InstallPrompt />}
+      <InstallPrompt />
     </div>
   </PlanAccessContext.Provider>
   );

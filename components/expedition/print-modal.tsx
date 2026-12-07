@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useRef, useMemo, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Printer, X, ChevronLeft, Smartphone } from 'lucide-react';
+import { Printer, ChevronLeft, Smartphone } from 'lucide-react';
 import { printThermal, getReceiptCss, getLarguraPadrao, setLarguraPadrao, type LarguraPapel } from '@/lib/thermal-print';
-import { printViaRawBT, isIOS, type ReciboDados } from '@/lib/rawbt-print';
+import { printViaRawBT, isIOS } from '@/lib/rawbt-print';
+
+import { buildExpeditionReceipt } from '@/lib/expedition-receipt';
 
 interface PrintModalProps {
     isOpen: boolean;
@@ -33,28 +35,8 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
         });
     };
 
-    const formattedItems = useMemo(() => {
-        let rawItens = order?.itens;
-        if (typeof rawItens === 'string') {
-            try {
-                rawItens = JSON.parse(rawItens);
-            } catch (e) {
-                console.error('Erro ao processar itens do pedido:', e);
-                rawItens = [];
-            }
-        }
-
-        return Array.isArray(rawItens)
-            ? rawItens.map((item: any) => ({
-                nome: item.produto || item.nome || 'Item',
-                qtd: item.quantidade || 1,
-                preco: item.preco || 0,
-                observacao: item.observacao || ''
-            }))
-            : [];
-    }, [order?.itens]);
-
-    const isDelivery = order?.tipo_entrega !== 'retirada' && order?.endereco_entrega;
+    const receipt = buildExpeditionReceipt(order);
+    const { isDelivery } = receipt;
 
     // Impressão pelo celular via app RawBT (Android) ligado à térmica por rede/cabo/Bluetooth.
     // NÃO bloqueamos por Android: com "Site para computador" ligado o Chrome esconde
@@ -64,24 +46,7 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
             alert('A impressão pelo celular usa o app RawBT, que só existe no Android. No iPhone/iPad, use uma impressora Wi-Fi.');
             return;
         }
-        const dados: ReciboDados = {
-            empresaNome: order?.empresa_nome || order?.nome_empresa || 'PEDIDO',
-            pedidoId: order?.id,
-            isDelivery: !!isDelivery,
-            clienteNome: order?.nome_cliente || order?.cliente_nome || 'Cliente',
-            clienteTelefone: order?.telefone_cliente || '-',
-            endereco: order?.endereco_entrega,
-            bairro: order?.bairro_entrega,
-            itens: formattedItems,
-            observacoes: order?.observacoes,
-            subtotal: order?.valor_total || order?.total || 0,
-            taxaEntrega: order?.taxa_entrega || 0,
-            desconto: order?.desconto || 0,
-            total: order?.valor_total || order?.total || 0,
-            formaPagamento: order?.forma_pagamento,
-            troco: order?.troco,
-        };
-        printViaRawBT(dados, largura);
+        printViaRawBT(receipt, largura);
     };
 
     if (!isOpen) return null;
@@ -159,12 +124,12 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                                 <span className="zf-nm">Itens</span>
                                 <span className="zf-pr">Preço</span>
                             </div>
-                            {formattedItems.map((item: any, idx: number) => (
+                            {receipt.itens.map((item, idx) => (
                                 <div key={idx}>
                                     <div className="zf-li">
                                         <span className="zf-q">{item.qtd}x</span>
                                         <span className="zf-nm">{item.nome}</span>
-                                        <span className="zf-pr">{formatPrice(item.preco * item.qtd)}</span>
+                                        <span className="zf-pr">{formatPrice(item.subtotal ?? item.preco * item.qtd)}</span>
                                     </div>
                                     {item.observacao && (
                                         <div className="zf-obs">&gt; {item.observacao}</div>
@@ -183,33 +148,36 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                             <hr className="zf-dash" />
 
                             {/* Subtotais */}
-                            <div className="zf-row">
-                                <span>Subtotal</span>
-                                <span>{formatPrice(order?.valor_total || order?.total || 0)}</span>
-                            </div>
-                            {order?.taxa_entrega > 0 && (
+                            {receipt.subtotal != null && (
                                 <div className="zf-row">
-                                    <span>Entrega</span>
-                                    <span>{formatPrice(order.taxa_entrega)}</span>
+                                    <span>Subtotal</span>
+                                    <span>{formatPrice(receipt.subtotal)}</span>
                                 </div>
                             )}
-                            {order?.desconto > 0 && (
+                            {(receipt.taxaEntrega ?? 0) > 0 && (
+                                <div className="zf-row">
+                                    <span>Entrega</span>
+                                    <span>{formatPrice(receipt.taxaEntrega ?? 0)}</span>
+                                </div>
+                            )}
+                            {(receipt.desconto ?? 0) > 0 && (
                                 <div className="zf-row">
                                     <span>Desconto</span>
-                                    <span>-{formatPrice(order.desconto)}</span>
+                                    <span>-{formatPrice(receipt.desconto ?? 0)}</span>
                                 </div>
                             )}
 
                             {/* TOTAL em caixa invertida */}
                             <div className="zf-total">
                                 <span>TOTAL</span>
-                                <span>{formatPrice(order?.valor_total || order?.total || 0)}</span>
+                                <span>{formatPrice(receipt.total ?? 0)}</span>
                             </div>
 
                             {/* Pagamento */}
-                            <div className="zf-meta"><b>Pagamento:</b> {order?.forma_pagamento || 'Não informado'}</div>
-                            {order?.forma_pagamento === 'dinheiro' && order?.troco && (
-                                <div className="zf-meta"><b>Troco para:</b> {formatPrice(order.troco)}</div>
+                            <div className="zf-meta"><b>Pagamento:</b> {receipt.formaPagamento || 'Não informado'}</div>
+                            {receipt.statusPagamento && <div className="zf-meta">{receipt.statusPagamento}</div>}
+                            {(receipt.troco ?? 0) > 0 && (
+                                <div className="zf-meta"><b>Troco para:</b> {formatPrice(receipt.troco ?? 0)}</div>
                             )}
 
                             {/* Rodapé */}

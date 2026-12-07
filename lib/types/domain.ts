@@ -21,6 +21,7 @@ export interface ComplementoPedido {
   nome?: string;
   grupo_id?: number;
   fator_proporcao?: number | null;
+  receita_tipo?: 'item_base' | 'complemento';
   tipo_calculo?: string;
   cobrar_mais_caro?: boolean;
   preco?: Numeric;
@@ -48,16 +49,29 @@ export interface PedidoRow {
   empresa_id: Id;
   status: string;
   valor_total: Numeric | null;
+  subtotal?: Numeric | null;
+  taxa_entrega?: Numeric | null;
+  desconto?: Numeric | null;
+  troco_necessario?: Numeric | null;
   criado_em: string | Date | null;
+  data_agendamento?: string | Date | null;
   telefone_cliente: string | null;
   cliente_nome?: string | null;
   endereco_entrega?: string | null;
   bairro_entrega?: string | null;
   tipo_entrega?: string | null;
+  origem?: string | null;
+  forma_pagamento?: string | null;
+  tipo_pagamento?: string | null;
+  status_pagamento?: string | null;
+  payment_id?: string | null;
   entregador_id?: Id | null;
   itens: string | PedidoItem[] | null;
+  estoque_reservado?: Record<string, number> | null;
   cupom_id?: Id | null;
+  cupom_checkout_id?: Id | null;
   canal?: string | null;
+  comanda_id?: Id | null;
   observacoes?: string | null;
   token_rastreio?: string | null;
 }

@@ -29,15 +29,12 @@ export interface CartItem {
 
 interface CartContextType {
   items: CartItem[];
-  cupom: { id?: number; codigo: string; desconto: number; tipo: string } | null;
   addItem: (item: Omit<CartItem, 'id'>) => void;
   updateItem: (id: string, item: Partial<CartItem>) => void;
   removeItem: (id: string) => void;
   updateQuantity: (id: string, quantidade: number) => void;
-  setCupom: (cupom: { id?: number; codigo: string; desconto: number; tipo: string } | null) => void;
   clearCart: () => void;
   subtotal: number;
-  desconto: number;
   total: number;
   pontosGanhos: number;
   itemCount: number;
@@ -46,7 +43,6 @@ interface CartContextType {
 const CartContext = createContext<CartContextType | null>(null);
 
 const CART_STORAGE_KEY = 'zapflow_cart';
-const CUPOM_STORAGE_KEY = 'zapflow_cupom';
 
 export function useCart() {
   const context = useContext(CartContext);
@@ -58,7 +54,6 @@ export function useCart() {
 
 export function CartProvider({ children, pontosPorReal = 1, empresaId }: { children: React.ReactNode; pontosPorReal?: number; empresaId?: number }) {
   const [items, setItems] = useState<CartItem[]>([]);
-  const [cupom, setCupomState] = useState<{ id?: number; codigo: string; desconto: number; tipo: string } | null>(null);
   const [isLoaded, setIsLoaded] = useState(false);
 
   // Load cart from localStorage on mount
@@ -68,7 +63,6 @@ export function CartProvider({ children, pontosPorReal = 1, empresaId }: { child
     queueMicrotask(() => {
       try {
       const savedItems = localStorage.getItem(`${CART_STORAGE_KEY}_${empresaId}`);
-      const savedCupom = localStorage.getItem(`${CUPOM_STORAGE_KEY}_${empresaId}`);
       
       if (savedItems) {
         const parsed = JSON.parse(savedItems);
@@ -77,12 +71,6 @@ export function CartProvider({ children, pontosPorReal = 1, empresaId }: { child
         }
       }
       
-      if (savedCupom) {
-        const parsed = JSON.parse(savedCupom);
-        if (parsed && parsed.codigo) {
-          setCupomState(parsed);
-        }
-      }
     } catch (e) {
       console.error('Erro ao carregar carrinho:', e);
     }
@@ -106,21 +94,6 @@ export function CartProvider({ children, pontosPorReal = 1, empresaId }: { child
     }
   }, [items, empresaId, isLoaded]);
 
-  // Save cupom to localStorage when it changes
-  useEffect(() => {
-    if (!isLoaded || typeof window === 'undefined') return;
-    
-    try {
-      if (cupom) {
-        localStorage.setItem(`${CUPOM_STORAGE_KEY}_${empresaId}`, JSON.stringify(cupom));
-      } else {
-        localStorage.removeItem(`${CUPOM_STORAGE_KEY}_${empresaId}`);
-      }
-    } catch (e) {
-      console.error('Erro ao salvar cupom:', e);
-    }
-  }, [cupom, empresaId, isLoaded]);
-
   const addItem = useCallback((item: Omit<CartItem, 'id'>) => {
     const id = `${item.productId}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
     setItems(prev => [...prev, { ...item, id }]);
@@ -142,16 +115,10 @@ export function CartProvider({ children, pontosPorReal = 1, empresaId }: { child
     setItems(prev => prev.map(item => item.id === id ? { ...item, quantidade } : item));
   }, [removeItem]);
 
-  const setCupom = useCallback((cupomData: { id?: number; codigo: string; desconto: number; tipo: string } | null) => {
-    setCupomState(cupomData);
-  }, []);
-
   const clearCart = useCallback(() => {
     setItems([]);
-    setCupomState(null);
     if (typeof window !== 'undefined') {
       localStorage.removeItem(`${CART_STORAGE_KEY}_${empresaId}`);
-      localStorage.removeItem(`${CUPOM_STORAGE_KEY}_${empresaId}`);
     }
   }, [empresaId]);
 
@@ -159,17 +126,7 @@ export function CartProvider({ children, pontosPorReal = 1, empresaId }: { child
     return items.reduce((sum, item) => sum + (item.preco * item.quantidade), 0);
   }, [items]);
 
-  const desconto = useMemo(() => {
-    if (!cupom) return 0;
-    if (cupom.tipo === 'percentual') {
-      return subtotal * (cupom.desconto / 100);
-    }
-    return Math.min(cupom.desconto, subtotal);
-  }, [cupom, subtotal]);
-
-  const total = useMemo(() => {
-    return Math.max(0, subtotal - desconto);
-  }, [subtotal, desconto]);
+  const total = subtotal;
 
   const pontosGanhos = useMemo(() => {
     return Math.floor(total * pontosPorReal);
@@ -182,15 +139,12 @@ export function CartProvider({ children, pontosPorReal = 1, empresaId }: { child
   return (
     <CartContext.Provider value={{
       items,
-      cupom,
       addItem,
       updateItem,
       removeItem,
       updateQuantity,
-      setCupom,
       clearCart,
       subtotal,
-      desconto,
       total,
       pontosGanhos,
       itemCount

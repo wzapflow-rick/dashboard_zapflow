@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isReportDate } from '@/lib/report-dates';
 
 const DANGEROUS_PATTERNS = [
     /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi,
@@ -50,6 +51,7 @@ export interface User {
     role: string;
     bloqueado?: boolean;
     source?: string;
+    versaoSenha?: number;
 }
 
 // Auth
@@ -109,7 +111,7 @@ export const CompanyUpdateSchema = z.object({
 // Orders (Admin update)
 export const OrderStatusSchema = z.object({
     orderId: z.coerce.number().int(),
-    status: z.enum(['pagamento_pendente', 'pendente', 'preparando', 'entrega', 'finalizado', 'cancelado']),
+    status: z.enum(['pagamento_pendente', 'pendente', 'preparando', 'pronto', 'entrega', 'finalizado', 'cancelado']),
 });
 
 // Customers
@@ -185,24 +187,47 @@ export const HorarioSchema = z.object({
 
 // Customer Update (com telefone obrigatório para upsert)
 export const CustomerUpsertSchema = z.object({
-    telefone: z.string().min(10, 'Telefone inválido').transform(sanitizeString),
-    nome: z.string().min(2, 'Nome obrigatório').transform(sanitizeString),
+    telefone: z.string().min(10, 'Informe um telefone válido com DDD.').transform(sanitizeString),
+    nome: z.string().trim().transform((nome, ctx) => {
+        if (!nome) return undefined;
+        const sanitized = sanitizeString(nome).trim();
+        if (sanitized.length < 2) {
+            ctx.addIssue({ code: 'custom', message: 'Se informar o nome, use pelo menos 2 caracteres.' });
+            return z.NEVER;
+        }
+        return sanitized;
+    }).optional(),
     bairro_entrega: z.string().optional().transform(val => val ? sanitizeString(val) : val),
     endereco_completo: z.string().optional().transform(val => val ? sanitizeString(val) : val),
 });
 
 // Cupons de Desconto
+const optionalCouponDate = z.preprocess(
+    value => typeof value === 'string' ? value.trim() || null : value,
+    z.string().refine(isReportDate, 'Informe uma data válida.').nullish(),
+).transform(value => value ?? null);
+
 export const CouponSchema = z.object({
     id: z.number().optional().or(z.string().optional()),
     codigo: z.string().min(3, 'Código muito curto').max(20, 'Código muito longo').transform(v => v.toUpperCase().trim()),
     tipo: z.enum(['percentual', 'valor_fixo']),
     valor: z.coerce.number().positive('Valor deve ser positivo'),
     valor_minimo_pedido: z.coerce.number().min(0).default(0),
-    limite_uso: z.coerce.number().int().min(1).optional(),
+    limite_uso: z.preprocess(
+        value => value === '' || value === null ? undefined : value,
+        z.coerce.number().int().min(1).optional(),
+    ),
     usos_atuais: z.coerce.number().int().min(0).default(0),
-    data_inicio: z.string().optional(),
-    data_fim: z.string().optional(),
+    data_inicio: optionalCouponDate,
+    data_fim: optionalCouponDate,
     ativo: z.boolean().default(true),
+}).superRefine(({ tipo, valor, data_inicio, data_fim }, ctx) => {
+    if (tipo === 'percentual' && valor > 100) {
+        ctx.addIssue({ code: 'custom', path: ['valor'], message: 'O desconto percentual não pode passar de 100%.' });
+    }
+    if (data_inicio && data_fim && isReportDate(data_inicio) && isReportDate(data_fim) && data_fim < data_inicio) {
+        ctx.addIssue({ code: 'custom', path: ['data_fim'], message: 'A data de fim não pode ser anterior à data de início.' });
+    }
 });
 
 // Programa de Fidelidade - Configuração

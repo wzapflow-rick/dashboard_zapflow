@@ -1,5 +1,5 @@
 const mockPg = {
-  list: jest.fn(),
+  raw: jest.fn(),
   findOne: jest.fn(),
   create: jest.fn(),
   update: jest.fn(),
@@ -9,9 +9,7 @@ const mockPg = {
 jest.mock('@/lib/postgres', () => ({ pg: mockPg }));
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('@/lib/session-server', () => ({ getMe: jest.fn(), requireAdmin: jest.fn() }));
-jest.mock('@/lib/validations', () => ({
-  CouponSchema: { safeParse: jest.fn((data) => ({ success: true, data })) },
-}));
+jest.unmock('@/lib/validations');
 jest.mock('@/lib/audit', () => ({ logAction: jest.fn().mockResolvedValue(undefined) }));
 
 import { deleteCoupon, getCoupons, upsertCoupon, validateCoupon } from './coupons';
@@ -38,12 +36,12 @@ describe('Coupon Actions', () => {
   });
 
   it('returns coupons when found', async () => {
-    mockPg.list.mockResolvedValue({ list: [mockCoupon] });
+    mockPg.raw.mockResolvedValue([{ ...mockCoupon, valor: "20", valor_minimo_pedido: "50" }]);
     await expect(getCoupons()).resolves.toEqual([mockCoupon]);
   });
 
   it('returns an empty list when no coupons exist', async () => {
-    mockPg.list.mockResolvedValue({ list: [] });
+    mockPg.raw.mockResolvedValue([]);
     await expect(getCoupons()).resolves.toEqual([]);
   });
 
@@ -53,26 +51,22 @@ describe('Coupon Actions', () => {
   });
 
   it('validates a valid coupon', async () => {
-    mockPg.list.mockResolvedValue({
-      list: [{ ...mockCoupon, data_inicio: '2024-01-01', data_fim: '2099-12-31' }],
-    });
+    mockPg.raw.mockResolvedValue([{ ...mockCoupon, data_inicio: '2024-01-01', data_fim: '2099-12-31' }]);
     const result = await validateCoupon('PROMO20', 200);
     expect(result.valid).toBe(true);
-    expect(result.cupom).toBeDefined();
+    expect(result.cupom).toMatchObject({ desconto: 40 });
   });
 
   it('rejects an expired coupon', async () => {
-    mockPg.list.mockResolvedValue({
-      list: [{ ...mockCoupon, data_inicio: '2023-01-01', data_fim: '2023-12-31' }],
-    });
+    mockPg.raw.mockResolvedValue([{ ...mockCoupon, data_inicio: '2023-01-01', data_fim: '2023-12-31' }]);
     await expect(validateCoupon('PROMO20', 200)).resolves.toMatchObject({
       valid: false,
-      error: expect.stringContaining('expirado'),
+      error: expect.stringContaining('expirou'),
     });
   });
 
   it('rejects a coupon below the minimum order value', async () => {
-    mockPg.list.mockResolvedValue({ list: [{ ...mockCoupon, valor_minimo_pedido: 100 }] });
+    mockPg.raw.mockResolvedValue([{ ...mockCoupon, valor_minimo_pedido: 100 }]);
     await expect(validateCoupon('PROMO20', 50)).resolves.toMatchObject({
       valid: false,
       error: expect.stringContaining('mínimo'),
@@ -80,7 +74,7 @@ describe('Coupon Actions', () => {
   });
 
   it('rejects a coupon at its usage limit', async () => {
-    mockPg.list.mockResolvedValue({ list: [{ ...mockCoupon, limite_uso: 10, usos_atuais: 10 }] });
+    mockPg.raw.mockResolvedValue([{ ...mockCoupon, limite_uso: 10, usos_atuais: 10 }]);
     await expect(validateCoupon('PROMO20', 200)).resolves.toMatchObject({
       valid: false,
       error: expect.stringContaining('Limite'),
@@ -88,7 +82,7 @@ describe('Coupon Actions', () => {
   });
 
   it('rejects an unknown coupon', async () => {
-    mockPg.list.mockResolvedValue({ list: [] });
+    mockPg.raw.mockResolvedValue([]);
     await expect(validateCoupon('INVALID', 200)).resolves.toMatchObject({
       valid: false,
       error: expect.stringContaining('não encontrado'),
@@ -101,6 +95,29 @@ describe('Coupon Actions', () => {
     const result = await upsertCoupon({ codigo: 'NEWPROMO', tipo: 'percentual', valor: 15 });
     expect(result.success).toBe(true);
     expect(mockPg.create).toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ valor: '100.01' }, '100%'],
+    [{ id: 2, data_inicio: '2026-12-12', data_fim: '2026-12-11' }, 'anterior'],
+    [{ data_inicio: '2027-02-29' }, 'data válida'],
+    [{ data_fim: '2026-12-12T00:00:00Z' }, 'data válida'],
+  ] as const)('rejects invalid coupon details before any write (%j)', async (overrides, message) => {
+    await expect(upsertCoupon({ codigo: 'PROMO', tipo: 'percentual', valor: 20, ...overrides })).resolves
+      .toMatchObject({ success: false, error: expect.stringContaining(message) });
+    expect(mockPg.findOne).not.toHaveBeenCalled();
+    expect(mockPg.create).not.toHaveBeenCalled();
+    expect(mockPg.update).not.toHaveBeenCalled();
+  });
+
+  it('allows a fixed discount above R$ 100 without a validity period', async () => {
+    mockPg.findOne.mockResolvedValue(null);
+    await expect(upsertCoupon({
+      codigo: 'PROMO', tipo: 'valor_fixo', valor: 125.50, data_inicio: '   ', data_fim: null,
+    })).resolves.toMatchObject({ success: true });
+    expect(mockPg.create).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      valor: 125.50, data_inicio: null, data_fim: null, limite_uso: null,
+    }));
   });
 
   it('deletes a coupon', async () => {

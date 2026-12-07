@@ -7,6 +7,18 @@ import { cn } from '@/lib/utils';
 import { getAvailableDrivers, assignDriverToOrder, Driver } from '@/app/actions/drivers';
 import { AddExtraValueModal } from './add-extra-value-modal';
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
+import { PIX_AWAITING_PROVIDER_MESSAGE, pixCancellationError, type ExpeditionPixStatus } from '@/lib/integrated-pix';
+import { DRIVER_REQUIRED_MESSAGE, getOrderFulfillment } from '@/lib/order-fulfillment';
+import { formatarHorarioPedido } from '@/lib/horarios';
+import { EARLY_SCHEDULE_MESSAGE, scheduledOrderMoveError } from '@/lib/scheduled-order-messages';
+
+const PIX_STATUS_COPY: Record<ExpeditionPixStatus, { label: string; detail?: string }> = {
+    nao_iniciado: { label: 'Pix ainda não gerado', detail: 'Oriente o cliente a gerar o Pix na página de pagamento do pedido.' },
+    aguardando: { label: 'Pix aguardando pagamento', detail: PIX_AWAITING_PROVIDER_MESSAGE },
+    verificando: { label: 'Pix em verificação', detail: 'Aguarde a verificação. Não peça outro pagamento agora.' },
+    encerrado: { label: 'Cobrança Pix encerrada', detail: 'O pedido não foi cancelado. Oriente o cliente a gerar outro Pix na mesma página de pagamento.' },
+    confirmado: { label: 'Pix confirmado' },
+};
 
 // Funcao para calcular tempo decorrido de forma legivel
 function getTimeAgo(dateString: string): string {
@@ -33,21 +45,28 @@ interface OrderCardProps {
     columnId: string;
     onOpenPrintModal: (order: any) => void;
     onMoveOrder: (orderId: number, currentStatus: string) => void;
+    onDriverAssigned?: (orderId: number, driverId: number | null) => void;
     onRegisterCustomer: (order: any) => void;
     onOpenDetails?: (order: any) => void;
+    onCheckPix?: (orderId: number) => Promise<void>;
     onCancelOrder?: (orderId: number) => void;
     onEditOrder?: (order: any) => void;
     isSelected?: boolean;
     onSelect?: () => void;
 }
 
-export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRegisterCustomer, onOpenDetails, onCancelOrder, onEditOrder, isSelected, onSelect }: OrderCardProps) {
+export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRegisterCustomer, onOpenDetails, onDriverAssigned, onCheckPix, onCancelOrder, onEditOrder, isSelected, onSelect }: OrderCardProps) {
+    const [checkingPix, setCheckingPix] = useState(false);
     const [drivers, setDrivers] = useState<Driver[]>([]);
     const [selectedDriver, setSelectedDriver] = useState<number | null>(order.entregador_id || null);
     const [assigning, setAssigning] = useState(false);
+    const [assignmentError, setAssignmentError] = useState<string | null>(null);
+    useEffect(() => { setSelectedDriver(order.entregador_id ? Number(order.entregador_id) : null); }, [order.entregador_id]);
     const [showDriverDropdown, setShowDriverDropdown] = useState(false);
     const [showAddValueModal, setShowAddValueModal] = useState(false);
-    const [displayTotal, setDisplayTotal] = useState(Number(order.valor_total || order.total || 0));
+    const persistedTotal = Number(order.valor_total ?? order.total ?? 0);
+    const [displayTotal, setDisplayTotal] = useState(persistedTotal);
+    useEffect(() => { setDisplayTotal(persistedTotal); }, [persistedTotal]);
 
     const loadDrivers = async () => {
         try {
@@ -58,41 +77,27 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
         }
     };
 
-    // Detectar automaticamente se é Delivery ou Retirada
-    const endereco = order.endereco_entrega || '';
-    const bairro = order.bairro_entrega || '';
-    const hasAddress = endereco && endereco !== 'Retirada no balcão' && endereco.length > 3;
-    const hasNeighborhood = bairro && bairro.length > 0;
-
-    const isRetiradaExplicita = order.tipo_entrega === 'retirada';
-    const isMesa = order.tipo_entrega === 'mesa';
-    const hasDeliveryItem = Array.isArray(order.itens) && order.itens.some((item: any) => {
-        const nome = (item.produto || item.nome || '').toLowerCase();
-        return nome.includes('taxa de entrega') || nome.includes('delivery');
-    });
-
-    const isDelivery = !isRetiradaExplicita && !isMesa && (
-        order.tipo_entrega === 'delivery' ||
-        hasAddress ||
-        hasNeighborhood ||
-        hasDeliveryItem
-    );
+    const fulfillment = getOrderFulfillment(order);
+    const isMesa = fulfillment === 'mesa';
+    const isDelivery = fulfillment === 'delivery';
+    const canAssign = isDelivery && ['pendente', 'preparando', 'pronto', 'entrega'].includes(columnId);
 
     // Carregar entregadores quando for delivery
     useEffect(() => {
-        if (isDelivery) {
-            queueMicrotask(loadDrivers);
-        }
-    }, [isDelivery, order.id]);
+        if (canAssign) queueMicrotask(loadDrivers);
+    }, [canAssign, order.id]);
 
     const handleAssignDriver = async (driverId: number | null) => {
         setAssigning(true);
+        setAssignmentError(null);
         try {
             await assignDriverToOrder(order.id, driverId);
             setSelectedDriver(driverId);
+            onDriverAssigned?.(order.id, driverId);
             setShowDriverDropdown(false);
         } catch (error) {
             console.error('Erro ao atribuir entregador:', error);
+            setAssignmentError('Não foi possível atualizar o entregador.');
         } finally {
             setAssigning(false);
         }
@@ -121,34 +126,19 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
         ? new Date(order.criado_em).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
         : '--:--';
 
-    // Verificar se é pedido agendado
     const dataAgendamento = order.data_agendamento || order.dataAgendamento;
     const isAgendado = !!dataAgendamento;
-    
-    // Calcular tempo restante até o agendamento (em minutos)
-    let minutosAteAgendamento = null;
-    let podeLiberar = false;
-    
-    if (isAgendado && dataAgendamento) {
-        // Parse da data considering timezone - banco stores as ISO or local
-        const agendamentoStr = dataAgendamento.replace(' ', 'T');
-        const agendamento = new Date(agendamentoStr);
-        const agora = new Date();
-        
-        // Se a data é inválida, tenta outro formato
-        if (isNaN(agendamento.getTime())) {
-            console.log('Data agendamento inválida:', dataAgendamento);
-        } else {
-            minutosAteAgendamento = Math.floor((agendamento.getTime() - agora.getTime()) / (1000 * 60));
-            // Libera 40 minutos antes OU se já passou do horário (atrasado)
-            podeLiberar = minutosAteAgendamento <= 40;
-        }
-    }
-
-    // Formatar horário agendado
-    const horarioAgendado = dataAgendamento
-        ? new Date(dataAgendamento.replace(' ', 'T')).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
-        : null;
+    const horarioAgendado = typeof dataAgendamento === 'string'
+        ? formatarHorarioPedido(dataAgendamento.replace(' ', 'T').slice(0, 16) + ':00') : null;
+    const blockedMove = scheduledOrderMoveError({ ...order, status: columnId });
+    const pixStatus: ExpeditionPixStatus | null | undefined = order.status_pix_expedicao;
+    const pixCopy = pixStatus ? PIX_STATUS_COPY[pixStatus] : undefined;
+    const showCheckPix = Boolean(onCheckPix && (pixStatus === 'aguardando' || pixStatus === 'verificando')
+        && !['finalizado', 'cancelado'].includes(columnId));
+    const cancelBlock = pixCancellationError(pixStatus);
+    const canCancel = Boolean(onCancelOrder && !cancelBlock && !['finalizado', 'cancelado'].includes(columnId));
+    const dispatchBlocked = columnId === 'pronto' && isDelivery && (!selectedDriver || assigning);
+    const podeLiberar = columnId === 'agendado' && !blockedMove;
 
     // Calcular tempo decorrido desde a criacao do pedido
     const tempoDecorrido = order.criado_em ? getTimeAgo(order.criado_em) : null;
@@ -159,6 +149,7 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
         pagamento_pendente: { glow: 'shadow-orange-500/30', pulse: true, ring: 'ring-orange-500/40' },
         pendente: { glow: 'shadow-red-500/30', pulse: true, ring: 'ring-red-500/40' },
         preparando: { glow: 'shadow-amber-500/25', pulse: false, ring: 'ring-amber-500/30' },
+        pronto: { glow: 'shadow-green-500/20', pulse: false, ring: 'ring-green-500/30' },
         entrega: { glow: 'shadow-blue-500/25', pulse: false, ring: 'ring-blue-500/30' },
         finalizado: { glow: 'shadow-green-500/20', pulse: false, ring: 'ring-green-500/30' },
     };
@@ -208,9 +199,6 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                         {isAgendado && (
                             <span className="text-[9px] bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300 px-1.5 py-0.5 rounded font-bold uppercase flex items-center gap-1">
                                 📅 {horarioAgendado}
-                                {minutosAteAgendamento !== null && minutosAteAgendamento > 0 && (
-                                    <span className="text-[10px]">({minutosAteAgendamento}min)</span>
-                                )}
                             </span>
                         )}
                     </div>
@@ -360,9 +348,45 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                 </div>
             </div>
 
+            {pixCopy && (
+                <div className={cn(
+                    'rounded-md px-2.5 py-1.5 text-xs',
+                    pixStatus === 'confirmado'
+                        ? 'bg-green-50 text-green-800 dark:bg-green-900/30 dark:text-green-300'
+                        : 'bg-orange-50 text-orange-800 dark:bg-orange-900/30 dark:text-orange-300',
+                )}>
+                    <p className="font-semibold">{pixCopy.label}</p>
+                    {pixCopy.detail && <p className="mt-0.5">{pixCopy.detail}</p>}
+                    {onCancelOrder && cancelBlock && columnId !== 'finalizado' && (
+                        <p className="mt-0.5">{cancelBlock}</p>
+                    )}
+                    {showCheckPix && (
+                        <button
+                            type="button"
+                            disabled={checkingPix}
+                            aria-busy={checkingPix}
+                            className="mt-2 rounded border border-current px-2 py-1 font-semibold disabled:opacity-60"
+                            onClick={async event => {
+                                event.stopPropagation();
+                                if (checkingPix) return;
+                                setCheckingPix(true);
+                                try {
+                                    await onCheckPix?.(order.id);
+                                } finally {
+                                    setCheckingPix(false);
+                                }
+                            }}
+                        >
+                            {checkingPix ? 'Consultando Pix…' : 'Consultar Pix'}
+                        </button>
+                    )}
+                </div>
+            )}
+
             {/* Seleção de Entregador - apenas para delivery (não mesa) */}
-            {isDelivery && !isMesa && columnId !== 'finalizado' && columnId !== 'pagamento_pendente' && (
+            {canAssign && (
                 <div className="pt-2 border-t border-slate-100 dark:border-zinc-800/60">
+                    {assignmentError && <p role="alert" className="mb-2 text-sm text-red-600">{assignmentError}</p>}
                     <div className="relative">
                         <button
                             onClick={() => setShowDriverDropdown(!showDriverDropdown)}
@@ -384,7 +408,7 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                                 {assigning
                                     ? 'Atribuindo...'
                                     : selectedDriver
-                                        ? drivers.find(d => d.id === selectedDriver)?.nome || 'Entregador atribuído'
+                                        ? drivers.find(d => d.id === selectedDriver)?.nome || order.entregador_nome || 'Entregador atribuído'
                                         : 'Atribuir entregador'}
                             </span>
                             <ChevronDown className={cn("size-4 transition-transform", showDriverDropdown && "rotate-180")} />
@@ -438,7 +462,7 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
             )}
 
             {/* Link de rastreamento para delivery (não mesa) */}
-            {isDelivery && !isMesa && (columnId === 'entrega' || columnId === 'preparando') && (
+            {isDelivery && !isMesa && (['entrega', 'preparando', 'pronto'].includes(columnId)) && (
                 <div className="pt-2 border-t border-slate-100 dark:border-zinc-800/60">
                     <a
                         href={`/track/${order.token_rastreio || order.id}`}
@@ -467,21 +491,29 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                     >
                         <Printer className="size-5" />
                     </button>
-                    {onCancelOrder && String(columnId) !== 'finalizado' && String(columnId) !== 'agendado' && String(columnId) !== 'cancelado' && String(columnId) !== 'pagamento_pendente' && (
+                    {canCancel && (pixStatus === 'nao_iniciado' || pixStatus === 'encerrado') && (
                         <button
-                            onClick={() => onCancelOrder(order.id)}
+                            onClick={() => onCancelOrder?.(order.id)}
                             className="col-span-1 h-11 flex items-center justify-center rounded bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 hover:bg-red-200 dark:hover:bg-red-900/50 transition-colors"
                             title="Cancelar Pedido"
                         >
                             <Ban className="size-5" />
                         </button>
                     )}
-                    <button
-                        onClick={() => onMoveOrder(order.id, order.status)}
-                        className="col-span-3 h-11 bg-orange-500 text-white text-sm font-bold rounded uppercase tracking-wider hover:bg-orange-600 transition-all shadow-sm hover:shadow-orange-500/25 active:scale-95"
-                    >
-                        Confirmar Pagamento
-                    </button>
+                    {order.aguarda_confirmacao_pix || blockedMove || pixStatus === 'confirmado' ? (
+                        !pixCopy && blockedMove && (
+                            <p className="col-span-4 self-center text-sm font-medium text-orange-700 dark:text-orange-300">
+                                {blockedMove}
+                            </p>
+                        )
+                    ) : (
+                        <button
+                            onClick={() => onMoveOrder(order.id, order.status)}
+                            className="col-span-3 h-11 bg-orange-500 text-white text-sm font-bold rounded uppercase tracking-wider hover:bg-orange-600 transition-all shadow-sm hover:shadow-orange-500/25 active:scale-95"
+                        >
+                            Confirmar Pagamento
+                        </button>
+                    )}
                 </div>
             )}
 
@@ -504,16 +536,17 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                         onClick={() => onMoveOrder(order.id, order.status)}
                         className="col-span-4 h-11 bg-violet-500 text-white text-sm font-bold rounded uppercase tracking-wider hover:bg-violet-600 transition-all shadow-sm hover:shadow-violet-500/25 active:scale-95"
                     >
-                        Liberar para Producao
+                        Liberar para preparo
                     </button>
                 </div>
             )}
 
             {columnId === 'agendado' && !podeLiberar && (
                 <div className="flex items-center justify-center py-2 text-violet-600 text-[10px] font-bold uppercase">
-                    {minutosAteAgendamento !== null && minutosAteAgendamento > 0 
-                        ? `Aguardando liberação (${minutosAteAgendamento}min)` 
-                        : 'Aguardando agendamento'}
+                    {blockedMove === EARLY_SCHEDULE_MESSAGE && horarioAgendado
+                        ? `Aguardando até ${horarioAgendado}`
+                        : order.aguarda_confirmacao_pix && pixCopy ? 'Preparo bloqueado até confirmar o Pix'
+                            : blockedMove || 'Horário não disponível'}
                 </div>
             )}
 
@@ -541,23 +574,33 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                     >
                         <Printer className="size-5" />
                     </button>
-                    {onCancelOrder && columnId !== 'finalizado' && (
+                    {canCancel && (
                         <button
-                            onClick={() => onCancelOrder(order.id)}
+                            onClick={() => onCancelOrder?.(order.id)}
                             className="col-span-1 h-11 flex items-center justify-center rounded bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 hover:bg-red-200 dark:hover:bg-red-900/50 transition-colors"
                             title="Cancelar Pedido"
                         >
                             <Ban className="size-5" />
                         </button>
                     )}
-                    <button
-                        onClick={() => onMoveOrder(order.id, order.status)}
-                        className={`${onCancelOrder && onEditOrder && (columnId === 'pendente' || columnId === 'preparando') ? 'col-span-3' : onCancelOrder || (onEditOrder && (columnId === 'pendente' || columnId === 'preparando')) ? 'col-span-4' : 'col-span-5'} h-11 bg-primary text-white text-sm font-bold rounded uppercase tracking-wider hover:opacity-90 transition-all shadow-sm hover:shadow-primary/25 active:scale-95`}
-                    >
-                        {columnId === 'pendente' ? 'Mover para Preparando' :
-                            columnId === 'preparando' ? 'Finalizar Preparo' :
-                                'Confirmar Entrega'}
-                    </button>
+                    {isMesa && ['entrega', 'pronto'].includes(columnId) ? (
+                        <p className="col-span-4 self-center text-sm text-slate-600 dark:text-slate-300">Feche a comanda em Mesas.</p>
+                    ) : columnId !== 'cancelado' && (
+                        <button
+                            onClick={() => onMoveOrder(order.id, order.status)}
+                            disabled={!!blockedMove || dispatchBlocked}
+                            title={blockedMove || (dispatchBlocked ? DRIVER_REQUIRED_MESSAGE : undefined)}
+                            className={`${canCancel && onEditOrder && (columnId === 'pendente' || columnId === 'preparando') ? 'col-span-3' : canCancel || (onEditOrder && (columnId === 'pendente' || columnId === 'preparando')) ? 'col-span-4' : 'col-span-5'} h-11 bg-primary text-white text-sm font-bold rounded uppercase tracking-wider hover:opacity-90 transition-all shadow-sm hover:shadow-primary/25 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50`}
+                        >
+                            {columnId === 'pendente' ? 'Mover para Preparando' :
+                                columnId === 'preparando' ? 'Finalizar Preparo' :
+                                columnId === 'pronto' && isDelivery ? 'Saiu para Entrega' :
+                                fulfillment === 'retirada' ? 'Confirmar Retirada' : 'Confirmar Entrega'}
+                        </button>
+                    )}
+                    {dispatchBlocked && !assigning && (
+                        <p className="col-span-7 text-xs text-slate-600 dark:text-slate-300">{DRIVER_REQUIRED_MESSAGE}</p>
+                    )}
                 </div>
             )}
 

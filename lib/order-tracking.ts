@@ -1,9 +1,21 @@
+import { getOrderFulfillment } from '@/lib/order-fulfillment';
 import { pg } from '@/lib/postgres';
 
 const TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isTrackingToken(value: string): boolean {
   return TOKEN_PATTERN.test(value);
+}
+
+/** Compatibilidade do rastreio público sem alterar a operação dos pedidos. */
+export function getTrackingFulfillment(order: Parameters<typeof getOrderFulfillment>[0]) {
+  const mode = order.tipo_entrega?.trim().toLowerCase();
+  if (mode === 'delivery' || mode === 'entrega') return 'delivery';
+  if (mode === 'retirada' || mode === 'mesa') return mode;
+
+  const legacyAddress = order.endereco_entrega?.trim().toLowerCase();
+  if (legacyAddress === 'retirada no balcão') return 'retirada';
+  return getOrderFulfillment(order);
 }
 
 /**

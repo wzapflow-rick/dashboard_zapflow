@@ -1,130 +1,120 @@
 'use server';
 
 import { getMe } from '@/lib/session-server';
-import { cache } from 'react';
 import { pg } from '@/lib/postgres';
+import { isReportDate, reportDateKey } from '@/lib/report-dates';
+import { parsePedidoItens, type PedidoRow } from '@/lib/types/domain';
 
-// Relatório e comparativo mensal leem a mesma tabela; no render do servidor
-// eles rodam na mesma requisição, então a consulta é feita uma única vez.
-const loadEmpresaOrders = cache(async (empresaId: string) => {
-    const ordersData = await pg.list('pedidos', {
-        where: { empresa_id: empresaId },
-        limit: 10000,
-    });
-    return ordersData.list || [];
-});
+import { ORDER_DAY_IN_BRASILIA } from '@/lib/order-date-sql';
+
+const FINALIZED = 'finalizado';
+
+type ReportOrder = Pick<PedidoRow, 'id' | 'status' | 'valor_total' | 'desconto' |
+    'taxa_entrega' | 'cliente_nome' | 'tipo_entrega' | 'forma_pagamento' | 'tipo_pagamento' | 'itens' | 'criado_em'> & {
+    dia: string;
+};
+
+function cents(value: unknown): number {
+    const amount = Number(value ?? 0);
+    return Number.isFinite(amount) ? Math.round(amount * 100) : 0;
+}
+
+function paymentLabel(order: ReportOrder): string {
+    const key = (order.forma_pagamento?.trim() || order.tipo_pagamento?.trim() || '').toLowerCase();
+    if (key === 'cartao') return 'cartão';
+    return key || 'Outro';
+}
+
+function increment(map: Map<string, number>, key: string, value: number) {
+    map.set(key, (map.get(key) ?? 0) + value);
+}
 
 export async function getSalesReport(startDate: string, endDate: string) {
     const user = await getMe();
     if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!isReportDate(startDate) || !isReportDate(endDate) || startDate > endDate) {
+        throw new Error('Período inválido.');
+    }
 
-    const allOrders = await loadEmpresaOrders(String(user.empresaId));
+    // Não usar pg.list aqui: o limite de 1000 linhas omitiria vendas do período.
+    const orders = await pg.raw<ReportOrder>(`
+        SELECT id, status, valor_total, desconto, taxa_entrega, cliente_nome, criado_em,
+               tipo_entrega, forma_pagamento, tipo_pagamento, itens,
+               to_char(${ORDER_DAY_IN_BRASILIA}, 'YYYY-MM-DD') AS dia
+          FROM pedidos
+         WHERE empresa_id = $1 AND ${ORDER_DAY_IN_BRASILIA} BETWEEN $2::date AND $3::date
+         ORDER BY criado_em DESC, id DESC
+    `, [user.empresaId, startDate, endDate]);
 
-    const start = new Date(startDate);
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
+    let total = 0;
+    let descontos = 0;
+    let taxasEntrega = 0;
+    let quantidadeConcluidos = 0;
+    let maiorPedido: ReportOrder | null = null;
 
-    const orders = allOrders.filter((o: any) => {
-        if (!o.criado_em) return false;
-        const orderDate = new Date(o.criado_em);
-        return orderDate >= start && orderDate <= end;
-    });
+    const statusCounts = new Map<string, number>();
+    const pagamentos = new Map<string, number>();
+    const vendasPorDia = new Map<string, number>();
+    const produtos = new Map<string, { qtd: number; total: number }>();
+    const entregas = { delivery: 0, retirada: 0, mesa: 0 };
 
-    // Filtrar apenas pedidos finalizados para cálculos financeiros
-    const finalizedOrders = orders.filter((o: any) => o.status === 'finalizado');
+    for (const order of orders) {
+        // Operação: exibe todos os estados, sem confundir volume com venda.
+        increment(statusCounts, order.status || 'Sem status', 1);
+        if (order.tipo_entrega === 'retirada') entregas.retirada++;
+        if (order.tipo_entrega === 'delivery' || order.tipo_entrega === 'entrega') entregas.delivery++;
+        if (order.tipo_entrega === 'mesa') entregas.mesa++;
 
-    const totalVendas = finalizedOrders.reduce((sum: number, o: any) => sum + Number(o.valor_total || 0), 0);
-    const totalDescontos = finalizedOrders.reduce((sum: number, o: any) => sum + Number(o.desconto || 0), 0);
-    const totalTaxasEntrega = finalizedOrders.reduce((sum: number, o: any) => sum + Number(o.taxa_entrega || 0), 0);
-    const pedidoMaisCaro = finalizedOrders.reduce((max: any, o: any) => {
-        if (!max || Number(o.valor_total) > Number(max.valor_total)) return o;
-        return max;
-    }, null);
+        // Todos os indicadores de venda partem da mesma base.
+        if (order.status !== FINALIZED) continue;
+        quantidadeConcluidos++;
+        const valor = cents(order.valor_total);
+        total += valor;
+        descontos += cents(order.desconto);
+        taxasEntrega += cents(order.taxa_entrega);
+        if (!maiorPedido || valor > cents(maiorPedido.valor_total)) maiorPedido = order;
+        increment(pagamentos, paymentLabel(order), valor);
+        increment(vendasPorDia, order.dia, valor);
 
-    const statusCounts: Record<string, number> = {};
-    const pagamentos: Record<string, number> = {};
-    const entregas: Record<string, number> = { delivery: 0, retirada: 0 };
-
-    orders.forEach((o: any) => {
-        statusCounts[o.status] = (statusCounts[o.status] || 0) + 1;
-        
-        // Tenta pegar a forma de pagamento de múltiplos campos possíveis para evitar undefined
-        const forma = o.forma_pagamento || o.tipo_pagamento || 'Outro';
-        pagamentos[forma] = (pagamentos[forma] || 0) + Number(o.valor_total || 0);
-        
-        if (o.tipo_entrega === 'retirada') {
-            entregas.retirada++;
-        } else {
-            entregas.delivery++;
+        for (const item of parsePedidoItens(order.itens)) {
+            if (!item || typeof item !== 'object') continue;
+            const label = item.produto || item.nome;
+            const nome = (typeof label === 'string' ? label.split('(')[0].trim() : '') || 'Item';
+            const qtd = Number(item.quantidade ?? 1);
+            if (!Number.isFinite(qtd) || qtd <= 0) continue;
+            const current = produtos.get(nome) ?? { qtd: 0, total: 0 };
+            current.qtd += qtd;
+            current.total += cents(item.preco ?? item.preco_unitario) * qtd;
+            produtos.set(nome, current);
         }
-    });
+    }
 
-    const vendasPorDia: Record<string, number> = {};
-    finalizedOrders.forEach((o: any) => {
-        // criado_em pode ser Date ou string - converter para string ISO e pegar apenas a data
-        const criadoEm = o.criado_em instanceof Date 
-            ? o.criado_em.toISOString().split('T')[0] 
-            : (typeof o.criado_em === 'string' ? o.criado_em.split(' ')[0].split('T')[0] : 'unknown');
-        vendasPorDia[criadoEm] = (vendasPorDia[criadoEm] || 0) + Number(o.valor_total || 0);
-    });
-
-    const produtosCount: Record<string, number> = {};
-    orders.forEach((o: any) => {
-        if (Array.isArray(o.itens)) {
-            o.itens.forEach((item: any) => {
-                const nome = item.produto || item.nome || 'Item';
-                const nomeLimpo = nome.split('(')[0].trim();
-                produtosCount[nomeLimpo] = (produtosCount[nomeLimpo] || 0) + (item.quantidade || 1);
-            });
-        }
-    });
-
-    const topProdutos = Object.entries(produtosCount)
-        .sort((a, b) => b[1] - a[1])
+    const topProdutos = [...produtos.entries()]
+        .sort(([nomeA, a], [nomeB, b]) => b.qtd - a.qtd || nomeA.localeCompare(nomeB, 'pt-BR'))
         .slice(0, 10)
-        .map(([nome, qtd]) => {
-            // Encontrar o preço médio ou primeiro preço desse produto nos pedidos
-            let totalPreco = 0;
-            let countPreco = 0;
-            orders.forEach((o: any) => {
-                if (Array.isArray(o.itens)) {
-                    o.itens.forEach((item: any) => {
-                        const itemNome = (item.produto || item.nome || 'Item').split('(')[0].trim();
-                        if (itemNome === nome) {
-                            totalPreco += Number(item.preco || 0) * (item.quantidade || 1);
-                            countPreco += (item.quantidade || 1);
-                        }
-                    });
-                }
-            });
+        .map(([nome, { qtd, total }]) => ({ nome, qtd, precoMedio: total / qtd / 100 }));
 
-            return { 
-                nome, 
-                qtd, 
-                precoMedio: countPreco > 0 ? totalPreco / countPreco : 0 
-            };
-        });
-
-    const mediaPorPedido = finalizedOrders.length > 0 ? totalVendas / finalizedOrders.length : 0;
-
+    const currencyRecord = (map: Map<string, number>) =>
+        Object.fromEntries([...map.entries()].map(([key, value]) => [key, value / 100]));
     return {
         periodo: { inicio: startDate, fim: endDate },
-        totalVendas,
-        totalDescontos,
-        totalTaxasEntrega,
+        totalVendas: total / 100,
+        totalDescontos: descontos / 100,
+        totalTaxasEntrega: taxasEntrega / 100,
         quantidadePedidos: orders.length,
-        mediaPorPedido,
-        pedidoMaisCaro: pedidoMaisCaro ? {
-            id: pedidoMaisCaro.id,
-            valor: pedidoMaisCaro.valor_total,
-            cliente: pedidoMaisCaro.cliente_nome || 'Cliente',
-            data: pedidoMaisCaro.criado_em
+        quantidadeConcluidos,
+        mediaPorPedido: quantidadeConcluidos > 0 ? total / quantidadeConcluidos / 100 : 0,
+        pedidoMaisCaro: maiorPedido ? {
+            id: maiorPedido.id,
+            valor: cents(maiorPedido.valor_total) / 100,
+            cliente: maiorPedido.cliente_nome || 'Cliente',
+            data: maiorPedido.criado_em instanceof Date ? maiorPedido.criado_em.toISOString() : (maiorPedido.criado_em ?? maiorPedido.dia),
         } : null,
-        statusCounts,
-        pagamentos,
+        statusCounts: Object.fromEntries(statusCounts),
+        pagamentos: currencyRecord(pagamentos),
         entregas,
-        vendasPorDia,
-        topProdutos
+        vendasPorDia: currencyRecord(vendasPorDia),
+        topProdutos,
     };
 }
 
@@ -132,27 +122,26 @@ export async function getMonthlyComparison() {
     const user = await getMe();
     if (!user?.empresaId) throw new Error('Não autorizado');
 
-    const allOrders = await loadEmpresaOrders(String(user.empresaId));
+    const today = reportDateKey();
+    const currentMonth = new Date(`${today.slice(0, 7)}-01T00:00:00Z`);
+    const monthLabel = new Intl.DateTimeFormat('pt-BR', { month: 'short', timeZone: 'UTC' });
+    const months = Array.from({ length: 6 }, (_, index) => {
+        const date = new Date(currentMonth);
+        date.setUTCMonth(date.getUTCMonth() + index - 5);
+        return { start: date.toISOString().slice(0, 10), label: monthLabel.format(date) };
+    });
 
-    const now = new Date();
-    const meses: { inicio: Date; fim: Date; nome: string }[] = [];
+    const rows = await pg.raw<{ month: string; total: string; qtd: string }>(`
+        SELECT to_char(${ORDER_DAY_IN_BRASILIA}, 'YYYY-MM') AS month,
+               COALESCE(SUM(valor_total), 0) AS total, COUNT(*) AS qtd
+          FROM pedidos
+         WHERE empresa_id = $1 AND status = $2 AND ${ORDER_DAY_IN_BRASILIA} BETWEEN $3::date AND $4::date
+         GROUP BY 1
+    `, [user.empresaId, FINALIZED, months[0].start, today]);
+    const byMonth = new Map(rows.map(row => [row.month, row]));
 
-    for (let i = 5; i >= 0; i--) {
-        const inicio = new Date(now.getFullYear(), now.getMonth() - i, 1);
-        const fim = new Date(now.getFullYear(), now.getMonth() - i + 1, 0, 23, 59, 59);
-        const nome = inicio.toLocaleDateString('pt-BR', { month: 'short' });
-        meses.push({ inicio, fim, nome });
-    }
-
-    return meses.map((m) => {
-        const filtered = allOrders.filter((o: any) => {
-            if (!o.criado_em) return false;
-            const orderDate = new Date(o.criado_em);
-            return orderDate >= m.inicio && orderDate <= m.fim;
-        });
-        const finalizedFiltered = filtered.filter((o: any) => o.status === 'finalizado');
-        const total = finalizedFiltered.reduce((sum: number, o: any) => sum + Number(o.valor_total || 0), 0);
-        const qtd = finalizedFiltered.length;
-        return { mes: m.nome, total, qtd };
+    return months.map(({ start, label }) => {
+        const data = byMonth.get(start.slice(0, 7));
+        return { mes: label, total: Number(data?.total ?? 0), qtd: Number(data?.qtd ?? 0) };
     });
 }

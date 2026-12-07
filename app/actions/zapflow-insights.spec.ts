@@ -14,14 +14,15 @@ jest.mock('@ai-sdk/openai', () => ({
 }));
 
 import { getMe } from '@/lib/session-server';
-import { getZapflowComparativos, type ComparativoPeriodo } from './zapflow-insights';
+import { generateText } from 'ai';
+import { getZapflowComparativos, getZapflowInsights, perguntarAoZapflow, type ComparativoPeriodo } from './zapflow-insights';
 
 describe('getZapflowComparativos', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-09-10T15:00:00.000Z'));
-    (getMe as jest.Mock).mockResolvedValue({ empresaId: 42 });
+    (getMe as jest.Mock).mockResolvedValue({ empresaId: 42, role: 'admin' });
   });
 
   afterEach(() => {
@@ -122,5 +123,34 @@ describe('getZapflowComparativos', () => {
 
     expect(result).toEqual({ success: false, error: 'Período inválido.' });
     expect(mockPg.raw).not.toHaveBeenCalled();
+  });
+});
+
+describe('autorização da Inteligência no servidor', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it.each(['admin', 'gerente'])('consulta comparativos da própria loja no perfil %s', async role => {
+    (getMe as jest.Mock).mockResolvedValue({ empresaId: 42, role });
+    mockPg.raw.mockResolvedValue([]);
+    expect(await getZapflowComparativos('hoje')).toMatchObject({ success: true });
+    expect(mockPg.raw).toHaveBeenCalledWith(expect.stringContaining('WHERE empresa_id = $1'),
+      [42, expect.any(String), expect.any(String)]);
+  });
+
+  it.each([
+    { empresaId: 42, role: 'atendente' },
+    { empresaId: 42, role: 'cozinheiro' },
+    { empresaId: 42 },
+    { role: 'admin' },
+    null,
+  ])('não consulta o banco nem usa IA para sessão não autorizada: %j', async session => {
+    (getMe as jest.Mock).mockResolvedValue(session);
+    const denied = { success: false, error: 'Acesso à Inteligência não autorizado.' };
+    expect(await getZapflowComparativos('hoje')).toEqual(denied);
+    expect(await getZapflowInsights(true)).toMatchObject(denied);
+    expect(await perguntarAoZapflow('Resumo de hoje')).toMatchObject(denied);
+    expect(mockPg.raw).not.toHaveBeenCalled();
+    expect(mockPg.list).not.toHaveBeenCalled();
+    expect(generateText).not.toHaveBeenCalled();
   });
 });

@@ -42,7 +42,7 @@ const PLAN_FEATURES: Record<SubscriptionPlanId, PlanFeatureAccess> = {
     performanceReports: true,
     menuCustomization: true,
   },
-  start: NO_PREMIUM_FEATURES,
+  start: { ...NO_PREMIUM_FEATURES, coupons: true },
   pro: {
     deliveryMaps: true,
     whatsappAutomation: true,

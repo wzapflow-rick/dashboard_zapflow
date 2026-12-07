@@ -3,6 +3,7 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import React, { useState, useEffect } from 'react';
+import { isOrderOnRoute } from '@/lib/order-fulfillment';
 import { useRouter } from 'next/navigation';
 import { Truck, LogOut, MapPin, Phone, Clock, CheckCircle, Package, RefreshCw, DollarSign, User } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -77,7 +78,12 @@ export default function DriverDashboard() {
   const handleUpdateStatus = async (orderId: number, newStatus: string) => {
     setUpdating(orderId);
     try {
-      await updateOrderStatusByDriver(orderId, newStatus);
+      const result = await updateOrderStatusByDriver(orderId, newStatus);
+      if (!result.success) {
+        toast.error(result.error || 'Erro ao atualizar status');
+        await loadOrders(driver.driverId);
+        return;
+      }
       
       if (newStatus === 'finalizado') {
         toast.success('Pedido finalizado! 🎉');
@@ -116,6 +122,9 @@ export default function DriverDashboard() {
     switch (status) {
       case 'preparando':
         return { label: 'Preparando', color: 'amber', icon: Package };
+      case 'pronto':
+        return { label: 'Pronto para entrega', color: 'amber', icon: Package };
+      case 'saiu_entrega':
       case 'entrega':
         return { label: 'Saiu para Entrega', color: 'blue', icon: Truck };
       default:
@@ -124,14 +133,14 @@ export default function DriverDashboard() {
   };
 
   const getNextStatus = (currentStatus: string) => {
-    if (currentStatus === 'preparando') return 'entrega';
-    if (currentStatus === 'entrega') return 'finalizado';
+    if (currentStatus === 'pronto') return 'entrega';
+    if (isOrderOnRoute(currentStatus)) return 'finalizado';
     return null;
   };
 
   const getNextStatusLabel = (currentStatus: string) => {
-    if (currentStatus === 'preparando') return 'Iniciar Entrega';
-    if (currentStatus === 'entrega') return 'Confirmar Entrega';
+    if (currentStatus === 'pronto') return 'Iniciar Entrega';
+    if (isOrderOnRoute(currentStatus)) return 'Confirmar Entrega';
     return null;
   };
 
@@ -143,8 +152,8 @@ export default function DriverDashboard() {
     );
   }
 
-  const activeOrders = orders.filter(o => o.status === 'entrega');
-  const pendingOrders = orders.filter(o => o.status === 'preparando');
+  const activeOrders = orders.filter(o => isOrderOnRoute(o.status));
+  const pendingOrders = orders.filter(o => ['preparando', 'pronto'].includes(o.status));
 
   return (
     <div className="min-h-screen bg-slate-100">
@@ -231,7 +240,7 @@ export default function DriverDashboard() {
                 >
                   {/* Order Header */}
                   <div className={`p-4 ${
-                    order.status === 'entrega' 
+                    isOrderOnRoute(order.status)
                       ? 'bg-blue-500 text-white' 
                       : 'bg-amber-500 text-white'
                   }`}>

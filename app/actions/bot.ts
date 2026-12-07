@@ -3,6 +3,8 @@
 import { revalidatePath } from 'next/cache';
 import { getMe } from '@/lib/session-server';
 import { pg } from '@/lib/postgres';
+import { readSavedBotMode } from '@/lib/customer-records';
+import { CLIENTES_TABLE } from '@/lib/tables';
 import { sendWhatsAppMessageFromInstance } from '@/lib/whatsapp';
 
 // ============================================================
@@ -214,24 +216,25 @@ export async function testBotGreeting(phone: string): Promise<{
 // FUNCOES EXISTENTES (MODO ROBO POR CLIENTE)
 // ============================================================
 
-export async function toggleBotStatus(phone: string, botActive: boolean) {
+export async function toggleBotStatus(customerId: number, botActive: boolean) {
     try {
         const user = await getMe();
         if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!Number.isSafeInteger(customerId) || customerId <= 0 || typeof botActive !== 'boolean') {
+            return { error: 'Modo de atendimento inválido' };
+        }
 
-        const client = await pg.findOne('clientes', {
-            where: { empresa_id: user.empresaId, telefone: phone },
-        }) as any;
-
-        if (!client) throw new Error('Cliente não encontrado');
-
-        await pg.update('clientes', client.id, {
-            modo_robo: botActive
-        });
+        // Atualiza a ficha mostrada na tela, inclusive quando há telefones duplicados antigos.
+        const [saved] = await pg.raw<{ modo_robo: unknown }>(
+            `UPDATE "${CLIENTES_TABLE}" SET modo_robo = $3
+              WHERE empresa_id = $1 AND id = $2 RETURNING modo_robo`,
+            [user.empresaId, customerId, botActive],
+        );
+        if (!saved || readSavedBotMode(saved.modo_robo) !== botActive) {
+            return { error: 'Não foi possível confirmar o modo salvo' };
+        }
 
         revalidatePath('/dashboard/customers');
-        revalidatePath('/dashboard/customers/' + phone);
-
         return { success: true, botActive };
     } catch (error) {
         console.error('Error toggling bot status:', error);

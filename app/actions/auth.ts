@@ -11,6 +11,7 @@ import { EMPRESAS_TABLE, USUARIOS_TABLE } from '@/lib/tables';
 import { checkRateLimit, clearRateLimitAttempts, checkLoginRateLimit, clearLoginRateLimits, getClientIp } from '@/lib/rate-limit';
 import { notifySecurityRateLimitBlocked } from '@/lib/discord';
 import { requireAdmin } from '@/lib/session-server';
+import { matchesCompanyPassword } from '@/lib/company-password';
 
 export async function login(data: any) {
     try {
@@ -47,9 +48,7 @@ export async function login(data: any) {
         `, [email]);
         const empresa = empresas[0] as any;
 
-        const empresaSenha = empresa?.senha || empresa?.senha_hash || empresa?.password;
-
-        if (empresa && empresaSenha && (bcrypt.compareSync(password, empresaSenha) || password === empresa.password || password === empresa.senha)) {
+        if (empresa && matchesCompanyPassword(password, empresa)) {
             logger.securityLoginSuccess(email, empresa.id);
 
             const expires = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -62,6 +61,7 @@ export async function login(data: any) {
                 controle_estoque: !!empresa.controle_estoque,
                 role: 'admin',
                 source: 'empresa',
+                versaoSenha: empresa.versao_senha ?? 0,
                 bloqueado: !!empresa.bloqueado,
             });
 
@@ -85,7 +85,7 @@ export async function login(data: any) {
         const usuarioSenha = usuario?.senha_hash || usuario?.senha || usuario?.password_hash;
 
         if (usuario && usuarioSenha && bcrypt.compareSync(password, usuarioSenha)) {
-            if (usuario.ativo === false || usuario.ativo === 0 || String(usuario.ativo).toLowerCase() === 'false') {
+            if (usuario.ativo !== true) {
                 logger.securityLoginFailure(email, 'ACCOUNT_DISABLED', 'Usuário desativado');
                 await new Promise(resolve => setTimeout(resolve, 1000));
                 return { error: 'Sua conta foi desativada. Contate o administrador.' };
@@ -167,7 +167,8 @@ export async function register(formData: FormData) {
         nome: empresa.nome_admin,
         onboarded: false,
         controle_estoque: false,
-        role: 'admin'
+        role: 'admin',
+        source: 'empresa',
     });
     const isProduction = process.env.NODE_ENV === 'production';
     (await cookies()).set('session', session, {

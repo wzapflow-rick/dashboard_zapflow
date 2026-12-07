@@ -8,7 +8,7 @@ import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 interface CancelOrderModalProps {
     isOpen: boolean;
     onClose: () => void;
-    onConfirm: (motivo: string) => void;
+    onConfirm: (motivo: string) => Promise<boolean | undefined>;
     orderId: number;
 }
 
@@ -34,9 +34,10 @@ export default function CancelOrderModal({ isOpen, onClose, onConfirm, orderId }
 
         setIsSubmitting(true);
         try {
-            await onConfirm(motivo);
-            setSelectedReason('');
-            setCustomReason('');
+            if (await onConfirm(motivo)) {
+                setSelectedReason('');
+                setCustomReason('');
+            }
         } finally {
             setIsSubmitting(false);
         }

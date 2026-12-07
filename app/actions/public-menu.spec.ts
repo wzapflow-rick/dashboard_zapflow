@@ -76,6 +76,11 @@ describe('getPublicMenu - filtro de disponibilidade', () => {
     });
   });
 
+  it.each(['start', 'sta', 'parceria', 'pcr'])('exibe a opção de cupom no plano %s', async plano => {
+    mockedAssinatura.mockResolvedValue({ status: 'authorized', plano });
+    await expect(getPublicMenu('vr-pizza-show')).resolves.toMatchObject({ aceitaCupom: true });
+  });
+
   it('exclui produtos simples esgotados do cardapio', async () => {
     const data = await getPublicMenu('vr-pizza-show');
     const pizzas = (data as any).grouped.find((c: any) => c.id === 10);

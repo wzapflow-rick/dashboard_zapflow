@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
@@ -12,72 +12,73 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { getMe } from '@/app/actions/auth';
+import { getMyPublicMenuLink } from '@/app/actions/menu-disclosure';
 import QRCodeLib from 'qrcode';
 import { toast } from 'sonner';
 
-function toSlug(text: string) {
-  return text
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s-]/g, '')
-    .trim()
-    .replace(/\s+/g, '-');
-}
-
 export default function DisclosurePanel() {
   const [copied, setCopied] = React.useState(false);
-  const [menuUrl, setMenuUrl] = useState('');
-  const [empresaNome, setEmpresaNome] = useState('');
-  const [qrDataUrl, setQrDataUrl] = useState('');
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [menu, setMenu] = useState<Awaited<ReturnType<typeof getMyPublicMenuLink>> | undefined>(undefined);
+  const menuUrl = menu?.url || '';
+  const empresaNome = menu?.nome || '';
+  const [qr, setQr] = useState<{ url: string; image: string | null } | null>(null);
+  const [qrAttempt, setQrAttempt] = useState(0);
+  const [downloading, setDownloading] = useState(false);
+  const currentQr = qr?.url === menuUrl ? qr : null;
+  const qrDataUrl = currentQr?.image;
+  const qrFailed = currentQr?.image === null;
+
+  const retryQr = () => {
+    setQr(null);
+    setQrAttempt((attempt) => attempt + 1);
+  };
 
   useEffect(() => {
-    getMe().then((me) => {
-      if (me?.nome) {
-        const slugConverted = toSlug(me.nome);
-        const base = typeof window !== 'undefined' ? window.location.origin : '';
-        setMenuUrl(`${base}/menu/${slugConverted}`);
-        setEmpresaNome(me.nome || 'Minha Loja');
-      }
-    });
+    let active = true;
+    getMyPublicMenuLink()
+      .then((result) => { if (active) setMenu(result); })
+      .catch(() => { if (active) setMenu(null); });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
-    if (menuUrl && canvasRef.current) {
-      QRCodeLib.toCanvas(canvasRef.current, menuUrl, {
-        width: 180,
-        margin: 2,
-        color: {
-          dark: '#6366f1',
-          light: '#ffffff'
-        }
-      }).then(() => {
-        const canvas = canvasRef.current;
-        if (canvas) {
-          setQrDataUrl(canvas.toDataURL('image/png'));
-        }
-      }).catch(console.error);
-    }
-  }, [menuUrl]);
+    if (!menuUrl) return;
+    let active = true;
+    QRCodeLib.toDataURL(menuUrl, {
+      width: 480,
+      margin: 4,
+      color: { dark: '#1e1b4b', light: '#ffffff' },
+    }).then((image) => {
+      if (active) setQr({ url: menuUrl, image: image || null });
+    }).catch(() => {
+      if (active) setQr({ url: menuUrl, image: null });
+    });
+    return () => { active = false; };
+  }, [menuUrl, qrAttempt]);
 
-  const copyLink = () => {
-    if (menuUrl) navigator.clipboard.writeText(menuUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const copyLink = async () => {
+    if (!menuUrl) return;
+    try {
+      await navigator.clipboard.writeText(menuUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast.error('Não foi possível copiar. Selecione o link para copiar manualmente.');
+    }
   };
 
   const downloadPdf = async () => {
+    if (!qrDataUrl || downloading) return;
+    setDownloading(true);
     try {
       const { default: jsPDF } = await import('jspdf');
       const doc = new jsPDF({
-        orientation: 'landscape',
+        orientation: 'portrait',
         unit: 'mm',
         format: 'a5'
       });
 
-      const pageWidth = 148;
+      const pageWidth = doc.internal.pageSize.getWidth();
       const centerX = pageWidth / 2;
 
       doc.setFontSize(24);
@@ -88,23 +89,23 @@ export default function DisclosurePanel() {
       doc.setFont('helvetica', 'normal');
       doc.text('Escaneie para ver o cardápio', centerX, 40, { align: 'center' });
 
-      if (qrDataUrl) {
-        const qrSize = 80;
-        doc.addImage(qrDataUrl, 'PNG', centerX - qrSize/2, 50, qrSize, qrSize);
-      }
+      const qrSize = 80;
+      doc.addImage(qrDataUrl, 'PNG', centerX - qrSize / 2, 50, qrSize, qrSize);
 
       doc.setFontSize(10);
       doc.setTextColor(100);
-      doc.text(menuUrl, centerX, 145, { align: 'center' });
+      doc.text(menuUrl, centerX, 145, { align: 'center', maxWidth: pageWidth - 24 });
 
       doc.setFontSize(8);
-      doc.text('Powered by ZapFlash', centerX, 155, { align: 'center' });
+      doc.text('Powered by ZapFlash', centerX, 175, { align: 'center' });
 
       doc.save(`${empresaNome.replace(/\s+/g, '-')}-cardapio-qr.pdf`);
       toast.success('PDF baixado com sucesso!');
     } catch (error) {
       console.error('Erro ao gerar PDF:', error);
-      toast.error('Erro ao gerar PDF');
+      toast.error('Erro ao gerar PDF. Tente novamente.');
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -136,7 +137,7 @@ export default function DisclosurePanel() {
 
               <div className="flex gap-2">
                 <div className="flex-1 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl px-4 py-3 text-sm font-mono text-slate-600 dark:text-slate-300 flex items-center truncate">
-                  {displayUrl || 'Carregando...'}
+                  {displayUrl || (menu === undefined ? 'Carregando...' : 'Link do cardápio indisponível.')}
                 </div>
                 <button
                   onClick={copyLink}
@@ -150,7 +151,8 @@ export default function DisclosurePanel() {
 
               <div className="flex gap-3">
                 <a
-                  href={menuUrl}
+                  href={menuUrl || undefined}
+                  aria-disabled={!menuUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 flex items-center justify-center gap-2 py-3 border-2 border-violet-200 dark:border-violet-700 text-violet-700 dark:text-violet-300 font-bold rounded-xl hover:bg-violet-50 dark:hover:bg-violet-900/20 transition-all text-sm"
@@ -159,7 +161,8 @@ export default function DisclosurePanel() {
                   Visualizar Cardápio
                 </a>
                 <a
-                  href={menuUrl ? `https://wa.me/?text=${encodeURIComponent(`🍽️ Veja nosso cardápio e faça seu pedido: ${menuUrl}`)}` : '#'}
+                  href={menuUrl ? `https://wa.me/?text=${encodeURIComponent(`🍽️ Veja nosso cardápio e faça seu pedido: ${menuUrl}`)}` : undefined}
+                  aria-disabled={!menuUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 flex items-center justify-center gap-2 py-3 bg-green-500 text-white font-bold rounded-xl hover:bg-green-600 transition-all text-sm"
@@ -178,7 +181,12 @@ export default function DisclosurePanel() {
               className="bg-white dark:bg-zinc-900 p-8 rounded-2xl border border-slate-200 dark:border-zinc-800/60 shadow-sm flex flex-col md:flex-row gap-8 items-center"
             >
               <div className="size-44 bg-white rounded-2xl border-2 border-slate-200 dark:border-zinc-700 flex items-center justify-center shrink-0 p-2">
-                <canvas ref={canvasRef} className="w-full h-full" />
+                {qrDataUrl ? (
+                  // Mesma imagem usada no PDF.
+                  <img src={qrDataUrl} alt="QR Code do cardápio" className="w-full h-full" width={176} height={176} />
+                ) : menuUrl && !qrFailed ? (
+                  <p role="status" className="self-center text-center text-sm text-slate-600">Gerando QR Code...</p>
+                ) : null}
               </div>
               <div className="space-y-4 text-center md:text-left flex-1">
                 <div className="flex items-center gap-2 text-slate-900 dark:text-white">
@@ -188,12 +196,22 @@ export default function DisclosurePanel() {
                 <p className="text-slate-500 dark:text-slate-400 text-sm leading-relaxed">
                   Imprima e coloque em suas mesas ou balcão para que clientes acessem seu cardápio instantaneamente pelo celular.
                 </p>
+                {qrFailed && (
+                  <div>
+                    <p role="alert" className="text-sm text-red-700 dark:text-red-300">Não foi possível gerar o QR Code.</p>
+                    <button type="button" onClick={retryQr} className="mt-2 text-sm font-semibold underline">
+                      Tentar gerar novamente
+                    </button>
+                  </div>
+                )}
                 <button
                   onClick={downloadPdf}
-                  className="w-full md:w-auto flex items-center justify-center gap-2 px-4 py-3 bg-violet-500 hover:bg-violet-600 text-white font-bold rounded-xl transition-all"
+                  disabled={!qrDataUrl || downloading}
+                  aria-busy={downloading}
+                  className="w-full md:w-auto flex items-center justify-center gap-2 px-4 py-3 bg-violet-500 hover:bg-violet-600 text-white font-bold rounded-xl transition-all disabled:opacity-50"
                 >
                   <Download className="size-5" />
-                  Baixar PDF para Impressão
+                  {downloading ? 'Preparando PDF...' : 'Baixar PDF para Impressão'}
                 </button>
               </div>
             </motion.div>

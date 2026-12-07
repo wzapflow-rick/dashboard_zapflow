@@ -1,13 +1,16 @@
 'use server';
 
+import { SCHEDULE_ALLOWS_OPERATION } from '@/lib/scheduled-order-status';
+import { DRIVER_WORK_STATUSES, lockDriverOrder, lockWorkDrivers, refreshDriverWorkload, withDriverWorkTransaction } from '@/lib/driver-workload';
+import { getOrderFulfillment, isOrderOnRoute } from '@/lib/order-fulfillment';
+import { EARLY_SCHEDULE_MESSAGE } from '@/lib/scheduled-order-messages';
 import { revalidatePath } from 'next/cache';
 import { getMe } from '@/lib/session-server';
-import { sendWhatsAppMessage, sendWhatsAppMessageWithInstance } from '@/lib/whatsapp';
+import { sendWhatsAppMessageWithInstance } from '@/lib/whatsapp';
 import { pg } from '@/lib/postgres';
 import {
   ENTREGADORES_TABLE,
   PEDIDOS_TABLE,
-  COMISSOES_TABLE,
   HISTORICO_ENTREGAS_TABLE,
 } from '@/lib/tables';
 
@@ -137,14 +140,26 @@ export async function assignDriverToOrder(orderId: number, driverId: number | nu
         const user = await getMe();
         if (!user?.empresaId) throw new Error('Não autorizado');
 
-        await pg.update(PEDIDOS_TABLE, {
-            id: orderId,
-            entregador_id: driverId,
+        const changed = await withDriverWorkTransaction(async client => {
+            const order = await lockDriverOrder(client, orderId, user.empresaId);
+            if (getOrderFulfillment(order) !== 'delivery') throw new Error('Pedido de entrega não encontrado');
+
+            const drivers = await lockWorkDrivers(client, user.empresaId, [order.entregador_id, driverId]);
+            if (driverId !== null && !drivers.some(d => d.id === driverId && d.ativo && d.status?.toLowerCase() !== 'offline')) {
+                throw new Error('Entregador indisponível');
+            }
+            const { rows } = await client.query(
+                `UPDATE pedidos SET entregador_id = $1 WHERE id = $2 AND empresa_id = $3
+                 AND status IN ${DRIVER_WORK_STATUSES} AND ${SCHEDULE_ALLOWS_OPERATION}
+                 RETURNING id`,
+                [driverId, orderId, user.empresaId],
+            );
+            if (!rows.length) throw new Error(EARLY_SCHEDULE_MESSAGE);
+            await refreshDriverWorkload(client, user.empresaId, drivers.map(d => d.id));
+            return (order.entregador_id == null ? null : Number(order.entregador_id)) !== driverId;
         });
 
-        if (driverId) {
-            await updateDriverStatus(driverId, 'ocupado');
-
+        if (driverId && changed) {
             sendDriverNotification(driverId, orderId).catch(err =>
                 console.error('Erro ao notificar entregador:', err)
             );
@@ -155,107 +170,6 @@ export async function assignDriverToOrder(orderId: number, driverId: number | nu
     } catch (error) {
         console.error('Erro ao atribuir entregador:', error);
         throw new Error('Erro ao atribuir entregador');
-    }
-}
-
-export async function finishDelivery(orderId: number) {
-    try {
-        const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
-
-        console.log(`[finishDelivery] Iniciando finalização do pedido ${orderId}`);
-
-        const order = await pg.findById(PEDIDOS_TABLE, orderId) as any;
-
-        console.log(`[finishDelivery] Pedido encontrado:`, {
-            id: order?.id,
-            entregador_id: order?.entregador_id,
-            cliente: order?.cliente_nome,
-            status: order?.status
-        });
-
-        if (order?.entregador_id) {
-            const driver = await pg.findById(ENTREGADORES_TABLE, order.entregador_id) as any;
-
-            const comissao = Number(driver?.comissao_por_entrega) || 0;
-            const taxaEntrega = Number(order.taxa_entrega) || 0;
-            const comissaoFinal = comissao > 0 ? comissao : (taxaEntrega * 0.5);
-
-            console.log(`[finishDelivery] Entregador: ${driver?.nome}, Comissão config: ${comissao}, Taxa entrega: ${taxaEntrega}`);
-
-            // Registrar no histórico de entregas
-            const historicoPayload = {
-                pedido_id: orderId,
-                entregador_id: Number(order.entregador_id),
-                empresa_id: Number(user.empresaId),
-                endereco: order.endereco_entrega || '',
-                bairro: order.bairro_entrega || '',
-                valor_pedido: Number(order.valor_total) || 0,
-                taxa_entrega: taxaEntrega,
-                comissao: comissaoFinal,
-                status: 'entregue',
-                atribuida_em: order.criado_em || new Date().toISOString(),
-                entregue_em: new Date().toISOString(),
-            };
-
-            try {
-                await pg.create(HISTORICO_ENTREGAS_TABLE, historicoPayload);
-                console.log(`[finishDelivery] Histórico salvo com sucesso`);
-            } catch (e) {
-                console.error(`[finishDelivery] Exceção ao salvar histórico:`, e);
-            }
-
-            // Registrar comissão diária
-            const today = new Date().toISOString().split('T')[0];
-            const comissaoPayload = {
-                entregador_id: Number(order.entregador_id),
-                empresa_id: Number(user.empresaId),
-                data: today,
-                total_entregas: 1,
-                valor_total_pedidos: Number(order.valor_total) || 0,
-                taxa_entrega_total: taxaEntrega,
-                comissao_total: comissaoFinal,
-                comissao_paga: false,
-            };
-
-            try {
-                const existing = await pg.findOne(COMISSOES_TABLE, {
-                    where: { entregador_id: order.entregador_id, data: today },
-                }) as any;
-
-                if (existing) {
-                    await pg.update(COMISSOES_TABLE, {
-                        id: existing.id,
-                        total_entregas: (existing.total_entregas || 0) + 1,
-                        valor_total_pedidos: (Number(existing.valor_total_pedidos) || 0) + (Number(order.valor_total) || 0),
-                        taxa_entrega_total: (Number(existing.taxa_entrega_total) || 0) + taxaEntrega,
-                        comissao_total: (Number(existing.comissao_total) || 0) + comissaoFinal,
-                    });
-                    console.log(`[finishDelivery] Comissão atualizada`);
-                } else {
-                    await pg.create(COMISSOES_TABLE, comissaoPayload);
-                    console.log(`[finishDelivery] Comissão criada`);
-                }
-            } catch (e) {
-                console.error(`[finishDelivery] Erro ao registrar comissão:`, e);
-            }
-
-            await updateDriverStatus(order.entregador_id, 'disponivel');
-
-            await updateDriver(order.entregador_id, {
-                entregas_hoje: (driver?.entregas_hoje || 0) + 1,
-                entregas_total: (driver?.entregas_total || 0) + 1
-            });
-
-            console.log(`[finishDelivery] Entregador atualizado`);
-        } else {
-            console.log(`[finishDelivery] Pedido sem entregador atribuído`);
-        }
-
-        return { success: true };
-    } catch (error) {
-        console.error('[finishDelivery] Erro geral:', error);
-        return { success: false };
     }
 }
 
@@ -331,6 +245,7 @@ export async function getAllDeliveries(limit = 200) {
 async function sendDriverNotification(driverId: number, orderId: number) {
     try {
         const user = await getMe();
+        if (!user?.empresaId) return;
         const driver = await pg.findById(ENTREGADORES_TABLE, driverId) as any;
 
         if (!driver?.telefone) {
@@ -340,6 +255,15 @@ async function sendDriverNotification(driverId: number, orderId: number) {
 
         const order = await pg.findById(PEDIDOS_TABLE, orderId) as any;
 
+        if (!order || Number(order.entregador_id) !== driverId ||
+            Number(order.empresa_id) !== Number(user.empresaId) ||
+            Number(driver.empresa_id) !== Number(user.empresaId)) return;
+
+        const instruction = isOrderOnRoute(order.status)
+            ? 'Este pedido já está em rota. Confira os dados no painel.'
+            : order.status === 'pronto'
+                ? 'O pedido está pronto. Retire na loja antes de iniciar a entrega.'
+                : 'Aguarde o preparo. Inicie a entrega somente após retirar o pedido na loja.';
         const mensagem = `*Nova entrega atribuída!*
 
 Pedido #${orderId}
@@ -347,20 +271,13 @@ Cliente: ${order?.cliente_nome || 'Cliente'}
 Endereço: ${order?.endereco_entrega || order?.bairro_entrega || 'Não informado'}
 Total: R$ ${Number(order?.valor_total || 0).toFixed(2)}
 
-Acesse o painel para mais detalhes.`;
+${instruction}`;
 
-        if (user?.empresaId) {
-            const result = await sendWhatsAppMessageWithInstance(driver.telefone, mensagem, user.empresaId);
-            if (result.success) {
-                console.log(`[Driver Notification] Notificacao enviada para ${driver.nome}`);
-            } else {
-                console.error(`[Driver Notification] Falha ao enviar para ${driver.nome}: ${result.error}`);
-            }
+        const result = await sendWhatsAppMessageWithInstance(driver.telefone, mensagem, user.empresaId);
+        if (result.success) {
+            console.log(`[Driver Notification] Notificacao enviada para ${driver.nome}`);
         } else {
-            const success = await sendWhatsAppMessage(driver.telefone, mensagem);
-            if (success) {
-                console.log(`[Driver Notification] Notificacao enviada para ${driver.nome} (fallback)`);
-            }
+            console.error(`[Driver Notification] Falha ao enviar para ${driver.nome}: ${result.error}`);
         }
     } catch (error) {
         console.error('[Driver Notification] Erro:', error);
@@ -375,7 +292,7 @@ export async function getDriverStats(driverId: number) {
         // Query para filtro complexo
         const orders = await pg.raw(`
             SELECT * FROM pedidos 
-            WHERE empresa_id = $1 AND entregador_id = $2 AND status = 'entrega'
+            WHERE empresa_id = $1 AND entregador_id = $2 AND status IN ('entrega', 'saiu_entrega')
             LIMIT 1000
         `, [user.empresaId, driverId]);
 

@@ -1,7 +1,8 @@
 import { notifyNewOrder } from '@/lib/push';
 import { NextResponse } from 'next/server';
+import { saveCustomerByPhone } from '@/lib/customer-records';
 import { pg } from '@/lib/postgres';
-import { EMPRESAS_TABLE, PEDIDOS_TABLE, CLIENTES_TABLE } from '@/lib/tables';
+import { EMPRESAS_TABLE, PEDIDOS_TABLE } from '@/lib/tables';
 import { 
   getIFoodAccessToken,
   pollIFoodOrders, 
@@ -107,26 +108,10 @@ export async function GET(request: Request) {
 
               if (!(existingResult.rows?.[0] || existingResult?.[0])) {
                 // Criar cliente se necessario
-                let clienteId = null;
-                if (zapflowOrder.cliente_telefone) {
-                  const clienteResult: any = await pg.query(
-                    `SELECT id FROM ${CLIENTES_TABLE} WHERE empresa_id = $1 AND telefone = $2`,
-                    [empresa.id, zapflowOrder.cliente_telefone]
-                  );
-                  
-                  const clienteExistente = clienteResult.rows?.[0] || clienteResult?.[0];
-                  
-                  if (clienteExistente) {
-                    clienteId = clienteExistente.id;
-                  } else {
-                    const novoCliente: any = await pg.create(CLIENTES_TABLE, {
-                      empresa_id: empresa.id,
-                      nome: zapflowOrder.cliente_nome,
-                      telefone: zapflowOrder.cliente_telefone,
-                    });
-                    clienteId = novoCliente.id;
-                  }
-                }
+                const cliente = await saveCustomerByPhone(empresa.id, zapflowOrder.cliente_telefone, {
+                  nome: zapflowOrder.cliente_nome,
+                });
+                const clienteId = cliente?.id ?? null;
 
                 // Criar pedido
                 const novoPedido: any = await pg.create(PEDIDOS_TABLE, {

@@ -84,6 +84,7 @@ export interface ReciboItem {
   nome: string;
   qtd: number;
   preco: number;
+  subtotal?: number;
   observacao?: string;
 }
 
@@ -102,6 +103,7 @@ export interface ReciboDados {
   desconto?: number;
   total?: number;
   formaPagamento?: string;
+  statusPagamento?: string;
   troco?: number;
 }
 
@@ -136,7 +138,7 @@ export function buildReceiptText(dados: ReciboDados, largura: LarguraPapel): str
   out.push(centro('ITENS', W));
   for (const item of dados.itens) {
     const qtd = `${item.qtd}x `;
-    const preco = money(item.preco * item.qtd);
+    const preco = money(item.subtotal ?? item.preco * item.qtd);
     // linha do item: "2x Nome do produto .... R$ 00,00"
     const nomeLargura = W - preco.length - 1;
     const nomeQuebrado = quebra(`${qtd}${item.nome}`, nomeLargura);
@@ -158,7 +160,7 @@ export function buildReceiptText(dados: ReciboDados, largura: LarguraPapel): str
   out.push(linha(W));
 
   // Totais
-  out.push(duasColunas('Subtotal', money(dados.subtotal ?? dados.total ?? 0), W));
+  if (dados.subtotal != null) out.push(duasColunas('Subtotal', money(dados.subtotal), W));
   if (dados.taxaEntrega && dados.taxaEntrega > 0) {
     out.push(duasColunas('Entrega', money(dados.taxaEntrega), W));
   }
@@ -171,7 +173,8 @@ export function buildReceiptText(dados: ReciboDados, largura: LarguraPapel): str
 
   // Pagamento
   out.push(quebra(`Pagamento: ${dados.formaPagamento || 'Nao informado'}`, W));
-  if (dados.formaPagamento === 'dinheiro' && dados.troco) {
+  if (dados.statusPagamento) out.push(quebra(dados.statusPagamento, W));
+  if (dados.formaPagamento?.toLowerCase() === 'dinheiro' && dados.troco) {
     out.push(quebra(`Troco para: ${money(dados.troco)}`, W));
   }
 

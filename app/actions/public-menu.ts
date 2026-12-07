@@ -5,14 +5,14 @@ import {
     CATEGORIAS_TABLE, 
     GRUPOS_COMPLEMENTOS_TABLE, 
     COMPLEMENTOS_TABLE, 
-    EMPRESAS_TABLE, 
     CONFIGURACOES_LOJA_TABLE, 
     LOYALTY_CONFIG_TABLE,
     PRODUTOS_METADADOS_TABLE,
     PRODUTO_GRUPOS_COMPLEMENTOS_TABLE,
 } from '@/lib/tables';
-import { isPaidPlan } from '@/lib/constants';
-import { getAssinaturaByEmpresaId } from '@/lib/assinaturas';
+import { resolvePublicMenuCompany } from '@/lib/public-menu-company';
+import { getPlanAccess } from '@/lib/plan-access';
+import { getActivePublicMenuPlan } from '@/lib/public-menu-plan';
 import { HORARIOS_TABLE } from '@/lib/tables';
 import { getStatusLoja, type Horario } from '@/lib/horarios';
 
@@ -20,104 +20,11 @@ import { getStatusLoja, type Horario } from '@/lib/horarios';
 // requisicao; sem isso todas as queries rodavam 2x por acesso ao cardapio.
 export const getPublicMenu = cache(loadPublicMenu);
 
-function decodePublicMenuSlug(value: string): string {
-    try {
-        return decodeURIComponent(value);
-    } catch {
-        return value;
-    }
-}
-
-function normalizePublicMenuSlug(value: string): string {
-    return decodePublicMenuSlug(value)
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '');
-}
-
 async function loadPublicMenu(slug: string) {
-    
     try {
-        let empresa: any = null;
-        
-        const requestedSlug = decodePublicMenuSlug(slug);
-        const normalizedSlug = normalizePublicMenuSlug(requestedSlug);
-        const possibleNameLower = requestedSlug.replace(/-/g, ' ');
-
-        
-        // TENTATIVA 1: Busca slug original ou normalizado (sem acentos).
-        const empresaBySlug = await pg.raw<any>(
-            `SELECT * FROM "${EMPRESAS_TABLE}"
-             WHERE LOWER(COALESCE(slug, '')) IN (LOWER($1), LOWER($2))
-             LIMIT 1`,
-            [requestedSlug, normalizedSlug]
-        );
-        if (empresaBySlug.length > 0) {
-            empresa = empresaBySlug[0];
-        }
-
-        // TENTATIVA 2: Busca exata por instancia_evolution (zapflow_ID).
-        if (!empresa && requestedSlug.startsWith('zapflow_')) {
-            const empresaByInstance = await pg.raw<any>(
-                `SELECT * FROM "${EMPRESAS_TABLE}" WHERE instancia_evolution = $1 LIMIT 1`,
-                [requestedSlug]
-            );
-            if (empresaByInstance.length > 0) {
-                empresa = empresaByInstance[0];
-            }
-        }
-
-        // TENTATIVA 3: Compara o slug sem acentos com o nome fantasia normalizado.
-        // Não depende da extensão PostgreSQL unaccent.
-        if (!empresa && normalizedSlug) {
-            const empresasByFantasia = await pg.raw<any>(
-                `SELECT * FROM "${EMPRESAS_TABLE}"
-                 WHERE TRIM(BOTH '-' FROM REGEXP_REPLACE(
-                     TRANSLATE(LOWER(COALESCE(nome_fantasia, '')),
-                         'áàâãäåéèêëíìîïóòôõöúùûüçñýÿ',
-                         'aaaaaaeeeeiiiiooooouuuucnyy'),
-                     '[^a-z0-9]+', '-', 'g'
-                 )) = $1
-                 LIMIT 1`,
-                [normalizedSlug]
-            );
-
-            if (empresasByFantasia.length > 0) {
-                empresa = empresasByFantasia[0];
-            }
-        }
-
-        // TENTATIVA 4: Busca parcial por nome_fantasia
+        const empresa = await resolvePublicMenuCompany(slug);
         if (!empresa) {
-            const empresasByFantasiaLike = await pg.raw<any>(
-                `SELECT * FROM "${EMPRESAS_TABLE}" WHERE LOWER(nome_fantasia) LIKE LOWER($1) ORDER BY LENGTH(nome_fantasia) ASC LIMIT 1`,
-                [`%${possibleNameLower}%`]
-            );
-            
-            if (empresasByFantasiaLike.length > 0) {
-                empresa = empresasByFantasiaLike[0];
-            }
-        }
-
-        // TENTATIVA 5: Fallback para ID numerico (se slug for numero)
-        if (!empresa && /^\d+$/.test(requestedSlug)) {
-            empresa = await pg.findById(EMPRESAS_TABLE, parseInt(requestedSlug));
-            if (empresa) {
-            }
-        }
-
-        // TENTATIVA 6: Fallback final - pegar a primeira se for a unica empresa
-        if (!empresa) {
-            const todas = await pg.list(EMPRESAS_TABLE, { limit: 2 });
-            if (todas.list.length === 1) {
-                empresa = todas.list[0];
-            }
-        }
-
-        if (!empresa) {
-            console.error(`[MENU_DEBUG] Nenhuma empresa encontrada para slug: ${requestedSlug}`);
+            console.error(`[MENU_DEBUG] Nenhuma empresa encontrada para slug: ${slug}`);
             return null;
         }
 
@@ -125,40 +32,8 @@ async function loadPublicMenu(slug: string) {
         empresa.nome = empresa.nome_fantasia || empresa.nome || 'ZapFlash';
         
         
-        // Verificar se empresa tem assinatura ativa na tabela assinaturas (PostgreSQL)
-        let hasActiveSubscription = false;
-        let planoAtivo = 'iniciante';
-        
-        try {
-            const assinatura = await getAssinaturaByEmpresaId(empresaId);
-            
-            if (assinatura && assinatura.status === 'authorized') {
-                planoAtivo = assinatura.plano || 'iniciante';
-                
-                // Verificar se nao esta vencida (se data_proxima_cobranca > hoje)
-                const dataProxima = assinatura.data_proxima_cobranca ? new Date(assinatura.data_proxima_cobranca) : null;
-                const hoje = new Date();
-                
-                if (isPaidPlan(planoAtivo)) {
-                    if (!dataProxima || dataProxima > hoje) {
-                        hasActiveSubscription = true;
-                    } else {
-                    }
-                } else {
-                }
-            } else {
-            }
-        } catch (pgError) {
-            console.error(`[MENU_DEBUG] Erro ao verificar assinatura no PostgreSQL:`, pgError);
-            // Fallback: verificar campo plano da empresa
-            const planoEmpresa = empresa.planos || empresa.plano || 'iniciante';
-            if (isPaidPlan(planoEmpresa)) {
-                hasActiveSubscription = true;
-                planoAtivo = planoEmpresa;
-            }
-        }
-        
-        if (!hasActiveSubscription) {
+        const planoAtivo = await getActivePublicMenuPlan(empresa);
+        if (!planoAtivo) {
             return {
                 blocked: true,
                 reason: 'no_subscription',
@@ -364,6 +239,7 @@ async function loadPublicMenu(slug: string) {
 
         return {
             empresa,
+            aceitaCupom: getPlanAccess(planoAtivo).features.coupons,
             lojaAberta,
             proximaAbertura,
             grouped,

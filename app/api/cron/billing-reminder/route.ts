@@ -1,3 +1,4 @@
+import { isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 import { NextRequest, NextResponse } from 'next/server';
 import { pg } from '@/lib/postgres';
 import { sendRenewalReminder } from '@/lib/whatsapp';
@@ -51,6 +52,8 @@ async function handleBillingReminder(request: NextRequest) {
             nome_fantasia: string | null;
             telefone_loja: string | null;
             plano: string | null;
+            mp_subscription_id: string | null;
+            cartao_bandeira: string | null;
             valor: string | null;
             cartao_ultimos_digitos: string | null;
             data_proxima_cobranca: string;
@@ -62,6 +65,8 @@ async function handleBillingReminder(request: NextRequest) {
                 e.nome_fantasia            AS nome_fantasia,
                 e.telefone_loja            AS telefone_loja,
                 a.plano                    AS plano,
+                a.mp_subscription_id       AS mp_subscription_id,
+                a.cartao_bandeira           AS cartao_bandeira,
                 a.valor                    AS valor,
                 a.cartao_ultimos_digitos   AS cartao_ultimos_digitos,
                 a.data_proxima_cobranca    AS data_proxima_cobranca,
@@ -111,7 +116,9 @@ async function handleBillingReminder(request: NextRequest) {
             // teste/plano gratuito, retorna a pagina de assinatura como fallback.
             let linkPagamento: string | undefined;
             try {
-                const link = await criarLinkPagamentoRenovacao(a.empresa_id, a.plano, valor);
+                const planoCobranca = isPartnershipTrial(a) ? 'start' : a.plano;
+                const valorCobranca = planoCobranca ? resolveSubscriptionPrice(planoCobranca, a) : null;
+                const link = await criarLinkPagamentoRenovacao(a.empresa_id, planoCobranca, valorCobranca ?? valor);
                 linkPagamento = link.url;
             } catch (linkErr) {
                 console.error(`[CRON billing-reminder] Falha ao gerar link para empresa ${a.empresa_id}:`, linkErr);

@@ -1,6 +1,8 @@
 'use server';
 
 import { getMe } from '@/lib/session-server';
+import { canAccessDashboardInsights } from '@/lib/insights-access';
+
 import { pg } from '@/lib/postgres';
 import { PEDIDOS_TABLE, PRODUTOS_TABLE } from '@/lib/tables';
 import { generateText, Output } from 'ai';
@@ -734,6 +736,12 @@ async function gravarCache(empresaId: number, dataRef: string, analise: AnaliseI
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
+async function requireInsightsUser() {
+  const user = await getMe();
+  if (!user?.empresaId || !canAccessDashboardInsights(user.role)) throw new Error('Acesso à Inteligência não autorizado.');
+  return user;
+}
+
 export async function getZapflowComparativos(
   periodo: ComparativoPeriodo,
 ): Promise<ZapflowComparativosResult> {
@@ -743,8 +751,7 @@ export async function getZapflowComparativos(
       return { success: false, error: 'Período inválido.' };
     }
 
-    const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    const user = await requireInsightsUser();
 
     const data = await coletarComparativos(user.empresaId, periodoValidado.data);
     return { success: true, data };
@@ -759,8 +766,7 @@ export async function getZapflowComparativos(
 
 export async function getZapflowInsights(forceRefresh = false): Promise<ZapflowInsightsResult> {
   try {
-    const user = await getMe();
-    if (!user?.empresaId) throw new Error('Nao autorizado');
+    const user = await requireInsightsUser();
 
     const [metrics, comparativos] = await Promise.all([
       coletarMetricas(user.empresaId),
@@ -831,8 +837,7 @@ export async function perguntarAoZapflow(
   historico: { role: 'user' | 'assistant'; content: string }[] = []
 ): Promise<{ success: boolean; resposta: string; error?: string }> {
   try {
-    const user = await getMe();
-    if (!user?.empresaId) throw new Error('Nao autorizado');
+    const user = await requireInsightsUser();
     if (!pergunta?.trim()) return { success: false, resposta: '', error: 'Pergunta vazia' };
 
     if (!process.env.OPENAI_API_KEY) {

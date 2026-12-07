@@ -1,8 +1,35 @@
 'use server';
 
+import { isCouponReservationUnavailable } from '@/lib/checkout-coupon';
+import { holdReservationsForPixReplacement, releaseVerifiedPixReservation } from '@/lib/pix-reservation';
+import { pixAttemptCannotApprove, PIX_RESERVATION_RENEWING } from '@/lib/pix-reservation-state';
+import {
+    checkoutPixAttemptTag, linkRecoveredPix, markPixSubmission, matchesOrderPix, matchesUnlinkedPix, pixSubmissionPending,
+    type PixProviderRecord,
+} from '@/lib/pix-attempt-recovery';
 import { pg } from '@/lib/postgres';
+import { CheckoutStockError, requirePublicCheckoutStock } from '@/lib/public-checkout-stock';
+import type { PedidoRow } from '@/lib/types/domain';
 import { getPlatformMpAccessToken } from '@/lib/mercadopago-token';
+import { getExpeditionPixStatus, isIntegratedPix, PIX_AWAITING_PROVIDER } from '@/lib/integrated-pix';
+import { classifyCheckoutPix, canReplaceCheckoutPix, type PixCheckoutStatus } from '@/lib/pix-checkout-state';
+import { isPixCheckoutKey } from '@/lib/pix-checkout-session';
 import { confirmPublicOrderPayment } from '@/lib/order-payment-confirmation';
+import { requireRole } from '@/lib/session-server';
+
+const EXPEDITION_PIX_CHECK_COOLDOWN_MS = 20_000;
+const EXPEDITION_PIX_CHECK_MAX_KEYS = 2048;
+const expeditionPixChecks = new Map<string, number>();
+
+function claimExpeditionPixCheck(key: string) {
+    const now = Date.now();
+    for (const [id, retryAt] of expeditionPixChecks) {
+        if (retryAt <= now) expeditionPixChecks.delete(id);
+    }
+    if (expeditionPixChecks.has(key) || expeditionPixChecks.size >= EXPEDITION_PIX_CHECK_MAX_KEYS) return false;
+    expeditionPixChecks.set(key, now + EXPEDITION_PIX_CHECK_COOLDOWN_MS);
+    return true;
+}
 
 const MP_ACCESS_TOKEN_FALLBACK = getPlatformMpAccessToken();
 const MP_PUBLIC_KEY_FALLBACK = process.env.MP_PUBLIC_KEY || '';
@@ -12,15 +39,24 @@ interface PedidoData {
     valor_total: number;
     cliente_nome: string;
     telefone_cliente: string;
-    itens: string;
+    itens: PedidoRow['itens'];
+    estoque_reservado?: PedidoRow['estoque_reservado'];
+    cupom_checkout_id?: PedidoRow['cupom_checkout_id'];
     empresa_id: number;
     payment_id?: string | null;
+    status?: string | null;
+    status_pagamento?: string | null;
+    origem?: string | null;
+    forma_pagamento?: string | null;
+    tipo_pagamento?: string | null;
+    chave_reenvio?: string | null;
 }
 
-interface MPPaymentResponse {
-    id: number;
-    status: string;
+interface MPPaymentResponse extends PixProviderRecord {
     status_detail: string;
+    external_reference?: string;
+    currency_id?: string;
+    date_of_expiration?: string;
     payment_method_id?: string;
     transaction_details?: {
         total_paid_amount: number;
@@ -187,6 +223,8 @@ export interface CreatePaymentInput {
     installationTerms?: number;
     payerDocNumber?: string;
     deviceId?: string;
+    checkoutKey?: string;
+    replacePixId?: string;
 }
 
 export interface CreatePaymentResult {
@@ -198,6 +236,213 @@ export interface CreatePaymentResult {
     qrCodeBase64?: string;
     ticketUrl?: string;
     error?: string;
+    pix?: PixCheckoutStatus;
+}
+
+function ownsCheckoutPix(order: PedidoData, key: unknown): boolean {
+    return order.origem === 'cardapio_publico' &&
+        (order.forma_pagamento || order.tipo_pagamento) === 'pix' && isIntegratedPix(order) &&
+        isPixCheckoutKey(key) && order.chave_reenvio === key;
+}
+
+async function fetchOrderPayment(paymentId: string, accessToken: string): Promise<MPPaymentResponse> {
+    const response = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error('Não foi possível verificar o pagamento anterior.');
+    return await response.json() as MPPaymentResponse;
+}
+
+async function findSubmittedPix(order: PedidoData, accessToken: string): Promise<
+    { kind: 'missing' | 'uncertain' } | { kind: 'found'; payment: MPPaymentResponse }
+> {
+    const url = new URL('https://api.mercadopago.com/v1/payments/search');
+    url.search = new URLSearchParams({
+        external_reference: String(order.id), sort: 'date_created', criteria: 'desc',
+        range: 'date_created', begin_date: 'NOW-30DAYS', end_date: 'NOW', limit: '30',
+    }).toString();
+    const response = await fetch(url.toString(), {
+        method: 'GET', headers: { Authorization: `Bearer ${accessToken}` },
+        cache: 'no-store', signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return { kind: 'uncertain' };
+    type Results = { results?: MPPaymentResponse[]; paging?: { total?: number } };
+    const body = await response.json() as Results | Results[] | null;
+    const search = Array.isArray(body) && body.length === 1 ? body[0] : body;
+    if (!search || Array.isArray(search) || !Array.isArray(search.results) ||
+        search.paging?.total !== search.results.length) return { kind: 'uncertain' };
+    const marked = search.results.filter(row => row?.metadata?.zapflash_pix_attempt === checkoutPixAttemptTag(order));
+    if (marked.length === 0) return { kind: 'missing' };
+    if (marked.length !== 1 || !matchesUnlinkedPix(order, marked[0])) return { kind: 'uncertain' };
+    // A listagem não precisa trazer o QR. Consulte o ID exato e valide de novo.
+    const payment = await fetchOrderPayment(String(marked[0].id), accessToken);
+    return matchesUnlinkedPix(order, payment) && payment.id === marked[0].id
+        ? { kind: 'found', payment } : { kind: 'uncertain' };
+}
+
+function checkoutPixReceipt(payment: MPPaymentResponse, pix: PixCheckoutStatus): CreatePaymentResult {
+    const qr = pix.state === 'waiting' ? payment.point_of_interaction?.transaction_data : undefined;
+    return {
+        success: true, pix, paymentId: payment.id, status: payment.status, statusDetail: payment.status_detail,
+        qrCode: qr?.qr_code, qrCodeBase64: qr?.qr_code_base64,
+    };
+}
+
+interface PixSnapshot {
+    pix: PixCheckoutStatus;
+    qr?: { code: string; base64?: string };
+}
+
+async function readExistingCheckoutPix(order: PedidoData, includeQr = false): Promise<PixSnapshot> {
+    try {
+        if (order.status === 'cancelado') return { pix: { state: 'order_cancelled' } };
+        if (order.status_pagamento === 'aprovado') return { pix: { state: 'approved' } };
+        if (!order.payment_id && !pixSubmissionPending(order)) return { pix: { state: 'not_started' } };
+
+        const { accessToken } = await getCompanyMPCredentials(order.empresa_id);
+        let payment: MPPaymentResponse;
+        if (pixSubmissionPending(order)) {
+            const recovery = await findSubmittedPix(order, accessToken);
+            if (recovery.kind !== 'found') {
+                return { pix: { state: 'verifying', ...(recovery.kind === 'missing' && {
+                    retrySameAttempt: true, attemptId: order.payment_id ?? undefined,
+                }) } };
+            }
+            payment = recovery.payment;
+            if (!await linkRecoveredPix(order, payment)) {
+                const current = await pg.findById<PedidoData>('pedidos', order.id);
+                if (current?.status === 'cancelado') return { pix: { state: 'order_cancelled' } };
+                if (current?.payment_id !== String(payment.id)) return { pix: { state: 'verifying' } };
+            }
+        } else {
+            payment = await fetchOrderPayment(order.payment_id!, accessToken);
+            if (!matchesOrderPix(order, payment, order.payment_id!)) return { pix: { state: 'verifying' } };
+        }
+        const pix = classifyCheckoutPix(payment);
+        if (pix.state === 'approved') {
+            await confirmPublicOrderPayment(order.id, String(payment.id));
+        } else if (canReplaceCheckoutPix(pix)) {
+            await releaseVerifiedPixReservation(order, String(payment.id));
+        }
+        // Never apply a result from a charge that has just been superseded.
+        const current = await pg.findById<PedidoData>('pedidos', order.id);
+        if (current?.status === 'cancelado') return { pix: { state: 'order_cancelled' } };
+        if (current?.status_pagamento === 'aprovado' && current.payment_id === String(payment.id)) {
+            return { pix: { state: 'approved' } };
+        }
+        if (!current || current.payment_id !== String(payment.id) || pix.state === 'approved' ||
+            (pixAttemptCannotApprove(current.status_pagamento) && !canReplaceCheckoutPix(pix))) {
+            return { pix: { state: 'verifying' } };
+        }
+        const qr = includeQr && pix.state === 'waiting' ? payment.point_of_interaction?.transaction_data : undefined;
+        if (qr?.qr_code) return { pix, qr: { code: qr.qr_code, base64: qr.qr_code_base64 } };
+        return { pix };
+    } catch {
+        return { pix: { state: 'verifying' } };
+    }
+}
+
+export async function getCheckoutPixStatus(orderId: number, checkoutKey: string): Promise<PixCheckoutStatus & { qr?: PixSnapshot['qr'] }> {
+    try {
+        if (!Number.isSafeInteger(orderId) || orderId <= 0 || !isPixCheckoutKey(checkoutKey)) return { state: 'verifying' };
+        const order = await pg.findById<PedidoData>('pedidos', orderId);
+        if (!order || !ownsCheckoutPix(order, checkoutKey)) return { state: 'verifying' };
+        const snapshot = await readExistingCheckoutPix(order, true);
+        return { ...snapshot.pix, ...(snapshot.qr && { qr: snapshot.qr }) };
+    } catch {
+        return { state: 'verifying' };
+    }
+}
+
+type ExpeditionPixCheckResult = {
+    state: 'unavailable' | 'cooldown' | 'not_started' | 'waiting' | 'awaiting_expiry'
+        | 'verifying' | 'approved' | 'closed' | 'order_cancelled';
+};
+
+// The operator gets a status, never the checkout secret, QR or provider ID.
+// Both checkout and Expedition reconcile the same charge using GET only.
+export async function checkExpeditionPix(orderId: number): Promise<ExpeditionPixCheckResult> {
+    try {
+        const { empresaId } = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
+        if (!empresaId || !Number.isSafeInteger(orderId) || orderId <= 0) return { state: 'unavailable' };
+        const readOrder = async () => {
+            const { rows: [order] } = await pg.query<PedidoData>(
+                `SELECT id, empresa_id, valor_total, status, status_pagamento, origem, forma_pagamento,
+                        tipo_pagamento, payment_id, chave_reenvio
+                   FROM pedidos
+                  WHERE id = $1 AND empresa_id = $2 AND origem = 'cardapio_publico'
+                    AND COALESCE(NULLIF(forma_pagamento, ''), tipo_pagamento) = 'pix'`,
+                [orderId, empresaId],
+            );
+            return order;
+        };
+        const order = await readOrder();
+        if (!order || !isIntegratedPix(order)) return { state: 'unavailable' };
+        if (order.status === 'cancelado') return { state: 'order_cancelled' };
+
+        const initial = getExpeditionPixStatus(order);
+        if (initial === 'confirmado') return { state: 'approved' };
+        if (initial === 'encerrado') return { state: 'closed' };
+        if (initial === 'nao_iniciado') return { state: 'not_started' };
+        if (!order.payment_id && !pixSubmissionPending(order)) return { state: 'verifying' };
+        if (!claimExpeditionPixCheck(`${empresaId}:${orderId}`)) return { state: 'cooldown' };
+
+        const { pix } = await readExistingCheckoutPix(order);
+        const current = await readOrder();
+        if (!current || !isIntegratedPix(current)) return { state: 'unavailable' };
+        if (current.status === 'cancelado') return { state: 'order_cancelled' };
+        // Honor only the current saved attempt, never a definitive response
+        // for the previous charge if the customer is already replacing it.
+        const savedStatus = getExpeditionPixStatus(current);
+        if (savedStatus === 'confirmado') return { state: 'approved' };
+        if (savedStatus === 'encerrado') return { state: 'closed' };
+        if (savedStatus === 'aguardando' && current.payment_id === pix.attemptId
+            && (pix.state === 'waiting' || pix.state === 'awaiting_expiry')) {
+            return { state: pix.state };
+        }
+        return { state: 'verifying' };
+    } catch {
+        return { state: 'unavailable' };
+    }
+}
+
+async function recoverCheckoutReceipt(orderId: number, checkoutKey: string): Promise<CreatePaymentResult> {
+    const { qr, ...pix } = await getCheckoutPixStatus(orderId, checkoutKey);
+    return { success: true, pix, ...(qr && { qrCode: qr.code, qrCodeBase64: qr.base64 }) };
+}
+
+type ResumedPixCheckout =
+    | { state: 'missing' }
+    | { state: 'unavailable' }
+    | ({ state: 'restored'; orderId: number; total: number | null; scheduledFor: string | null } & PixSnapshot);
+
+// Reconcile and display a checkout already submitted in this tab. Never
+// call createPublicOrder or POST a payment as part of a page reload.
+export async function resumeCheckoutPix(empresaId: number, checkoutKey: string): Promise<ResumedPixCheckout> {
+    if (!Number.isSafeInteger(empresaId) || empresaId <= 0 || !isPixCheckoutKey(checkoutKey)) {
+        return { state: 'missing' };
+    }
+    try {
+        const { rows: [order] } = await pg.query<PedidoData & { scheduled_for: string | null }>(
+            `SELECT id, empresa_id, chave_reenvio, valor_total, status, status_pagamento,
+                    origem, forma_pagamento, tipo_pagamento, payment_id, estoque_reservado,
+                    to_char(data_agendamento, 'YYYY-MM-DD"T"HH24:MI:SS') AS scheduled_for
+             FROM pedidos WHERE empresa_id = $1 AND chave_reenvio = $2 AND origem = 'cardapio_publico'
+             LIMIT 1`,
+            [empresaId, checkoutKey],
+        );
+        if (!order || !ownsCheckoutPix(order, checkoutKey)) return { state: 'missing' };
+        const total = Number(order.valor_total);
+        return {
+            state: 'restored', orderId: order.id, total: Number.isFinite(total) ? total : null,
+            scheduledFor: order.scheduled_for,
+            ...await readExistingCheckoutPix(order, true),
+        };
+    } catch {
+        return { state: 'unavailable' };
+    }
 }
 
 export async function createPayment(input: CreatePaymentInput): Promise<CreatePaymentResult> {
@@ -207,28 +452,29 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
         const pedido = await pg.findById('pedidos', pedidoId) as PedidoData;
 
         if (!pedido) {
-            return { success: false, error: 'Pedido não encontrado' };
+            return { success: false, error: paymentMethodId === 'pix'
+                ? 'Não foi possível confirmar esta tentativa de checkout.' : 'Pedido não encontrado' };
         }
+
+        const isPix = paymentMethodId === 'pix';
+        if ((isPix && !ownsCheckoutPix(pedido, input.checkoutKey)) ||
+            (!isPix && pedido.origem === 'cardapio_publico' && (pedido.forma_pagamento || pedido.tipo_pagamento) === 'pix')) {
+            return { success: false, error: 'Não foi possível confirmar esta tentativa de checkout.' };
+        }
+        if (isPix && pedido.status === 'cancelado') return { success: true, pix: { state: 'order_cancelled' } };
+        if (isPix && pedido.status_pagamento === 'aprovado') return { success: true, pix: { state: 'approved' }, status: 'approved' };
 
         // Busca credenciais dinâmicas da empresa
         const { accessToken } = await getCompanyMPCredentials(pedido.empresa_id);
+
+        let previousPixState: PixCheckoutStatus | undefined = isPix ? { state: 'not_started' } : undefined;
 
         // Se uma tentativa anterior chegou ao Mercado Pago, consulte-a antes
         // de criar outra cobrança para o mesmo pedido.
         if (pedido.payment_id) {
             let existingPayment: MPPaymentResponse;
             try {
-                const existingResponse = await fetch(
-                    `https://api.mercadopago.com/v1/payments/${encodeURIComponent(pedido.payment_id)}`,
-                    { headers: { Authorization: `Bearer ${accessToken}` } }
-                );
-                if (!existingResponse.ok) {
-                    return {
-                        success: false,
-                        error: 'Já existe uma tentativa de pagamento para este pedido, mas não foi possível confirmar o resultado. Aguarde alguns instantes antes de tentar novamente.'
-                    };
-                }
-                existingPayment = await existingResponse.json() as MPPaymentResponse;
+                existingPayment = await fetchOrderPayment(pedido.payment_id, accessToken);
             } catch (error) {
                 console.error('[MercadoPago] Falha ao consultar pagamento existente:', error);
                 return {
@@ -237,7 +483,32 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
                 };
             }
 
-            if (existingPayment.status === 'rejected' || existingPayment.status === 'cancelled') {
+            if (isPix) {
+                if (!matchesOrderPix(pedido, existingPayment, pedido.payment_id)) {
+                    return { success: false, pix: { state: 'verifying' }, error: 'Não foi possível confirmar o Pix anterior.' };
+                }
+                const pix = classifyCheckoutPix(existingPayment);
+                previousPixState = pix;
+                if (canReplaceCheckoutPix(pix)) {
+                    await releaseVerifiedPixReservation(pedido, String(existingPayment.id));
+                }
+                if (!canReplaceCheckoutPix(pix) || input.replacePixId !== pedido.payment_id) {
+                    if (pix.state === 'approved') {
+                        await confirmPublicOrderPayment(pedidoId, pix.attemptId);
+                        return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+                    }
+                    const current = await pg.findById<PedidoData>('pedidos', pedidoId);
+                    if (current?.status === 'cancelado') return { success: true, pix: { state: 'order_cancelled' } };
+                    if (current?.payment_id !== pedido.payment_id) {
+                        return { success: true, pix: { state: 'verifying' } };
+                    }
+                    if (current.status_pagamento === 'aprovado') return { success: true, pix: { state: 'approved' } };
+                    if (pixAttemptCannotApprove(current.status_pagamento) && !canReplaceCheckoutPix(pix)) {
+                        return { success: true, pix: { state: 'verifying' } };
+                    }
+                    return checkoutPixReceipt(existingPayment, pix);
+                }
+            } else if (existingPayment.status === 'rejected' || existingPayment.status === 'cancelled') {
                 // Tentativa encerrada sem aprovação: permite uma nova cobrança.
             } else if (['approved', 'pending', 'in_process', 'authorized', 'in_mediation'].includes(existingPayment.status)) {
                 if (existingPayment.payment_method_id && existingPayment.payment_method_id !== paymentMethodId) {
@@ -266,6 +537,10 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
                     error: 'O Mercado Pago já registrou uma tentativa para este pedido. Confira o status antes de tentar outro pagamento.'
                 };
             }
+        }
+
+        if (isPix && input.replacePixId && !pedido.payment_id) {
+            return { success: false, pix: { state: 'verifying' }, error: 'Verifique o Pix anterior antes de gerar outro.' };
         }
 
         const amount = Number(pedido.valor_total);
@@ -298,7 +573,8 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
             },
         };
 
-        const telefoneLimpo = (pedido.telefone_cliente || '').replace(/\D/g, '').replace(/^55/, '');
+        const telefoneDigits = (pedido.telefone_cliente || '').replace(/\D/g, '');
+        const telefoneLimpo = telefoneDigits.length > 11 && telefoneDigits.startsWith('55') ? telefoneDigits.slice(2) : telefoneDigits;
         paymentPayload.statement_descriptor = 'ZAPFLOW';
         paymentPayload.additional_info = {
             payer: {
@@ -311,6 +587,8 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
         };
 
         if (paymentMethodId === 'pix') {
+            paymentPayload.metadata = { zapflash_pix_attempt: checkoutPixAttemptTag(pedido) };
+            paymentPayload.notification_url = `${notificationUrl}?zf_order=${pedidoId}`;
             paymentPayload.payment_method_id = 'pix';
             paymentPayload.installments = 1;
         } else if (token) {
@@ -336,6 +614,33 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
         const previousPaymentId = pedido.payment_id || 'initial';
         const idempotencyKey = `zapflow-${pedidoId}-${paymentMethodId}-${previousPaymentId}`;
 
+        const reservedReplacement = isPix && Boolean(pedido.payment_id) &&
+            (pedido.estoque_reservado != null || pedido.cupom_checkout_id != null);
+        if (pedido.origem === 'cardapio_publico') {
+            try {
+                if (reservedReplacement) {
+                    if (!await holdReservationsForPixReplacement(pedido, pedido.payment_id!)) {
+                        return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+                    }
+                } else {
+                    await requirePublicCheckoutStock(pedido);
+                }
+            } catch (error) {
+                if (isCouponReservationUnavailable(error)) {
+                    return {
+                        success: false, pix: previousPixState,
+                        error: 'O cupom não está mais disponível para renovar este Pix. Fale com a loja antes de pagar.',
+                    };
+                }
+                if (!(error instanceof CheckoutStockError)) throw error;
+                return { success: false, error: error.message, pix: previousPixState };
+            }
+        }
+
+        if (isPix && !reservedReplacement && !await markPixSubmission(pedido)) {
+            return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+        }
+
         const mpResponse = await fetch('https://api.mercadopago.com/v1/payments', {
             method: 'POST',
             headers: {
@@ -345,6 +650,7 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
                 ...(deviceId && { 'X-meli-session-id': deviceId }),
             },
             body: JSON.stringify(paymentPayload),
+            ...(isPix && { signal: AbortSignal.timeout(12_000) }),
         });
 
         if (!mpResponse.ok) {
@@ -366,12 +672,10 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
                 rawMessage.includes('key enabled for qr') ||
                 rawMessage.includes('financial identity');
 
-            const isPix = paymentMethodId === 'pix';
-
             if (isPixKeyError || (isPix && mpResponse.status === 400)) {
                 return {
                     success: false,
-                    error: 'PIX indisponível no momento, escolha outra forma de pagamento.'
+                    error: 'Pix indisponível no momento. Tente mais tarde ou fale com a loja.'
                 };
             }
 
@@ -383,14 +687,41 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
 
         const mpPayment = await mpResponse.json() as MPPaymentResponse;
 
-        const paymentUpdate: Record<string, unknown> = {
-            payment_id: String(mpPayment.id),
-        };
-        // Não sobrescreve aprovação que o webhook possa ter processado em paralelo.
-        if (mpPayment.status !== 'approved') {
-            paymentUpdate.status_pagamento = 'pendente';
+        if (isPix) {
+            if (!matchesOrderPix(pedido, mpPayment)) {
+                return { success: false, pix: { state: 'verifying' }, error: 'Não foi possível confirmar o Pix gerado.' };
+            }
+
+            const { rows } = await pg.query(
+                `UPDATE pedidos SET payment_id = $2, status_pagamento = $3
+                  WHERE id = $1 AND payment_id::text IS NOT DISTINCT FROM $4::text
+                    AND status IS DISTINCT FROM 'cancelado' AND status_pagamento IS DISTINCT FROM 'aprovado'
+                    AND ($5::boolean IS FALSE OR status_pagamento = $6)
+                  RETURNING id`,
+                [pedidoId, String(mpPayment.id), PIX_AWAITING_PROVIDER, pedido.payment_id ?? null,
+                    reservedReplacement, PIX_RESERVATION_RENEWING],
+            );
+            if (!rows.length) {
+                return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+            }
+            const pix = classifyCheckoutPix(mpPayment);
+            if (pix.state === 'approved') {
+                await confirmPublicOrderPayment(pedidoId, pix.attemptId);
+                return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+            }
+            if (canReplaceCheckoutPix(pix)) await releaseVerifiedPixReservation(pedido, String(mpPayment.id));
+            return checkoutPixReceipt(mpPayment, pix);
         }
-        await pg.update('pedidos', pedidoId, paymentUpdate);
+
+        await pg.query(
+            `UPDATE pedidos SET payment_id = $2,
+                status_pagamento = CASE
+                    WHEN $3 OR status_pagamento = 'aprovado' THEN status_pagamento
+                    ELSE 'pendente'
+                END
+              WHERE id = $1`,
+            [pedidoId, String(mpPayment.id), mpPayment.status === 'approved' || paymentMethodId === 'pix'],
+        );
         if (mpPayment.status === 'approved') {
             await confirmPublicOrderPayment(pedidoId);
         }
@@ -440,8 +771,8 @@ export async function getPaymentStatus(paymentId: number): Promise<{
         }
 
         const payment = await mpResponse.json() as MPPaymentResponse;
-        if (payment.status === 'approved' && order?.id) {
-            await confirmPublicOrderPayment(Number(order.id));
+        if (payment.status === 'approved' && order?.id && payment.payment_method_id !== 'pix') {
+            await confirmPublicOrderPayment(Number(order.id), String(payment.id));
         }
 
         return {

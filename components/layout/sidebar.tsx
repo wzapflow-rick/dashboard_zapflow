@@ -8,8 +8,8 @@ import { motion, AnimatePresence, useMotionValue, useTransform, PanInfo } from '
 import Image from 'next/image';
 import Link from 'next/link';
 import {
-    dashboardManagementItems as adminItems,
-    dashboardMobileNavigationItems as mobileNavItems,
+    getDashboardMobileNavigation,
+    type DashboardNavigationUser,
     dashboardNavigationItems as navItems,
     getDashboardNavigation,
 } from '@/lib/dashboard-navigation';
@@ -107,11 +107,13 @@ function NavItem({
 
 // Bottom Navigation Mobile
 function MobileBottomNav({ 
-    pathname, 
-    onMenuClick 
-}: { 
+    pathname,
+    onMenuClick,
+    user,
+}: {
     pathname: string;
     onMenuClick: () => void;
+    user?: DashboardNavigationUser | null;
 }) {
     return (
         <nav className="fixed bottom-0 left-0 right-0 z-[80] lg:hidden">
@@ -120,7 +122,7 @@ function MobileBottomNav({
             
             {/* Safe area padding for notch devices */}
             <div className="relative flex items-center justify-around px-2 py-2 pb-safe">
-                {mobileNavItems.map((item) => {
+                {getDashboardMobileNavigation(user).map((item) => {
                     const isActive = item.href === '#menu' 
                         ? false 
                         : pathname === item.href;
@@ -235,8 +237,9 @@ export function Sidebar({ isOpen, isMobileMenuOpen, setIsMobileMenuOpen, user }:
     return (
         <>
             {/* Mobile Bottom Navigation */}
-            <MobileBottomNav 
-                pathname={pathname} 
+            <MobileBottomNav
+                user={user}
+                pathname={pathname}
                 onMenuClick={() => setIsMobileMenuOpen(true)} 
             />
 

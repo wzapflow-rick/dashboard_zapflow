@@ -24,12 +24,10 @@ import {
   getProximaAbertura,
   isAbertoAgora,
   fimDoDiaBrasiliaIso,
+  SEM_REABERTURA,
   type Horario,
   type StatusLoja,
 } from '@/lib/horarios';
-
-/** Sentinela usada quando nao ha horarios configurados (sem reabertura automatica). */
-const SEM_REABERTURA = '2999-12-31T00:00:00';
 
 interface ConfigLoja {
   id: number;

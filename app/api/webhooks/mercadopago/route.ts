@@ -1,11 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { releaseVerifiedPixReservation } from '@/lib/pix-reservation';
+import type { PedidoRow } from '@/lib/types/domain';
+import { linkRecoveredPix, matchesOrderPix, pixSubmissionPending } from '@/lib/pix-attempt-recovery';
 import { pg } from '@/lib/postgres';
 import { getPlatformMpAccessToken, fetchPlatformPayment } from '@/lib/mercadopago-token';
 import {
   getAssinaturaByMpSubscriptionId,
+  getAssinaturaByEmpresaId,
+  updateAssinaturaById,
   createAssinatura,
   updateAssinaturaByMpSubscriptionId,
 } from '@/lib/assinaturas';
+import { isPartnershipTrial } from '@/lib/subscription-pricing';
 import { notifyPayment } from '@/lib/discord';
 import { unblockCompany } from '@/lib/billing-admin';
 import { validateMercadoPagoSignature } from '@/lib/mercadopago-signature';
@@ -75,16 +81,25 @@ interface MPPaymentData {
   transaction_amount: number;
   currency_id: string;
   date_approved?: string;
+  payment_method_id?: string;
   status_detail?: string;
+  metadata?: Record<string, unknown>;
 }
 
 interface OrderData {
+  estoque_reservado?: PedidoRow['estoque_reservado'];
+  chave_reenvio?: string | null;
+  status_pagamento?: string | null;
   id: number;
   telefone_cliente: string;
   cliente_nome: string;
   empresa_id: number;
   valor_total: number;
   status: string;
+  payment_id?: string | null;
+  forma_pagamento?: string | null;
+  tipo_pagamento?: string | null;
+  origem?: string | null;
 }
 
 /**
@@ -161,11 +176,21 @@ async function handleSubscriptionEvent(subscriptionId: string) {
       const planMatch = externalRef.match(/empresa_\d+_(\w+)/);
       const plano = planMatch ? planMatch[1] : 'pro';
       
-      await createAssinatura({
+      const current = await getAssinaturaByEmpresaId(empresaId, { failOnError: true });
+      const data = {
         ...subscriptionData,
         plano,
         data_inicio: subData.date_created || new Date().toISOString(),
-      });
+      };
+
+      if (current && isPartnershipTrial(current)) {
+        if (subData.status !== 'authorized') return;
+        const released = await unblockCompany(empresaId, plano);
+        if (!released.success) throw new Error(`Falha ao liberar empresa ${empresaId}: ${released.error}`);
+        await updateAssinaturaById(current.id, data);
+      } else {
+        await createAssinatura(data);
+      }
       console.log(`[Webhook] Nova subscription criada para empresa ${empresaId}`);
     }
 
@@ -266,6 +291,8 @@ async function applyMonthlyPayment(params: {
               mp_subscription_id = $2,
               data_proxima_cobranca = $3,
               valor = COALESCE(NULLIF($5::numeric, 0), valor),
+              cartao_ultimos_digitos = CASE WHEN cartao_ultimos_digitos = 'TRIA' THEN NULL ELSE cartao_ultimos_digitos END,
+              cartao_bandeira = CASE WHEN cartao_bandeira = 'TRIA' THEN NULL ELSE cartao_bandeira END,
               ultimo_aviso_renovacao = NULL,
               updated_at = NOW()
         WHERE empresa_id = $4`,
@@ -497,7 +524,8 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
       }
     }
 
-    return handleOrderPayment(paymentId, ctx);
+    const orderHint = url.searchParams.get('zf_order');
+    return handleOrderPayment(paymentId, ctx, orderHint && /^\d{1,12}$/.test(orderHint) ? Number(orderHint) : undefined);
   }
 
   // ============================================================
@@ -560,14 +588,19 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
   return NextResponse.json({ received: true, ignored: topic });
 }
 
-async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext): Promise<NextResponse> {
+async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext, orderHint?: number): Promise<NextResponse> {
+  if (!/^\d{1,18}$/.test(paymentId)) return NextResponse.json({ received: true, ignored: 'invalid_payment_id' });
   let accessToken = MP_ACCESS_TOKEN_FALLBACK;
 
   // Buscar pedido pelo payment_id para descobrir a empresa e usar o token dela
   try {
-    const orderSearch = await pg.findOne('pedidos', {
-      where: { payment_id: paymentId }
-    }) as any;
+    let orderSearch = await pg.findOne<OrderData>('pedidos', { where: { payment_id: paymentId } });
+    if (!orderSearch && orderHint) {
+      // A dica na URL serve apenas para escolher as credenciais. O vínculo
+      // só é aceito depois de conferir a cobrança real, inclusive o marcador.
+      const hint = await pg.findById<OrderData>('pedidos', orderHint);
+      if (hint && pixSubmissionPending(hint)) orderSearch = hint;
+    }
     if (orderSearch?.empresa_id) {
       const config = await pg.findOne('pagamentos_config', {
         where: { empresa_id: orderSearch.empresa_id }
@@ -610,23 +643,44 @@ async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext): Pr
   // ============================================================
   const orderId = Number(externalRef);
 
-  if (!orderId) {
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || (orderHint && orderHint !== orderId)) {
     console.log('[MercadoPago Webhook] external_reference nao encontrado ou nao e um orderId');
     return NextResponse.json({ received: true, ignored: 'no_order_reference' });
   }
 
-  const order = await pg.findById('pedidos', orderId) as OrderData;
+  let order = await pg.findById<OrderData>('pedidos', orderId);
 
   if (!order) {
     console.log(`[MercadoPago Webhook] Pedido ${orderId} nao encontrado`);
     return NextResponse.json({ received: true, ignored: 'order_not_found' });
   }
 
+  const isCheckoutPix = order.origem === 'cardapio_publico'
+    && (order.forma_pagamento || order.tipo_pagamento) === 'pix';
+  if (isCheckoutPix) {
+    if (!matchesOrderPix(order, paymentData, paymentId)) {
+      return NextResponse.json({ received: true, ignored: 'not_current_checkout_pix' });
+    }
+    if (String(order.payment_id) !== String(paymentData.id)) {
+      await linkRecoveredPix(order, paymentData);
+      order = await pg.findById<OrderData>('pedidos', orderId);
+      if (!order || String(order.payment_id) !== String(paymentData.id)) {
+        return NextResponse.json({ received: true, ignored: 'not_current_checkout_pix' });
+      }
+    }
+    if (paymentData.status === 'cancelled' || paymentData.status === 'rejected') {
+      // Only the charge ended. Keep the order awaiting a replacement and retain
+      // its payment_id so the next explicit attempt has a stable idempotency key.
+      await releaseVerifiedPixReservation(order, String(paymentData.id));
+      return NextResponse.json({ received: true, processed: 'pix_attempt_closed' });
+    }
+  }
+
   if (paymentData.status === 'approved') {
     const { confirmPublicOrderPayment } = await import('@/lib/order-payment-confirmation');
-    const applied = await confirmPublicOrderPayment(orderId);
+    const applied = await confirmPublicOrderPayment(orderId, isCheckoutPix ? String(paymentData.id) : undefined);
     if (applied) {
-      console.log(`[MercadoPago Webhook] Pagamento aprovado para pedido ${orderId}; cliente e lojista notificados`);
+      console.log(`[MercadoPago Webhook] Pagamento aprovado registrado para pedido ${orderId}`);
     } else {
       console.log(`[Webhook] Pedido ${orderId} ja aprovado — notificacao duplicada ignorada`);
     }

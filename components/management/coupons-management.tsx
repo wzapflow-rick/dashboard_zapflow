@@ -15,10 +15,10 @@ interface Coupon {
   tipo: 'percentual' | 'valor_fixo';
   valor: number;
   valor_minimo_pedido: number;
-  limite_uso?: number;
+  limite_uso?: number | null;
   usos_atuais: number;
-  data_inicio?: string;
-  data_fim?: string;
+  data_inicio?: string | null;
+  data_fim?: string | null;
   ativo: boolean;
 }
 
@@ -332,7 +332,8 @@ export default function CouponsManagement() {
                     <input
                       type="number"
                       step={formData.tipo === 'percentual' ? '1' : '0.01'}
-                      min="0"
+                      min={formData.tipo === 'percentual' ? 1 : 0.01}
+                      max={formData.tipo === 'percentual' ? 100 : undefined}
                       value={formData.valor}
                       onChange={(e) => setFormData({ ...formData, valor: parseFloat(e.target.value) || 0 })}
                       className="w-full mt-1 px-4 py-2 border border-slate-200 dark:border-zinc-700 rounded-xl focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none dark:bg-zinc-800 dark:text-white"
@@ -380,6 +381,7 @@ export default function CouponsManagement() {
                     <label className="text-sm font-bold text-slate-700 dark:text-slate-200">Data Fim</label>
                     <input
                       type="date"
+                      min={formData.data_inicio || undefined}
                       value={formData.data_fim || ''}
                       onChange={(e) => setFormData({ ...formData, data_fim: e.target.value })}
                       className="w-full mt-1 px-4 py-2 border border-slate-200 dark:border-zinc-700 rounded-xl focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none dark:bg-zinc-800 dark:text-white"

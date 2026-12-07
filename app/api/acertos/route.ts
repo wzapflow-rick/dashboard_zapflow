@@ -1,135 +1,60 @@
 import { NextResponse } from 'next/server';
-import { pg } from '@/lib/postgres';
 import { getMe } from '@/lib/session-server';
+import { isSettlementPeriod, readDriverSettlements, registerDriverSettlement, SettlementConflict } from '@/lib/driver-settlements';
 
 const PERFIS_COM_ACESSO = ['admin', 'gerente'];
 
-/** Empresa da sessão, se o usuário logado pode ver/fechar acertos. */
 async function getEmpresaAutorizada(): Promise<number | null> {
     const user = await getMe();
-    if (!user?.empresaId || !PERFIS_COM_ACESSO.includes(user.role)) return null;
-    return Number(user.empresaId);
+    const empresaId = Number(user?.empresaId);
+    return Number.isSafeInteger(empresaId) && empresaId > 0 && PERFIS_COM_ACESSO.includes(user?.role ?? '') ? empresaId : null;
 }
 
 export async function GET(request: Request) {
     try {
         const empresaId = await getEmpresaAutorizada();
-        if (!empresaId) {
-            return NextResponse.json({ error: 'Não autorizado' }, { status: 401 });
-        }
-
+        if (!empresaId) return NextResponse.json({ error: 'Não autorizado' }, { status: 401 });
         const { searchParams } = new URL(request.url);
-        const empresaIdSolicitada = searchParams.get('empresaId');
+        const requested = searchParams.get('empresaId');
         const periodo = searchParams.get('periodo') || 'hoje';
+        if (requested && Number(requested) !== empresaId) return NextResponse.json({ error: 'Acesso negado' }, { status: 403 });
+        if (!isSettlementPeriod(periodo)) return NextResponse.json({ error: 'Período inválido' }, { status: 400 });
 
-        if (empresaIdSolicitada && Number(empresaIdSolicitada) !== empresaId) {
-            return NextResponse.json({ error: 'Acesso negado' }, { status: 403 });
-        }
-
-        const [driversData, ordersData] = await Promise.all([
-            pg.list('entregadores', {
-                where: { empresa_id: Number(empresaId) },
-                limit: 100,
-            }),
-            pg.list('pedidos', {
-                where: { empresa_id: Number(empresaId), status: 'finalizado' },
-                limit: 1000,
-            }),
-        ]);
-
-        const drivers = (driversData.list || []).map((d: any) => ({
-            id: d.id,
-            nome: d.nome || '',
-            telefone: d.telefone || '',
-            veiculo: d.veiculo || '',
-            valor_por_entrega: Number(d.valor_por_entrega || 5),
-            entregas_hoje: Number(d.entregas_hoje || 0),
-            ultimo_acerto_data: d.ultimo_acerto_data,
-            ultimo_acerto_valor: Number(d.ultimo_acerto_valor || 0)
-        }));
-
-        const hoje = new Date();
-        let dataInicio: Date;
-
-        if (periodo === 'hoje') {
-            dataInicio = new Date(hoje.setHours(0, 0, 0, 0));
-        } else if (periodo === 'semana') {
-            dataInicio = new Date();
-            dataInicio.setDate(dataInicio.getDate() - 7);
-        } else {
-            dataInicio = new Date();
-            dataInicio.setDate(dataInicio.getDate() - 30);
-        }
-
-        const allOrders = ordersData.list || [];
-
-        const acertos = drivers.map((driver: any) => {
-            const entregasDriver = allOrders.filter((o: any) => {
-                const orderDate = new Date(o.created_at);
-                const isDriverOrder = Number(o.entregador_id) === driver.id;
-                const isInPeriod = orderDate >= dataInicio;
-                return isDriverOrder && isInPeriod;
-            });
-            const quantidadeEntregas = entregasDriver.length || driver.entregas_hoje;
-            const valorTotal = quantidadeEntregas * driver.valor_por_entrega;
-            return {
-                entregador_id: driver.id,
-                entregador_nome: driver.nome,
-                telefone: driver.telefone,
-                veiculo: driver.veiculo,
-                quantidade_entregas: quantidadeEntregas,
-                valor_por_entrega: driver.valor_por_entrega,
-                valor_total: valorTotal,
-                periodo: periodo,
-                pago: driver.ultimo_acerto_data ? true : false,
-                pago_em: driver.ultimo_acerto_data,
-                pago_valor: driver.ultimo_acerto_valor
-            };
-        });
-
-        const totais = acertos.reduce((acc: any, a: any) => ({
-            entregas: acc.entregas + a.quantidade_entregas,
-            valor: acc.valor + (a.pago ? 0 : a.valor_total)
-        }), { entregas: 0, valor: 0 });
-
-        return NextResponse.json({ drivers: acertos, totais });
+        const drivers = await readDriverSettlements(empresaId, periodo);
+        const totals = drivers.reduce((acc, driver) => ({
+            entregas: acc.entregas + driver.quantidade_entregas,
+            pending: acc.pending + Math.round(driver.valor_total * 100),
+            paid: acc.paid + Math.round(driver.pago_valor * 100),
+            revisar: acc.revisar + driver.quantidade_revisao,
+        }), { entregas: 0, pending: 0, paid: 0, revisar: 0 });
+        return NextResponse.json({
+            drivers, totais: { entregas: totals.entregas, valor: totals.pending / 100, pago: totals.paid / 100, revisar: totals.revisar },
+        }, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) {
-        console.error('API Error:', error);
-        return NextResponse.json({ error: 'Erro interno' }, { status: 500 });
+        console.error('Erro ao consultar acertos:', error);
+        return NextResponse.json({ error: 'Não foi possível consultar os acertos.' }, { status: 500 });
     }
 }
 
 export async function PATCH(request: Request) {
     try {
         const empresaId = await getEmpresaAutorizada();
-        if (!empresaId) {
-            return NextResponse.json({ error: 'Não autorizado' }, { status: 401 });
-        }
-
+        if (!empresaId) return NextResponse.json({ error: 'Não autorizado' }, { status: 401 });
         const body = await request.json();
-        const { entregador_id, valor_pago, pago } = body;
-
-        if (!entregador_id) {
-            return NextResponse.json({ error: 'Dados incompletos' }, { status: 400 });
+        const { entregador_id, valor_pago, periodo, pedido_ids, pago } = body ?? {};
+        if (pago !== true || !Number.isSafeInteger(entregador_id) || entregador_id <= 0 ||
+            typeof valor_pago !== 'number' || !Number.isFinite(valor_pago) || valor_pago <= 0 ||
+            !isSettlementPeriod(periodo) || !Array.isArray(pedido_ids) || !pedido_ids.length || pedido_ids.length > 5000 ||
+            pedido_ids.some(id => !Number.isSafeInteger(id) || id <= 0 || id > 2147483647) ||
+            new Set(pedido_ids).size !== pedido_ids.length) {
+            return NextResponse.json({ error: 'Selecione as entregas e confira o valor antes de registrar.' }, { status: 400 });
         }
 
-        const entregador = await pg.findOne<{ id: number }>('entregadores', {
-            where: { id: Number(entregador_id), empresa_id: empresaId },
-        });
-        if (!entregador) {
-            return NextResponse.json({ error: 'Entregador não encontrado' }, { status: 404 });
-        }
-
-        const data = await pg.update('entregadores', {
-            id: entregador_id,
-            ultimo_acerto_valor: valor_pago || 0,
-            ultimo_acerto_data: pago ? new Date().toISOString() : null,
-            entregas_hoje: 0
-        });
-
+        const data = await registerDriverSettlement(empresaId, entregador_id, periodo, pedido_ids, valor_pago);
         return NextResponse.json({ success: true, data });
     } catch (error) {
-        console.error('API Error:', error);
-        return NextResponse.json({ error: 'Erro interno' }, { status: 500 });
+        if (error instanceof SettlementConflict) return NextResponse.json({ error: error.message }, { status: 409 });
+        console.error('Erro ao registrar acerto:', error);
+        return NextResponse.json({ error: 'Não foi possível registrar o acerto.' }, { status: 500 });
     }
 }

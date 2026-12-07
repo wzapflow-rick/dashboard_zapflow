@@ -812,14 +812,23 @@ function EditEmpresaModal({ empresa, onClose, onSuccess }: { empresa: Empresa; o
     setLoading(true);
     setError('');
 
-    const result = await updateEmpresa(empresa.id, { ...formData, logo: logoUrl || null, banner: bannerUrl || null });
-    
-    if (result.success) {
-      onSuccess();
-    } else {
-      setError(result.error || 'Erro ao atualizar empresa');
+    try {
+      const { slug, ...details } = formData;
+      const slugChanged = slug.trim() !== (empresa.slug || '').trim();
+      const result = await updateEmpresa(empresa.id, {
+        ...details,
+        ...(slugChanged ? { slug } : {}),
+        logo: logoUrl || null,
+        banner: bannerUrl || null,
+      });
+
+      if (result.success) onSuccess();
+      else setError(result.error || 'Erro ao atualizar empresa');
+    } catch {
+      setError('Não foi possível salvar. Tente novamente.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
@@ -834,7 +843,7 @@ function EditEmpresaModal({ empresa, onClose, onSuccess }: { empresa: Empresa; o
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           {error && (
-            <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 text-red-400 text-sm">
+            <div role="alert" className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 text-red-400 text-sm">
               {error}
             </div>
           )}
@@ -901,13 +910,18 @@ function EditEmpresaModal({ empresa, onClose, onSuccess }: { empresa: Empresa; o
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-slate-300 mb-2">Slug</label>
+            <label htmlFor="empresa-menu-slug" className="block text-sm font-medium text-slate-300 mb-2">Endereço do cardápio (slug)</label>
             <input
               type="text"
+              id="empresa-menu-slug"
+              aria-describedby="empresa-menu-slug-ajuda"
               value={formData.slug}
               onChange={(e) => setFormData({ ...formData, slug: e.target.value })}
               className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-orange-500"
             />
+            <p id="empresa-menu-slug-ajuda" className="mt-2 text-xs text-slate-400">
+              Ex.: minha-loja. Ao trocar um endereço personalizado, o anterior continua abrindo o cardápio desta loja.
+            </p>
           </div>
 
           <div className="grid grid-cols-2 gap-4">

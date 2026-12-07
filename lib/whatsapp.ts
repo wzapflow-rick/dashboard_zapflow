@@ -275,12 +275,13 @@ export async function sendOrderStatusMessage(
     orderId: number,
     status: string,
     empresaId?: number,
-    tipoEntrega?: string
+    tipoEntrega?: string,
+    confirmadoPara?: string,
 ): Promise<boolean> {
     const isDelivery = tipoEntrega === 'delivery';
     const trackUrl = `${BASE_URL}${await getTrackingPath(orderId)}`;
     
-    const message = getStatusMessage(status, orderId, isDelivery, trackUrl, empresaId);
+    const message = getStatusMessage(status, orderId, isDelivery, trackUrl, empresaId, confirmadoPara);
 
     // Se tiver empresaId, usa a instancia da empresa
     if (empresaId) {

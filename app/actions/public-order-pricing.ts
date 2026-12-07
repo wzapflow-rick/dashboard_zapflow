@@ -1,9 +1,11 @@
+import type { ComplementoPedido } from '@/lib/types/domain';
+import { getCouponForSubtotal } from '@/lib/checkout-coupon';
 import { pg } from '@/lib/postgres';
 import { calculateDeliveryFee, geocodeAddress } from './delivery';
 import {
   COMPLEMENTOS_TABLE,
-  CUPONS_TABLE,
   GRUPOS_COMPLEMENTOS_TABLE,
+  ITENS_BASE_TABLE,
   LOYALTY_CONFIG_TABLE,
   LOYALTY_POINTS_TABLE,
   PRODUTOS_METADADOS_TABLE,
@@ -12,7 +14,7 @@ import {
   TAXAS_ENTREGA_TABLE,
 } from '@/lib/tables';
 
-type SelectedOption = { id: number; nome?: string; preco?: number; fator_proporcao?: number };
+type SelectedOption = { id: number; nome?: string; preco?: number };
 type SelectedGroup = { grupoId: number; grupoNome?: string; items: SelectedOption[] };
 type InputItem = {
   id: number | string;
@@ -26,6 +28,13 @@ type InputItem = {
   observacao?: string;
 };
 
+type CanonicalGroup = { grupoId: number; grupoNome: string; items: (SelectedOption & { fator_proporcao: number })[] };
+export type CanonicalCheckoutItem = {
+  id: number; nome: string; preco: number; quantidade: number; tamanho: string;
+  isComposite: boolean; sabores: string[]; saboresIds: number[]; complementos: CanonicalGroup[];
+  receitaComplementos: ComplementoPedido[]; observacao: string;
+};
+
 const asNumber = (value: unknown, fallback = 0) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -35,7 +44,10 @@ const isAvailable = (row: any) =>
   row?.disponivel !== 'f' && row?.disponivel !== 'false';
 const parseIds = (raw: unknown): number[] => {
   if (Array.isArray(raw)) return raw.map(Number).filter(Number.isFinite);
-  if (typeof raw === 'string') return raw.split(',').map(Number).filter(Number.isFinite);
+  if (typeof raw === 'string') {
+    const parsed = parseJson(raw);
+    return (Array.isArray(parsed) ? parsed : raw.split(',')).map(Number).filter(Number.isFinite);
+  }
   return [];
 };
 const parseJson = (raw: unknown) => {
@@ -52,7 +64,7 @@ export async function calculatePublicOrderPricing(input: {
   pontosUsados?: number;
 }) {
   const empresaId = Number(input.empresaId);
-  const [products, groups, options, links, metadata, coupons, loyaltyConfig, points] = await Promise.all([
+  const [products, groups, options, links, metadata, loyaltyConfig, points, baseItems] = await Promise.all([
     pg.listAll(PRODUTOS_TABLE, { where: { empresa_id: empresaId } }),
     pg.listAll(GRUPOS_COMPLEMENTOS_TABLE, { where: { empresa_id: empresaId } }).catch(() => []),
     pg.listAll(COMPLEMENTOS_TABLE, { where: { empresa_id: empresaId } }).catch(() => []),
@@ -61,13 +73,15 @@ export async function calculatePublicOrderPricing(input: {
       `SELECT * FROM "${PRODUTOS_METADADOS_TABLE}" WHERE produto_id::text IN (SELECT id::text FROM "${PRODUTOS_TABLE}" WHERE empresa_id = $1)`,
       [empresaId]
     ).catch(() => []),
-    pg.list(CUPONS_TABLE, { where: { empresa_id: empresaId, ativo: true }, limit: 1000 }).catch(() => ({ list: [] })),
     pg.findOne(LOYALTY_CONFIG_TABLE, { where: { empresa_id: empresaId } }).catch(() => null),
     Number(input.pontosUsados || 0) > 0
       ? pg.findOne(LOYALTY_POINTS_TABLE, {
           where: { cliente_telefone: String(input.telefone).replace(/\D/g, ''), empresa_id: empresaId },
         })
       : Promise.resolve(null),
+    input.itens.some(item => Array.isArray(item.sabores) && item.sabores.length > 0)
+      ? pg.listAll(ITENS_BASE_TABLE, { where: { empresa_id: empresaId } }).catch(() => [])
+      : Promise.resolve([]),
   ]);
 
   const productById = new Map<number, any>((products || []).map((p: any) => [Number(p.id), p]));
@@ -82,7 +96,8 @@ export async function calculatePublicOrderPricing(input: {
     linkedGroups.set(productId, list);
   }
 
-  const canonicalItems: any[] = [];
+  const baseItemIds = new Set((baseItems || []).map(row => Number(row.id)));
+  const canonicalItems: CanonicalCheckoutItem[] = [];
   let subtotal = 0;
 
   for (const item of input.itens || []) {
@@ -106,6 +121,8 @@ export async function calculatePublicOrderPricing(input: {
     let price = asNumber(product.preco);
     let productName = String(product.nome || 'Produto');
     let flavorNames: string[] = [];
+    let flavorIds: number[] = [];
+    const recipeOptions: ComplementoPedido[] = [];
 
     if (isComposite) {
       const rawFlavors = Array.isArray(item.sabores) ? item.sabores.map(Number) : [];
@@ -121,6 +138,18 @@ export async function calculatePublicOrderPricing(input: {
         }
         price = Math.max(...selected.map((f: any) => asNumber(f.preco)));
         flavorNames = selected.map((f: any) => String(f.nome || ''));
+        flavorIds = rawFlavors;
+        const fractional = product.cobrar_mais_caro === true || ['media', 'maior_valor'].includes(product.tipo_calculo);
+        selected.forEach((flavor: any) => {
+          const id = Number(flavor.id);
+          // O ID do sabor no catálogo pode não corresponder a um item-base com ficha própria.
+          if (!baseItemIds.has(id)) return;
+          const configured = Number(flavor.fator_proporcao);
+          recipeOptions.push({
+            id, nome: String(flavor.nome || ''), receita_tipo: 'item_base',
+            fator_proporcao: configured > 0 && configured <= 1 ? configured : fractional ? 1 / selected.length : 1,
+          });
+        });
       }
       productName = flavorNames.length
         ? `${productName} (${flavorNames.join(' / ')})`
@@ -136,9 +165,12 @@ export async function calculatePublicOrderPricing(input: {
       productName += ` (${String(selectedSize.nome)})`;
     }
 
-    const canonicalGroups: any[] = [];
+    const canonicalGroups: CanonicalGroup[] = [];
+    const seenGroups = new Set<number>();
     for (const selectedGroup of item.complementos || []) {
       const groupId = Number(selectedGroup.grupoId);
+      if (seenGroups.has(groupId)) throw new Error('Há grupos de adicionais duplicados no pedido.');
+      seenGroups.add(groupId);
       if (!allowedGroupIds.has(groupId)) throw new Error('Um adicional não pertence mais a este produto.');
       const group = groupById.get(groupId);
       if (!group) throw new Error('Um grupo de adicionais não está mais disponível.');
@@ -153,6 +185,15 @@ export async function calculatePublicOrderPricing(input: {
         throw new Error('Há adicionais duplicados no pedido.');
       }
       if (!selectedOptions.length) continue;
+      const slots = Number(group.total_slots || group.maximo || 1);
+      const fractional = !isComposite && Number.isSafeInteger(slots) && slots > 1
+        && (group.cobrar_mais_caro === true || ['maior_valor', 'media'].includes(group.tipo_calculo));
+      const max = Number(group.maximo);
+      if ((fractional && selectedOptions.length > slots) ||
+          (Number.isSafeInteger(max) && max > 0 && selectedOptions.length > max)) {
+        throw new Error('Confira o limite de adicionais selecionados.');
+      }
+      const factor = fractional ? 1 / slots : 1;
 
       const prices = selectedOptions.map((o: any) => asNumber(o.preco));
       if (isComposite) {
@@ -167,19 +208,11 @@ export async function calculatePublicOrderPricing(input: {
         price += prices.reduce((sum: number, p: number) => sum + p, 0);
       }
 
-      canonicalGroups.push({
-        grupoId: groupId,
-        grupoNome: String(group.nome || ''),
-        items: selectedOptions.map((option: any) => ({
-          id: Number(option.id),
-          nome: String(option.nome || ''),
-          preco: asNumber(option.preco),
-          fator_proporcao: asNumber(
-            (selectedGroup.items || []).find(selected => Number(selected.id) === Number(option.id))?.fator_proporcao,
-            1
-          ),
-        })),
-      });
+      const items = selectedOptions.map((option: any) => ({
+        id: Number(option.id), nome: String(option.nome || ''), preco: asNumber(option.preco), fator_proporcao: factor,
+      }));
+      canonicalGroups.push({ grupoId: groupId, grupoNome: String(group.nome || ''), items });
+      recipeOptions.push(...items.map(option => ({ ...option, grupo_id: groupId, receita_tipo: 'complemento' as const })));
     }
 
     price = roundMoney(price);
@@ -197,34 +230,18 @@ export async function calculatePublicOrderPricing(input: {
       tamanho: item.tamanho || '',
       isComposite,
       sabores: flavorNames,
+      saboresIds: flavorIds,
       complementos: canonicalGroups,
+      receitaComplementos: recipeOptions,
       observacao: String(item.observacao || ''),
     });
   }
   subtotal = roundMoney(subtotal);
 
-  let couponDiscount = 0;
-  let couponId: number | string | undefined;
-  let couponCode: string | undefined;
-  if (input.cupomCodigo?.trim()) {
-    const coupon = (coupons.list || []).find((c: any) =>
-      String(c.codigo || '').toUpperCase() === input.cupomCodigo!.trim().toUpperCase()
-    ) as any;
-    if (!coupon) throw new Error('O cupom não está mais válido. Confira o código e tente novamente.');
-    const now = new Date();
-    const start = coupon.data_inicio ? new Date(`${String(coupon.data_inicio).slice(0, 10)}T00:00:00`) : null;
-    const end = coupon.data_fim ? new Date(`${String(coupon.data_fim).slice(0, 10)}T23:59:59`) : null;
-    if (coupon.limite_uso && Number(coupon.usos_atuais || 0) >= Number(coupon.limite_uso)) throw new Error('O limite de uso deste cupom foi atingido.');
-    if (start && now < start) throw new Error('Este cupom ainda não está válido.');
-    if (end && now > end) throw new Error('Este cupom expirou.');
-    if (Number(coupon.valor_minimo_pedido || 0) > subtotal) throw new Error('O pedido não atinge o valor mínimo do cupom.');
-    const rawDiscount = coupon.tipo === 'percentual'
-      ? subtotal * (asNumber(coupon.valor) / 100)
-      : asNumber(coupon.valor);
-    couponDiscount = roundMoney(Math.max(0, Math.min(rawDiscount, subtotal - 1)));
-    couponId = coupon.id;
-    couponCode = String(coupon.codigo);
-  }
+  const coupon = input.cupomCodigo?.trim()
+    ? await getCouponForSubtotal(empresaId, input.cupomCodigo, subtotal)
+    : null;
+  const couponDiscount = coupon?.desconto ?? 0;
 
   const requestedPoints = Math.floor(Number(input.pontosUsados || 0));
   let pointsUsed = 0;
@@ -253,8 +270,8 @@ export async function calculatePublicOrderPricing(input: {
     itens: canonicalItems,
     subtotal,
     couponDiscount,
-    couponId,
-    couponCode,
+    couponId: coupon?.id,
+    couponCode: coupon?.codigo,
     pointsUsed,
     pointsDiscount,
     pointsEarned: loyaltyConfig && (loyaltyConfig as any).ativo === true

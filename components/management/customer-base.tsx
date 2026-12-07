@@ -19,19 +19,30 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
-import { getCustomers, getCustomerHistory } from '@/app/actions/customers';
+import { getCustomers, getCustomerHistory, type CustomerWithStats } from '@/app/actions/customers';
 import { toggleBotStatus } from '@/app/actions/bot';
 import Image from 'next/image';
 import OrderDetailsModal from '@/components/modals/order-details-modal';
+import OrderCreatorModal from '@/components/modals/order-creator-modal';
 import { Bot, User as UserIcon, RefreshCcw } from 'lucide-react';
+
+type CustomerProfile = CustomerWithStats & { image?: string };
+
+function PurchaseDate({ day, empty = 'Sem data registrada' }: { day: string | null | undefined; empty?: string }) {
+  if (!day) return <span>{empty}</span>;
+  const [year, month, date] = day.split('-');
+  return <time dateTime={day} title="Data do pedido no horário de Brasília">{date}/{month}/{year}</time>;
+}
 
 export default function CustomerBase() {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<string | null>(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isDetailsOpen, setIsDetailsOpen] = useState(false);
+  const [isOrderCreatorOpen, setIsOrderCreatorOpen] = useState(false);
+  const [orderCustomer, setOrderCustomer] = useState<{ id: number; nome: string; telefone: string } | null>(null);
   const [selectedOrderDetails, setSelectedOrderDetails] = useState<any>(null);
-  const [selectedCustomer, setSelectedCustomer] = useState<any>(null);
+  const [selectedCustomer, setSelectedCustomer] = useState<CustomerProfile | null>(null);
   const [customers, setCustomers] = useState<any[]>([]);
   const [toast, setToast] = useState<any>(null); // Quick fix for toast requirement if not already globally available or used as hook
 
@@ -101,7 +112,7 @@ export default function CustomerBase() {
     }
   };
 
-  const openHistory = async (customer: any) => {
+  const openHistory = async (customer: CustomerProfile) => {
     setSelectedCustomer(customer);
     setIsHistoryOpen(true);
     setHistoryLoading(true);
@@ -124,27 +135,48 @@ export default function CustomerBase() {
   };
 
   const handleCreateNewOrder = () => {
-    alert('Funcionalidade de Criar Novo Pedido será integrada com o PDV em breve!');
+    if (!selectedCustomer) return;
+    const { id, nome, telefone } = selectedCustomer;
+    setOrderCustomer({ id, nome, telefone });
+    setIsOrderCreatorOpen(true);
   };
 
-  const handleToggleBotStatus = async () => {
-    if (!selectedCustomer || updatingBotStatus) return;
+  const refreshAfterNewOrder = () => {
+    if (!selectedCustomer) return;
+    const customerId = selectedCustomer.id;
+    void openHistory(selectedCustomer);
+    void getCustomers().then(data => {
+      setCustomers(data);
+      setSelectedCustomer(current =>
+        current?.id === customerId ? data.find(customer => customer.id === customerId) ?? current : current,
+      );
+    }).catch(error => console.error('Erro ao atualizar a ficha depois do pedido:', error));
+  };
 
-    const newStatus = !(selectedCustomer.modo_robo !== false);
+  const savedBotMode = selectedCustomer?.modo_robo;
+  const isRobot = savedBotMode === true;
+  const isHuman = savedBotMode === false;
+  const handleToggleBotStatus = async () => {
+    if (!selectedCustomer || savedBotMode === undefined || updatingBotStatus) return;
+
+    const customerId = selectedCustomer.id;
     setUpdatingBotStatus(true);
     try {
-      const result = await toggleBotStatus(selectedCustomer.telefone, newStatus);
+      const result = await toggleBotStatus(customerId, isHuman);
       if (result.success) {
-        setSelectedCustomer({ ...selectedCustomer, modo_robo: newStatus });
-        setCustomers((current) => current.map((customer) =>
-          customer.id === selectedCustomer.id ? { ...customer, modo_robo: newStatus } : customer,
+        const { botActive } = result;
+        setSelectedCustomer(current =>
+          current?.id === customerId ? { ...current, modo_robo: botActive } : current,
+        );
+        setCustomers(current => current.map(customer =>
+          customer.id === customerId ? { ...customer, modo_robo: botActive } : customer,
         ));
-        toast?.success(newStatus ? 'Bot reativado!' : 'Atendimento humano ativado.');
+        toast?.success('Modo de atendimento salvo.');
       } else {
-        toast?.error('Erro ao alterar status.');
+        toast?.error('Não foi possível salvar o modo de atendimento.');
       }
     } catch {
-      toast?.error('Erro ao alterar status.');
+      toast?.error('Não foi possível salvar o modo de atendimento.');
     } finally {
       setUpdatingBotStatus(false);
     }
@@ -218,7 +250,7 @@ export default function CustomerBase() {
                 <th className="px-6 py-4 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest dark:text-slate-500">Rank</th>
                 <th className="px-6 py-4 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest dark:text-slate-500">Cliente</th>
                 <th className="px-6 py-4 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest dark:text-slate-500">Estatísticas</th>
-                <th className="px-6 py-4 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest dark:text-slate-500">Última Compra</th>
+                <th className="px-6 py-4 text-left text-[10px] font-black text-slate-400 uppercase tracking-widest dark:text-slate-500">Última compra concluída</th>
                 <th className="px-6 py-4 text-right text-[10px] font-black text-slate-400 uppercase tracking-widest dark:text-slate-500">Ações</th>
               </tr>
             </thead>
@@ -306,13 +338,14 @@ export default function CustomerBase() {
                     </td>
                     <td className="px-6 py-4">
                       <p className="text-xs font-bold text-slate-600 dark:text-slate-400">
-                        {customer.ultima_compra ? new Date(customer.ultima_compra).toLocaleDateString('pt-BR') : 'Sem registros'}
+                        <PurchaseDate day={customer.ultima_compra} />
                       </p>
                     </td>
                     <td className="px-6 py-4">
                       <div className="flex items-center justify-end gap-2">
                         <button
                           onClick={() => openHistory(customer)}
+                          aria-label={`Abrir histórico de ${customer.nome}`}
                           className="p-2.5 bg-white dark:bg-zinc-800 border-2 border-slate-200 dark:border-zinc-700 rounded-xl text-slate-500 dark:text-slate-400 hover:text-primary dark:hover:text-primary hover:border-primary/30 dark:hover:border-primary/30 hover:bg-primary/5 transition-all"
                         >
                           <History className="size-4" />
@@ -337,7 +370,7 @@ export default function CustomerBase() {
 
       {/* History Side Sheet */}
       <AnimatePresence>
-        {isHistoryOpen && (
+        {isHistoryOpen && !isOrderCreatorOpen && (
           <div className="fixed inset-0 z-[100] flex justify-end">
             <motion.div
               initial={{ opacity: 0 }}
@@ -367,7 +400,7 @@ export default function CustomerBase() {
                     <p className="text-xs text-slate-500 font-medium dark:text-slate-400">{selectedCustomer?.telefone}</p>
                   </div>
                 </div>
-                <button onClick={() => setIsHistoryOpen(false)} className="p-2.5 hover:bg-slate-200 dark:hover:bg-zinc-800 rounded-xl transition-colors">
+                <button onClick={() => setIsHistoryOpen(false)} aria-label="Fechar ficha do cliente" className="p-2.5 hover:bg-slate-200 dark:hover:bg-zinc-800 rounded-xl transition-colors">
                   <X className="size-5 text-slate-500 dark:text-slate-400" />
                 </button>
               </div>
@@ -384,42 +417,54 @@ export default function CustomerBase() {
                   </div>
                 </div>
 
+                <div className="p-5 rounded-2xl border-2 border-slate-100 dark:border-zinc-800/60">
+                  <p className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <Calendar className="size-4" aria-hidden="true" /> Última compra concluída
+                  </p>
+                  <p className="mt-1 text-sm font-bold text-slate-900 dark:text-white">
+                    <PurchaseDate day={selectedCustomer?.ultima_compra} />
+                  </p>
+                </div>
+
                 {/* Bot Status Control */}
                 <div className="p-5 bg-white dark:bg-zinc-900 rounded-2xl border-2 border-slate-100 dark:border-zinc-800/60 shadow-sm space-y-4">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
                       <div className={cn(
                         "size-10 rounded-xl flex items-center justify-center",
-                        (selectedCustomer?.modo_robo !== false) ? "bg-primary/10 text-primary" : "bg-amber-100 text-amber-600 dark:bg-amber-900/50 dark:text-amber-400"
+                        isRobot ? "bg-primary/10 text-primary" : "bg-amber-100 text-amber-600 dark:bg-amber-900/50 dark:text-amber-400"
                       )}>
-                        {(selectedCustomer?.modo_robo !== false) ? <Bot className="size-5" /> : <UserIcon className="size-5" />}
+                        {isRobot ? <Bot className="size-5" /> : <UserIcon className="size-5" />}
                       </div>
                       <div>
                         <p className="text-sm font-bold text-slate-900 dark:text-white">Modo de Atendimento</p>
-                        <p className="text-[10px] text-slate-500 font-medium dark:text-slate-400">
-                          {(selectedCustomer?.modo_robo !== false) ? 'O Robô está atendendo' : 'Atendimento Humano Ativo'}
+                        <p role="status" className="text-[10px] text-slate-500 font-medium dark:text-slate-400">
+                          {isRobot ? 'Robô selecionado' : isHuman ? 'Atendimento humano selecionado'
+                            : savedBotMode === null ? 'Modo não definido' : 'Modo indisponível'}
                         </p>
                       </div>
                     </div>
-                    <button
-                      onClick={handleToggleBotStatus}
-                      disabled={updatingBotStatus}
-                      aria-busy={updatingBotStatus}
-                      className={cn(
-                        "px-4 py-2.5 rounded-xl text-xs font-black uppercase transition-all shadow-sm flex items-center gap-2",
-                        (selectedCustomer?.modo_robo !== false)
-                          ? "bg-amber-500 text-white hover:bg-amber-600"
-                          : "bg-primary text-white hover:bg-primary/90"
-                      )}
-                    >
-                      {updatingBotStatus ? (
-                        <><MorphingInfinity className="size-3" aria-hidden="true" /> Atualizando...</>
-                      ) : (selectedCustomer?.modo_robo !== false) ? (
-                        <><RefreshCcw className="size-3" aria-hidden="true" /> Pausar IA</>
-                      ) : (
-                        <><Bot className="size-3" aria-hidden="true" /> Ativar IA</>
-                      )}
-                    </button>
+                    {savedBotMode !== undefined && (
+                      <button
+                        onClick={handleToggleBotStatus}
+                        disabled={updatingBotStatus}
+                        aria-busy={updatingBotStatus}
+                        className={cn(
+                          "px-4 py-2.5 rounded-xl text-xs font-black uppercase transition-all shadow-sm flex items-center gap-2",
+                          isRobot
+                            ? "bg-amber-500 text-white hover:bg-amber-600"
+                            : "bg-primary text-white hover:bg-primary/90"
+                        )}
+                      >
+                        {updatingBotStatus ? (
+                          <><MorphingInfinity className="size-3" aria-hidden="true" /> Atualizando...</>
+                        ) : isHuman ? (
+                          <><Bot className="size-3" aria-hidden="true" /> Selecionar robô</>
+                        ) : (
+                          <><RefreshCcw className="size-3" aria-hidden="true" /> Selecionar atendimento humano</>
+                        )}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -458,7 +503,7 @@ export default function CustomerBase() {
                                 <div className="flex items-center gap-2 mt-0.5">
                                   <Calendar className="size-3 text-slate-400 dark:text-slate-500" />
                                   <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
-                                    {order.criado_em ? new Date(order.criado_em).toLocaleDateString('pt-BR') : '—'}
+                                    <PurchaseDate day={order.data_pedido} empty="—" />
                                   </span>
                                 </div>
                               </div>
@@ -486,6 +531,7 @@ export default function CustomerBase() {
 
               <div className="p-6 border-t border-slate-100 shrink-0 dark:border-zinc-800/60">
                 <button
+                  type="button"
                   onClick={handleCreateNewOrder}
                   className="w-full py-3 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 transition-all flex items-center justify-center gap-2 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-200"
                 >
@@ -497,6 +543,16 @@ export default function CustomerBase() {
           </div>
         )}
       </AnimatePresence>
+
+      {orderCustomer && (
+        <OrderCreatorModal
+          key={orderCustomer.id}
+          isOpen={isOrderCreatorOpen}
+          initialCustomer={orderCustomer}
+          onClose={() => setIsOrderCreatorOpen(false)}
+          onSuccess={refreshAfterNewOrder}
+        />
+      )}
 
       <OrderDetailsModal
         isOpen={isDetailsOpen}

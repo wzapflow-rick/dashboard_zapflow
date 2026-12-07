@@ -7,6 +7,7 @@ import { ProductSchema, CategorySchema } from '@/lib/validations';
 import { logAction } from '@/lib/audit';
 import { v2 as cloudinary } from 'cloudinary';
 import { pg } from '@/lib/postgres';
+import { deleteEmptyCategory } from '@/lib/category-removal';
 import { PRODUTOS_TABLE, CATEGORIAS_TABLE, PRODUTOS_METADADOS_TABLE } from '@/lib/tables';
 
 // Configurar Cloudinary
@@ -232,15 +233,11 @@ export async function deleteCategory(id: number | string) {
   try {
     const user = await requireAdmin();
 
-    const category = await pg.findById(CATEGORIAS_TABLE, id) as any;
-    if (!category || Number(category.empresa_id) !== Number(user.empresaId)) {
-      throw new Error('Acesso negado: Categoria não pertence a esta empresa');
-    }
-
-    await pg.delete(CATEGORIAS_TABLE, id);
+    const result = await deleteEmptyCategory(user.empresaId, id);
+    if (!result.success) return result;
     revalidatePath('/dashboard/categories');
     revalidatePath('/dashboard/menu');
-    return { success: true };
+    return { success: true as const };
   } catch (error: any) {
     console.error('Delete Category Error:', error);
     throw new Error(error.message || 'Failed to delete category');

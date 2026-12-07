@@ -187,6 +187,7 @@ export default async function PublicMenuPage({
             pagamentoIntegrado={pagamentoIntegrado}
             aceitaDelivery={aceitaDelivery}
             aceitaDinheiro={aceitaDinheiro}
+            aceitaCupom={data.aceitaCupom === true}
             lojaAberta={lojaAberta}
             proximaAberturaIso={proximaAbertura?.iso ?? null}
             proximaAberturaLabel={proximaAbertura?.label ?? null}

@@ -10,7 +10,7 @@ import { cn } from '@/lib/utils';
 import { updateOnboarding } from '@/app/actions/auth';
 import { saveHorariosFuncionamento } from '@/app/actions/horarios';
 import { getOnboardingCompany, updateCompany } from '@/app/actions/company';
-import { upsertCategory, upsertProduct } from '@/app/actions/products';
+import { getOnboardingFirstProduct, saveOnboardingFirstProduct } from '@/app/actions/onboarding-product';
 
 type DaySchedule = { id: number; label: string; open: boolean; start: string; end: string };
 
@@ -52,6 +52,7 @@ function OnboardingContent() {
   const [companyName, setCompanyName] = useState('');
   const [niche, setNiche] = useState('');
   const [plan, setPlan] = useState('start');
+  const [hasSavedProduct, setHasSavedProduct] = useState(false);
   const [firstProduct, setFirstProduct] = useState('');
   const [firstPrice, setFirstPrice] = useState('');
   const [firstDescription, setFirstDescription] = useState('');
@@ -63,14 +64,23 @@ function OnboardingContent() {
     let active = true;
     async function loadCompany() {
       try {
-        const company = await getOnboardingCompany();
+        const [company, draft] = await Promise.all([
+          getOnboardingCompany(),
+          getOnboardingFirstProduct().catch(() => null),
+        ]);
         if (!active) return;
         if (!company?.id) { window.location.href = '/login?from=/onboarding'; return; }
         setCompanyName(nameFromQuery || String(company.nome_fantasia || ''));
         setNiche(String(company.nincho || ''));
         setPlan(String(company.planos || 'start'));
         const existing = niches.find((item) => item.id === String(company.nincho || ''));
-        if (existing) setCategoryName(existing.category);
+        if (draft) {
+          setFirstProduct(draft.nome);
+          setFirstPrice(draft.preco);
+          setFirstDescription(draft.descricao);
+          setHasSavedProduct(true);
+        }
+        setCategoryName(draft?.categoria || existing?.category || 'Mais pedidos');
       } catch (error) {
         console.error('Erro ao carregar a empresa para configuração:', error);
         window.location.href = '/login?from=/onboarding';
@@ -108,13 +118,12 @@ function OnboardingContent() {
     const price = Number(firstPrice.replace(',', '.'));
     if (name.length < 2) throw new Error('Digite o nome do primeiro produto.');
     if (!firstPrice || !Number.isFinite(price) || price < 0) throw new Error('Informe um preço válido para o produto.');
-    const category = await upsertCategory({ nome: categoryName.trim() || 'Mais pedidos', ordem: 0 });
-    const categoryId = Number(category?.id);
-    if (!Number.isFinite(categoryId) || categoryId <= 0) throw new Error('Não consegui criar a categoria. Tente novamente ou adicione o produto depois.');
-    await upsertProduct({
-      nome: name, preco: price, descricao: firstDescription.trim(), categoria_id: categoryId,
-      imagem: '', imagem_url: '', disponivel: true,
+    const result = await saveOnboardingFirstProduct({
+      nome: name, preco: price, descricao: firstDescription.trim(), categoria: categoryName.trim() || 'Mais pedidos',
     });
+    if (!result.success) throw new Error(result.message);
+    setHasSavedProduct(true);
+    return result.created;
   }
   async function saveHours(closedAll = false, storeName?: string) {
     const schedule = hours.map((day) => ({
@@ -148,7 +157,11 @@ function OnboardingContent() {
   }
   async function handleProductContinue() {
     setSaving(true);
-    try { await saveFirstProduct(); toast.success('Primeiro produto adicionado ao seu cardápio!'); setStep(3); }
+    try {
+      const created = await saveFirstProduct();
+      toast.success(created ? 'Primeiro produto adicionado ao seu cardápio!' : 'Primeiro produto atualizado.');
+      setStep(3);
+    }
     catch (error) { toast.error(error instanceof Error ? error.message : 'Não consegui salvar o produto.'); }
     finally { setSaving(false); }
   }
@@ -199,7 +212,7 @@ function OnboardingContent() {
                 <div className="mb-7"><div className="mb-4 flex size-11 items-center justify-center rounded-2xl bg-white/5" style={{ color: persona.accent }}><Store className="size-5" /></div><p className="mb-2 text-xs font-bold uppercase tracking-[.18em]" style={{ color: persona.accent }}>Etapa 1 · Sua loja</p><h1 className="text-2xl font-black tracking-tight sm:text-3xl">Como vamos chamar sua loja?</h1><p className="mt-2 max-w-lg text-sm leading-relaxed text-slate-400">Esse nome aparece no seu cardápio. Você poderá mudar depois.</p></div>
                 <label className="mb-6 block"><span className="mb-2 block text-xs font-bold uppercase tracking-wider text-slate-400">Nome da loja</span><input value={companyName} onChange={(event) => setCompanyName(event.target.value)} disabled={companyLoading} placeholder="Ex.: Cantinho da Pizza" maxLength={80} className="w-full rounded-2xl border border-white/10 bg-black/25 px-4 py-4 text-base font-semibold text-white outline-none transition placeholder:text-slate-600 focus:border-lime-300/60 focus:ring-4 focus:ring-lime-300/10" /><span className="mt-2 block text-xs text-slate-500">Se esse nome não for o da sua loja, é só trocar aqui.</span></label>
                 <div className="mb-7"><span className="mb-3 block text-xs font-bold uppercase tracking-wider text-slate-400">O que você vende?</span><div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  {niches.map((item) => { const Icon = item.icon; const selected = niche === item.id; return <button key={item.id} type="button" disabled={companyLoading} onClick={() => { setNiche(item.id); setCategoryName(item.category); }} className={cn('flex min-h-20 flex-col items-start justify-center gap-2 rounded-2xl border p-3 text-left transition hover:-translate-y-0.5', selected ? 'bg-white/[.07]' : 'border-white/10 bg-white/[.02] hover:border-white/20')} style={selected ? { borderColor: persona.accent, boxShadow: '0 0 0 3px ' + persona.glow } : undefined}><Icon className="size-4" style={{ color: selected ? persona.accent : '#94A3B8' }} /><span className={cn('text-xs font-semibold', selected ? 'text-white' : 'text-slate-300')}>{item.label}</span></button>; })}
+                  {niches.map((item) => { const Icon = item.icon; const selected = niche === item.id; return <button key={item.id} type="button" disabled={companyLoading} onClick={() => { setNiche(item.id); if (!hasSavedProduct) setCategoryName(item.category); }} className={cn('flex min-h-20 flex-col items-start justify-center gap-2 rounded-2xl border p-3 text-left transition hover:-translate-y-0.5', selected ? 'bg-white/[.07]' : 'border-white/10 bg-white/[.02] hover:border-white/20')} style={selected ? { borderColor: persona.accent, boxShadow: '0 0 0 3px ' + persona.glow } : undefined}><Icon className="size-4" style={{ color: selected ? persona.accent : '#94A3B8' }} /><span className={cn('text-xs font-semibold', selected ? 'text-white' : 'text-slate-300')}>{item.label}</span></button>; })}
                 </div></div>
                 <div className="mt-auto flex flex-col gap-3 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between"><span className="text-xs text-slate-500">Leva menos de 2 minutos</span><button type="button" onClick={handleStoreContinue} disabled={companyLoading || saving || !companyName.trim()} className="inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3.5 text-sm font-black text-[#10200F] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45" style={{ background: persona.accent }}>{companyLoading ? 'Carregando loja…' : saving ? 'Salvando…' : 'Continuar'} <ArrowRight className="size-4" /></button></div>
               </motion.div>}
@@ -214,7 +227,7 @@ function OnboardingContent() {
                   <label className="block"><span className="mb-2 block text-xs font-bold uppercase tracking-wider text-slate-400">Descrição <span className="font-normal normal-case tracking-normal text-slate-600">· opcional</span></span><textarea value={firstDescription} onChange={(event) => setFirstDescription(event.target.value)} placeholder="Conte em poucas palavras o que torna esse produto especial." rows={3} maxLength={240} className="w-full resize-none rounded-2xl border border-white/10 bg-black/25 px-4 py-3.5 text-sm outline-none transition placeholder:text-slate-600 focus:border-lime-300/60 focus:ring-4 focus:ring-lime-300/10" /></label>
                   <div className="flex items-start gap-2 rounded-xl bg-lime-300/[.06] p-3 text-xs leading-relaxed text-slate-400"><Sparkles className="mt-0.5 size-4 shrink-0" style={{ color: persona.accent }} /><span>Uma foto bonita ajuda a vender. Você pode colocar a imagem quando terminar este começo rápido.</span></div>
                 </div>
-                <div className="mt-auto flex flex-col-reverse gap-3 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between"><button type="button" onClick={() => setStep(1)} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-slate-400 transition hover:bg-white/5 hover:text-white"><ArrowLeft className="size-4" /> Voltar</button><div className="flex flex-col-reverse gap-2 sm:flex-row"><button type="button" onClick={() => setStep(3)} className="rounded-xl px-4 py-3 text-xs font-semibold text-slate-400 transition hover:bg-white/5 hover:text-white">Adicionar depois</button><button type="button" onClick={handleProductContinue} disabled={saving || firstProduct.trim().length < 2 || !firstPrice} className="inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3.5 text-sm font-black text-[#10200F] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45" style={{ background: persona.accent }}>{saving ? 'Salvando…' : 'Adicionar produto'} <ArrowRight className="size-4" /></button></div></div>
+                <div className="mt-auto flex flex-col-reverse gap-3 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between"><button type="button" onClick={() => setStep(1)} disabled={saving} className="inline-flex items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-slate-400 transition hover:bg-white/5 hover:text-white disabled:opacity-50"><ArrowLeft className="size-4" /> Voltar</button><div className="flex flex-col-reverse gap-2 sm:flex-row"><button type="button" onClick={() => setStep(3)} disabled={saving} className="rounded-xl px-4 py-3 text-xs font-semibold text-slate-400 transition hover:bg-white/5 hover:text-white disabled:opacity-50">Adicionar depois</button><button type="button" onClick={handleProductContinue} disabled={saving || firstProduct.trim().length < 2 || !firstPrice} className="inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3.5 text-sm font-black text-[#10200F] transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45" style={{ background: persona.accent }}>{saving ? 'Salvando…' : hasSavedProduct ? 'Salvar produto' : 'Adicionar produto'} <ArrowRight className="size-4" /></button></div></div>
               </motion.div>}
               {step === 3 && <motion.div key="hours" initial={{ opacity: 0, x: 16 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -12 }} className="flex h-full flex-col">
                 <div className="mb-6"><div className="mb-4 flex size-11 items-center justify-center rounded-2xl bg-white/5" style={{ color: persona.accent }}><Clock3 className="size-5" /></div><p className="mb-2 text-xs font-bold uppercase tracking-[.18em]" style={{ color: persona.accent }}>Etapa 3 · Horários</p><h1 className="text-2xl font-black tracking-tight sm:text-3xl">Quando sua loja atende?</h1><p className="mt-2 text-sm leading-relaxed text-slate-400">Marque os dias e ajuste os horários. Você pode editar tudo depois.</p></div>
@@ -233,7 +246,7 @@ function OnboardingContent() {
               {step === 4 && <motion.div key="done" initial={{ opacity: 0, scale: .98 }} animate={{ opacity: 1, scale: 1 }} className="flex h-full flex-col justify-center">
                 <div className="mb-6 flex size-14 items-center justify-center rounded-2xl text-[#10200F]" style={{ background: persona.accent }}><Check className="size-7" strokeWidth={3} /></div>
                 <p className="mb-2 text-xs font-bold uppercase tracking-[.18em]" style={{ color: persona.accent }}>Seu começo está pronto</p><h1 className="max-w-xl text-3xl font-black tracking-tight sm:text-4xl">Mandou bem, {companyName.trim().split(/\s+/)[0] || 'empreendedor'}!</h1><p className="mt-3 max-w-xl text-sm leading-relaxed text-slate-400">O próximo passo está no seu painel. Você pode completar o cardápio, conectar o WhatsApp e ativar pagamentos quando quiser.</p>
-                <div className="my-7 grid gap-3 sm:grid-cols-3">{[{ label: 'Loja', done: true }, { label: 'Primeiro produto', done: !!firstProduct.trim() }, { label: 'Horários', done: hours.some((day) => day.open) }].map((item) => <div key={item.label} className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[.03] p-3"><span className={cn('flex size-6 items-center justify-center rounded-full', item.done ? 'bg-emerald-400/15 text-emerald-300' : 'bg-white/5 text-slate-500')}>{item.done ? <Check className="size-3.5" /> : <span className="size-1.5 rounded-full bg-current" />}</span><span className="text-xs font-semibold text-slate-200">{item.label}</span></div>)}</div>
+                <div className="my-7 grid gap-3 sm:grid-cols-3">{[{ label: 'Loja', done: true }, { label: 'Primeiro produto', done: hasSavedProduct }, { label: 'Horários', done: hours.some((day) => day.open) }].map((item) => <div key={item.label} className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[.03] p-3"><span className={cn('flex size-6 items-center justify-center rounded-full', item.done ? 'bg-emerald-400/15 text-emerald-300' : 'bg-white/5 text-slate-500')}>{item.done ? <Check className="size-3.5" /> : <span className="size-1.5 rounded-full bg-current" />}</span><span className="text-xs font-semibold text-slate-200">{item.label}</span></div>)}</div>
                 <div className="mt-2 flex flex-col gap-3 sm:flex-row"><button type="button" onClick={() => router.push('/dashboard')} className="inline-flex items-center justify-center gap-2 rounded-xl px-5 py-3.5 text-sm font-black text-[#10200F] transition hover:brightness-110" style={{ background: persona.accent }}>Ir para meu painel <ArrowRight className="size-4" /></button><button type="button" onClick={() => router.push('/dashboard/menu')} className="rounded-xl border border-white/10 px-5 py-3.5 text-sm font-semibold text-slate-300 transition hover:bg-white/5 hover:text-white">Completar meu cardápio</button></div>
               </motion.div>}
             </AnimatePresence>

@@ -2,6 +2,7 @@
 
 import { requireAdminSession } from '@/lib/admin-session';
 import { v2 as cloudinary } from 'cloudinary';
+import { isMenuAliasTableMissing, isPublicMenuSlugTaken, isReservedPublicMenuSlug, preservePreviousMenuSlug, PUBLIC_MENU_SLUG_LOCK } from '@/lib/public-menu-company';
 import { CONFIGURACOES_LOJA_TABLE } from '@/lib/tables';
 
 import db from '@/lib/db';
@@ -338,6 +339,7 @@ export async function uploadCompanyBrandAssetForAdmin(empresaId: number, formDat
 
 export async function updateEmpresa(id: number, data: {
   nome_fantasia?: string;
+  slug?: string;
   email?: string;
   telefone?: string;
   ativo?: boolean;
@@ -346,82 +348,150 @@ export async function updateEmpresa(id: number, data: {
   banner?: string | null;
 }) {
   await requireAdminSession();
+  if (!Number.isSafeInteger(id) || id <= 0) return { success: false, error: 'Empresa não encontrada.' };
+
   try {
-    const updates: string[] = [];
-    const params: any[] = [];
-    let paramIndex = 1;
-
-    if (data.nome_fantasia !== undefined) {
-      updates.push(`nome_fantasia = $${paramIndex++}`);
-      params.push(data.nome_fantasia);
-    }
-    if (data.email !== undefined) {
-      updates.push(`email = $${paramIndex++}`);
-      params.push(data.email);
-    }
-    if (data.telefone !== undefined) {
-      updates.push(`telefone_loja = $${paramIndex++}`);
-      params.push(data.telefone);
-    }
-    if (data.ativo !== undefined) {
-      updates.push(`ativo = $${paramIndex++}`);
-      params.push(data.ativo);
-    }
-    if (data.planos !== undefined) {
-      updates.push(`planos = $${paramIndex++}`);
-      params.push(data.planos);
-    }
-
-    if (updates.length > 0) {
-      updates.push('updated_at = NOW()');
-      params.push(id);
-      await db.query(
-        `UPDATE empresas SET ${updates.join(', ')} WHERE id = $${paramIndex}`,
-        params,
-      );
-    }
-
-    if (data.logo !== undefined || data.banner !== undefined) {
-      const existingConfig = await db.query(
-        `SELECT id FROM ${CONFIGURACOES_LOJA_TABLE} WHERE empresa_id = $1 ORDER BY id DESC LIMIT 1`,
-        [id],
-      );
-      const brandFields: string[] = [];
-      const brandValues: any[] = [];
-      if (data.logo !== undefined) {
-        brandFields.push('logo');
-        brandValues.push(data.logo);
-      }
-      if (data.banner !== undefined) {
-        brandFields.push('banner');
-        brandValues.push(data.banner);
-      }
-
-      if (existingConfig.rows[0]?.id) {
-        const assignments = brandFields.map((field, index) => `${field} = $${index + 1}`);
-        brandValues.push(existingConfig.rows[0].id);
-        await db.query(
-          `UPDATE ${CONFIGURACOES_LOJA_TABLE} SET ${assignments.join(', ')} WHERE id = $${brandValues.length}`,
-          brandValues,
+    const client = await db.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      let newSlug: string | undefined;
+      if (data.slug !== undefined) {
+        if (typeof data.slug !== 'string') {
+          await client.query('ROLLBACK');
+          return { success: false, error: 'Informe um endereço de cardápio válido.' };
+        }
+        // Duas edições de endereço não podem passar pela checagem juntas.
+        // Guarda o endereço anterior nesta transação, sem janela de troca.
+        await client.query(PUBLIC_MENU_SLUG_LOCK);
+        const { rows: [current] } = await client.query<{ slug: string | null }>(
+          'SELECT slug FROM empresas WHERE id = $1', [id],
         );
+        if (!current) {
+          await client.query('ROLLBACK');
+          return { success: false, error: 'Empresa não encontrada.' };
+        }
+        const supplied = data.slug.trim();
+        const previous = current.slug?.trim() || '';
+        if (supplied !== previous) {
+          const candidate = supplied.toLowerCase();
+          if (!candidate || candidate.length > 80 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(candidate)
+              || isReservedPublicMenuSlug(candidate)) {
+            await client.query('ROLLBACK');
+            return { success: false, error: 'Use letras sem acentos, números e hífens. O endereço não pode ficar vazio nem ser só números.' };
+          }
+          if (await isPublicMenuSlugTaken(client, id, candidate)) {
+            await client.query('ROLLBACK');
+            return { success: false, error: 'Esse endereço já pertence a outra loja. Escolha outro.' };
+          }
+          if (previous && !await preservePreviousMenuSlug(client, id, previous, candidate)) {
+            await client.query('ROLLBACK');
+            return { success: false, error: 'O endereço anterior está em conflito. A troca não foi feita para proteger os links existentes.' };
+          }
+          newSlug = candidate;
+        }
       } else {
-        const maxIdResult = await db.query(
-          `SELECT COALESCE(MAX(id), 0) + 1 AS max_id FROM ${CONFIGURACOES_LOJA_TABLE}`,
-        );
-        const newId = Number(maxIdResult.rows[0]?.max_id || 1);
-        const columns = ['id', 'empresa_id', ...brandFields];
-        const values = [newId, id, ...brandValues];
-        const placeholders = values.map((_, index) => `$${index + 1}`);
-        await db.query(
-          `INSERT INTO ${CONFIGURACOES_LOJA_TABLE} (${columns.join(', ')}) VALUES (${placeholders.join(', ')})`,
-          values,
-        );
+        const { rowCount } = await client.query('SELECT id FROM empresas WHERE id = $1 FOR NO KEY UPDATE', [id]);
+        if (!rowCount) {
+          await client.query('ROLLBACK');
+          return { success: false, error: 'Empresa não encontrada.' };
+        }
       }
+
+      const updates: string[] = [];
+      const params: any[] = [];
+      let paramIndex = 1;
+
+      if (data.nome_fantasia !== undefined) {
+        updates.push(`nome_fantasia = $${paramIndex++}`);
+        params.push(data.nome_fantasia);
+      }
+      if (newSlug !== undefined) {
+        updates.push(`slug = $${paramIndex++}`);
+        params.push(newSlug);
+      }
+      if (data.email !== undefined) {
+        updates.push(`email = $${paramIndex++}`);
+        params.push(data.email);
+      }
+      if (data.telefone !== undefined) {
+        updates.push(`telefone_loja = $${paramIndex++}`);
+        params.push(data.telefone);
+      }
+      if (data.ativo !== undefined) {
+        updates.push(`ativo = $${paramIndex++}`);
+        params.push(data.ativo);
+      }
+      if (data.planos !== undefined) {
+        updates.push(`planos = $${paramIndex++}`);
+        params.push(data.planos);
+      }
+
+      if (updates.length > 0) {
+        updates.push('updated_at = NOW()');
+        params.push(id);
+        const { rows: [saved] } = await client.query<{ id: number; slug?: string }>(
+          `UPDATE empresas SET ${updates.join(', ')} WHERE id = $${paramIndex}
+           RETURNING id${newSlug === undefined ? '' : ', slug'}`,
+          params,
+        );
+        if (!saved || (newSlug !== undefined && saved.slug !== newSlug)) {
+          await client.query('ROLLBACK');
+          return { success: false, error: 'Não foi possível confirmar a gravação da empresa.' };
+        }
+      }
+
+      if (data.logo !== undefined || data.banner !== undefined) {
+        const existingConfig = await client.query(
+          `SELECT id FROM ${CONFIGURACOES_LOJA_TABLE} WHERE empresa_id = $1 ORDER BY id DESC LIMIT 1`,
+          [id],
+        );
+        const brandFields: string[] = [];
+        const brandValues: any[] = [];
+        if (data.logo !== undefined) {
+          brandFields.push('logo');
+          brandValues.push(data.logo);
+        }
+        if (data.banner !== undefined) {
+          brandFields.push('banner');
+          brandValues.push(data.banner);
+        }
+
+        if (existingConfig.rows[0]?.id) {
+          const assignments = brandFields.map((field, index) => `${field} = $${index + 1}`);
+          brandValues.push(existingConfig.rows[0].id);
+          await client.query(
+            `UPDATE ${CONFIGURACOES_LOJA_TABLE} SET ${assignments.join(', ')} WHERE id = $${brandValues.length}`,
+            brandValues,
+          );
+        } else {
+          const maxIdResult = await client.query(
+            `SELECT COALESCE(MAX(id), 0) + 1 AS max_id FROM ${CONFIGURACOES_LOJA_TABLE}`,
+          );
+          const newId = Number(maxIdResult.rows[0]?.max_id || 1);
+          const columns = ['id', 'empresa_id', ...brandFields];
+          const values = [newId, id, ...brandValues];
+          const placeholders = values.map((_, index) => `$${index + 1}`);
+          await client.query(
+            `INSERT INTO ${CONFIGURACOES_LOJA_TABLE} (${columns.join(', ')}) VALUES (${placeholders.join(', ')})`,
+            values,
+          );
+        }
+      }
+
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
     }
 
     revalidatePath('/admin/empresas');
     return { success: true };
   } catch (error) {
+    if (isMenuAliasTableMissing(error)) {
+      return { success: false, error: 'O histórico de endereços precisa ser instalado antes de trocar o link.' };
+    }
     console.error('Erro ao atualizar empresa:', error);
     return { success: false, error: 'Erro ao atualizar empresa' };
   }

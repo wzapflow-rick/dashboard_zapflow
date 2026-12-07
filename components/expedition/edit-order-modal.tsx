@@ -8,6 +8,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { toast } from 'sonner';
 import { updateOrderItems } from '@/app/actions/orders';
 import { getProducts } from '@/app/actions/products';
+import { priceEditedOrder } from '@/lib/order-edit-pricing';
+import { parsePedidoItens, type PedidoItem, type Id } from '@/lib/types/domain';
 
 interface EditOrderModalProps {
   isOpen: boolean;
@@ -16,8 +18,8 @@ interface EditOrderModalProps {
   onSuccess?: () => void;
 }
 
-interface OrderItem {
-  id: number;
+interface OrderItem extends PedidoItem {
+  id: Id;
   produto: string;
   nome?: string;
   preco: number;
@@ -39,49 +41,23 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
   // Carregar itens do pedido quando abrir
   useEffect(() => {
     if (isOpen && order) {
-      let parsedItems: OrderItem[] = [];
-      try {
-        if (typeof order.itens === 'string') {
-          parsedItems = JSON.parse(order.itens);
-        } else if (Array.isArray(order.itens)) {
-          parsedItems = order.itens;
-        }
-      } catch (e) {
-        parsedItems = [];
-      }
-      
-      // DEBUG: Ver estrutura real dos itens
-      console.log('[v0] Itens do pedido (raw):', JSON.stringify(parsedItems, null, 2));
-      if (parsedItems.length > 0) {
-        console.log('[v0] Primeiro item keys:', Object.keys(parsedItems[0]));
-        console.log('[v0] Primeiro item completo:', parsedItems[0]);
-      }
-      
-      // Normalizar itens - tentar multiplos nomes de campos para preco
-      const normalized = parsedItems.map((item: any, idx: number) => {
-        // Tentar extrair preco de diferentes campos possiveis
-        const preco = Number(item.preco) || 
-                      Number(item.preco_unitario) || 
-                      Number(item.valor_unitario) || 
-                      Number(item.valor) ||
-                      (item.subtotal && item.quantidade ? Number(item.subtotal) / Number(item.quantidade) : 0) ||
-                      0;
-        
-        console.log(`[v0] Item ${idx}: ${item.produto || item.nome} - preco encontrado: ${preco}`, item);
-        
-        const quantidade = Number(item.quantidade) || Number(item.qtd) || 1;
-        
+      const normalized = parsePedidoItens(order.itens).map((item, idx): OrderItem => {
+        const quantidade = Number(item.quantidade ?? item.qtd) || 1;
+        const preco = Number(item.preco ?? item.preco_unitario ?? item.valor_unitario
+          ?? item.valor ?? (Number(item.subtotal) / quantidade)) || 0;
+        const produto = String(item.produto || item.nome || item.name || 'Item');
         return {
-          id: item.id || item.produto_id || idx,
-          produto: item.produto || item.nome || item.name || 'Item',
-          nome: item.nome || item.produto || item.name,
-          preco: preco,
-          quantidade: quantidade,
-          subtotal: Number(item.subtotal) || (preco * quantidade),
-          observacao: item.observacao || item.obs || '',
+          ...item,
+          id: item.id ?? (item.produto_id as Id | undefined) ?? idx,
+          produto,
+          nome: item.nome || produto,
+          preco,
+          quantidade,
+          subtotal: item.subtotal == null ? preco * quantidade : Number(item.subtotal),
+          observacao: String(item.observacao || item.obs || ''),
         };
       });
-      
+
       queueMicrotask(() => {
         setItems(normalized);
         setObservacao('');
@@ -99,7 +75,9 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
   }, [isOpen]);
 
   // Calcular total
-  const total = items.reduce((sum, item) => sum + (item.preco * item.quantidade), 0);
+  const precos = order ? priceEditedOrder({ ...order, ...order.valores_para_edicao }, items) : null;
+  const total = precos?.total ?? 0;
+  const mudaValorVinculado = Boolean(order?.valores_para_edicao?.total_vinculado_ao_pagamento && total !== Number(order.valor_total));
 
   // Filtrar produtos para busca
   const filteredProducts = products.filter(p => 
@@ -150,20 +128,11 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
       return;
     }
 
+    if (!precos || precos.discountExceedsItems || mudaValorVinculado) return;
+
     startTransition(async () => {
       try {
-        // Prepara os itens no formato correto
-        const formattedItems = items.map(item => ({
-          id: item.id,
-          produto: item.produto,
-          nome: item.nome || item.produto,
-          preco: item.preco,
-          quantidade: item.quantidade,
-          subtotal: item.preco * item.quantidade,
-          observacao: item.observacao,
-        }));
-
-        await updateOrderItems(order.id, formattedItems, total, observacao || undefined);
+        await updateOrderItems(order.id, items, total, observacao || undefined, order.itens);
         toast.success('Pedido atualizado com sucesso');
         onSuccess?.();
         onClose();
@@ -251,6 +220,7 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
                         <div className="flex items-center gap-2">
                           <button
                             onClick={() => handleQuantityChange(idx, -1)}
+                            aria-label={`Diminuir quantidade de ${item.produto}`}
                             className="size-9 sm:size-8 flex items-center justify-center bg-slate-100 dark:bg-zinc-700 rounded-lg hover:bg-slate-200 dark:hover:bg-zinc-600 transition-colors"
                           >
                             <Minus className="size-4 text-slate-600 dark:text-slate-300" />
@@ -260,6 +230,7 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
                           </span>
                           <button
                             onClick={() => handleQuantityChange(idx, 1)}
+                            aria-label={`Aumentar quantidade de ${item.produto}`}
                             className="size-9 sm:size-8 flex items-center justify-center bg-slate-100 dark:bg-zinc-700 rounded-lg hover:bg-slate-200 dark:hover:bg-zinc-600 transition-colors"
                           >
                             <Plus className="size-4 text-slate-600 dark:text-slate-300" />
@@ -269,7 +240,7 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
                         {/* Subtotal e remover (desktop) */}
                         <div className="flex items-center gap-2">
                           <span className="font-bold text-slate-900 dark:text-white text-right">
-                            {formatPrice(item.preco * item.quantidade)}
+                            {formatPrice(item.subtotal)}
                           </span>
                           <button
                             onClick={() => handleRemoveItem(idx)}
@@ -360,6 +331,14 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
 
               {/* Resumo */}
               <div className="bg-primary/5 dark:bg-primary/10 rounded-xl p-4">
+                {precos && (precos.shipping !== 0 || precos.discount !== 0 || precos.adjustment !== 0) && (
+                  <dl className="mb-3 space-y-1 text-sm text-slate-600 dark:text-slate-300">
+                    <div className="flex justify-between"><dt>Itens</dt><dd>{formatPrice(precos.subtotal)}</dd></div>
+                    {precos.shipping !== 0 && <div className="flex justify-between"><dt>Frete</dt><dd>{formatPrice(precos.shipping)}</dd></div>}
+                    {precos.discount !== 0 && <div className="flex justify-between"><dt>Desconto aplicado</dt><dd>{formatPrice(-precos.discount)}</dd></div>}
+                    {precos.adjustment !== 0 && <div className="flex justify-between"><dt>Outros ajustes</dt><dd>{formatPrice(precos.adjustment)}</dd></div>}
+                  </dl>
+                )}
                 <div className="flex justify-between items-center">
                   <div>
                     <p className="text-sm text-slate-500 dark:text-slate-400">Valor anterior</p>
@@ -374,6 +353,16 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
                     </p>
                   </div>
                 </div>
+                {precos?.discountExceedsItems && (
+                  <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
+                    O subtotal dos itens não pode ficar abaixo do desconto já aplicado.
+                  </p>
+                )}
+                {mudaValorVinculado && items.length > 0 && (
+                  <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-300">
+                    O valor está vinculado ao pagamento online. Você pode editar a observação, mas não alterar o total.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -388,7 +377,7 @@ export default function EditOrderModal({ isOpen, onClose, order, onSuccess }: Ed
               </button>
               <button
                 onClick={handleSave}
-                disabled={isPending || items.length === 0}
+                disabled={isPending || items.length === 0 || !precos || precos.discountExceedsItems || mudaValorVinculado}
                 className="flex-1 px-4 py-3 bg-primary text-white rounded-xl font-medium hover:bg-primary/90 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
               >
                 {isPending ? (

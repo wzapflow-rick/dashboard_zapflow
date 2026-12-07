@@ -2,8 +2,11 @@
 
 import { pg } from '@/lib/postgres';
 import { getPlatformMpAccessToken } from '@/lib/mercadopago-token';
+import { unblockCompany } from '@/lib/billing-admin';
+import { hasRecurringPreapproval, isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 import { 
   SUBSCRIPTION_PLANS,
+  isTrialPlan,
   type SubscriptionPlanId 
 } from '@/lib/constants';
 import {
@@ -127,14 +130,13 @@ export async function createSubscription(planId: SubscriptionPlanId, cardToken?:
     const empresa = await pg.findById('empresas', me.empresaId) as any;
     
     // Buscar valor personalizado da assinatura existente
-    const assinaturaExistente = await getAssinaturaByEmpresaId(me.empresaId);
+    const assinaturaExistente = await getAssinaturaByEmpresaId(me.empresaId, { failOnError: true });
+    if (!assinaturaExistente && isTrialPlan(empresa?.planos)) {
+      return { success: false, error: 'Não foi possível confirmar a promoção desta conta.' };
+    }
     
-    // Usar valor personalizado se existir e for maior que 0, senao usa preco do plano
-    const valorCobranca = assinaturaExistente?.valor && Number(assinaturaExistente.valor) > 0 
-      ? Number(assinaturaExistente.valor) 
-      : plan.price;
-
-    console.log(`[Subscription] Criando assinatura empresa ${me.empresaId}: valor personalizado = ${assinaturaExistente?.valor}, valor final = ${valorCobranca}`);
+    const valorCobranca = resolveSubscriptionPrice(planId, assinaturaExistente);
+    if (valorCobranca === null) return { success: false, error: 'Plano inválido para cobrança' };
     
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://cardapio.wzapflow.com.br';
     
@@ -176,6 +178,17 @@ export async function createSubscription(planId: SubscriptionPlanId, cardToken?:
       };
     }
 
+    const convertingTrial = isPartnershipTrial(assinaturaExistente);
+    if (convertingTrial && mpData.status !== 'authorized') {
+      // Abrir o checkout não encerra o teste. A conversão só é gravada
+      // quando o Mercado Pago autorizar a assinatura.
+      return {
+        success: true,
+        subscriptionId: mpData.id,
+        initPoint: mpData.init_point,
+      };
+    }
+
     // Salva a assinatura no PostgreSQL
     const subscriptionData = {
       empresa_id: me.empresaId,
@@ -183,25 +196,25 @@ export async function createSubscription(planId: SubscriptionPlanId, cardToken?:
       mp_preapproval_plan_id: mpData.preapproval_plan_id || null,
       plano: planId,
       status: mpData.status || 'pending',
-      valor: valorCobranca, // Usa valor personalizado
+      valor: valorCobranca,
       data_inicio: mpData.date_created || new Date().toISOString(),
       data_proxima_cobranca: mpData.next_payment_date || null,
       cartao_ultimos_digitos: mpData.payment_method_id ? mpData.last_four_digits : null,
       cartao_bandeira: mpData.payment_method_id || null,
     };
 
-    const existing = await getAssinaturaByEmpresaId(me.empresaId);
-
-    if (existing) {
+    if (assinaturaExistente) {
       await updateAssinaturaByEmpresaId(me.empresaId, subscriptionData);
     } else {
       await createAssinatura(subscriptionData);
     }
     
-    // Atualiza o plano na tabela de empresas
-    await pg.update('empresas', me.empresaId, {
-      planos: planId,
-    });
+    if (convertingTrial) {
+      const released = await unblockCompany(me.empresaId, planId);
+      if (!released.success) throw new Error('O pagamento foi autorizado, mas não foi possível liberar o acesso.');
+    } else {
+      await pg.update('empresas', me.empresaId, { planos: planId });
+    }
 
     return {
       success: true,
@@ -220,6 +233,7 @@ export async function createSubscription(planId: SubscriptionPlanId, cardToken?:
 
 export async function changePlan(newPlanId: SubscriptionPlanId): Promise<{
   success: boolean;
+  initPoint?: string;
   error?: string;
 }> {
   const me = await getCurrentUser();
@@ -230,13 +244,16 @@ export async function changePlan(newPlanId: SubscriptionPlanId): Promise<{
   }
 
   try {
-    const subscription = await getSubscription();
+    const subscription = await getAssinaturaByEmpresaId(me.empresaId, { failOnError: true });
     
-    if (!subscription || !subscription.mp_subscription_id) {
+    if (!hasRecurringPreapproval(subscription)) {
       return createSubscription(newPlanId);
     }
 
-    const mpResponse = await fetch(`https://api.mercadopago.com/preapproval/${subscription.mp_subscription_id}`, {
+    const valorCobranca = resolveSubscriptionPrice(newPlanId, subscription);
+    if (valorCobranca === null) return { success: false, error: 'Plano inválido para cobrança' };
+
+    const mpResponse = await fetch(`https://api.mercadopago.com/preapproval/${subscription?.mp_subscription_id}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -244,7 +261,7 @@ export async function changePlan(newPlanId: SubscriptionPlanId): Promise<{
       },
       body: JSON.stringify({
         auto_recurring: {
-          transaction_amount: plan.price,
+          transaction_amount: valorCobranca,
         },
         reason: `Assinatura ZapFlash - Plano ${plan.name}`,
       }),
@@ -258,7 +275,7 @@ export async function changePlan(newPlanId: SubscriptionPlanId): Promise<{
 
     await updateAssinaturaByEmpresaId(me.empresaId, {
       plano: newPlanId,
-      valor: plan.price,
+      valor: valorCobranca,
     });
     
     await pg.update('empresas', me.empresaId, {
@@ -378,6 +395,7 @@ export async function generatePixPayment(planId: SubscriptionPlanId): Promise<{
   qrCodeBase64?: string;
   copyPaste?: string;
   expirationDate?: string;
+  valor?: number;
   error?: string;
 }> {
   const me = await getCurrentUser();
@@ -392,14 +410,13 @@ export async function generatePixPayment(planId: SubscriptionPlanId): Promise<{
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://cardapio.wzapflow.com.br';
 
     // Buscar valor personalizado da assinatura
-    const assinaturaExistente = await getAssinaturaByEmpresaId(me.empresaId);
+    const assinaturaExistente = await getAssinaturaByEmpresaId(me.empresaId, { failOnError: true });
+    if (!assinaturaExistente && isTrialPlan(empresa?.planos)) {
+      return { success: false, error: 'Não foi possível confirmar a promoção desta conta.' };
+    }
     
-    // Usar valor personalizado se existir e for maior que 0, senao usa preco do plano
-    const valorCobranca = assinaturaExistente?.valor && Number(assinaturaExistente.valor) > 0 
-      ? Number(assinaturaExistente.valor) 
-      : plan.price;
-
-    console.log(`[Subscription] Gerando PIX empresa ${me.empresaId}: valor personalizado = ${assinaturaExistente?.valor}, valor final = ${valorCobranca}`);
+    const valorCobranca = resolveSubscriptionPrice(planId, assinaturaExistente);
+    if (valorCobranca === null) return { success: false, error: 'Plano inválido para cobrança' };
 
     const paymentPayload = {
       transaction_amount: valorCobranca,
@@ -437,6 +454,7 @@ export async function generatePixPayment(planId: SubscriptionPlanId): Promise<{
       qrCodeBase64: txData?.qr_code_base64,
       copyPaste: txData?.qr_code,
       expirationDate: mpData.date_of_expiration,
+      valor: valorCobranca,
     };
   } catch (error: any) {
     console.error('[Subscription] Erro ao gerar PIX:', error);
