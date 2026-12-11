@@ -4,19 +4,23 @@ import React, { useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Printer, ChevronLeft, Smartphone } from 'lucide-react';
 import { printThermal, getReceiptCss, getLarguraPadrao, setLarguraPadrao, type LarguraPapel } from '@/lib/thermal-print';
-import { printViaRawBT, isIOS } from '@/lib/rawbt-print';
+import {
+    CANCELLED_TICKET_NOTE, CANCELLED_TICKET_TITLE, SAVED_TICKET_NOTE, SAVED_TICKET_TITLE,
+    describeReceiptFulfillment, formatReceiptOrderTime, formatReceiptPaymentStatus, printViaRawBT, isIOS,
+} from '@/lib/rawbt-print';
 
 import { buildExpeditionReceipt } from '@/lib/expedition-receipt';
 
 interface PrintModalProps {
     isOpen: boolean;
     onClose: () => void;
-    order: any;
+    order: Parameters<typeof buildExpeditionReceipt>[0];
+    usingSavedOrders?: boolean;
 }
 
 const formatPrice = (value: number) => `R$ ${Number(value || 0).toFixed(2).replace('.', ',')}`;
 
-export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) {
+export default function PrintModal({ isOpen, onClose, order, usingSavedOrders = false }: PrintModalProps) {
     const printRef = useRef<HTMLDivElement>(null);
     const [largura, setLargura] = useState<LarguraPapel>(() => getLarguraPadrao());
 
@@ -27,7 +31,7 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
 
     const handlePrint = () => {
         const printContent = printRef.current;
-        if (!printContent) return;
+        if (!order || !printContent) return;
         printThermal({
             title: `Pedido #${order?.id}`,
             bodyHtml: `<div class="zf-receipt">${printContent.innerHTML}</div>`,
@@ -35,13 +39,15 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
         });
     };
 
-    const receipt = buildExpeditionReceipt(order);
-    const { isDelivery } = receipt;
+    const receipt = { ...buildExpeditionReceipt(order), dadosSalvos: usingSavedOrders };
+    const paymentStatus = formatReceiptPaymentStatus(receipt);
+    const atendimento = describeReceiptFulfillment(receipt);
 
     // Impressão pelo celular via app RawBT (Android) ligado à térmica por rede/cabo/Bluetooth.
     // NÃO bloqueamos por Android: com "Site para computador" ligado o Chrome esconde
     // o "Android" do userAgent. Só bloqueamos no iPhone/iPad, onde o RawBT não existe.
     const handlePrintMobile = () => {
+        if (!order) return;
         if (isIOS()) {
             alert('A impressão pelo celular usa o app RawBT, que só existe no Android. No iPhone/iPad, use uma impressora Wi-Fi.');
             return;
@@ -70,6 +76,8 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                     {/* Header */}
                     <div className="shrink-0 flex items-center justify-between p-4 border-b border-slate-200 dark:border-zinc-800/60">
                         <button
+                            type="button"
+                            aria-label="Fechar prévia"
                             onClick={onClose}
                             className="p-2 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-lg transition-colors"
                         >
@@ -79,6 +87,12 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                         <div className="w-9" />
                     </div>
 
+                    {!order && (
+                        <p role="status" className="p-4 text-sm text-slate-700 dark:text-slate-200">
+                            O pedido não está disponível na lista atual. Feche a prévia e tente novamente.
+                        </p>
+                    )}
+                    {order && <>
                     {/* Ticket Preview */}
                     <div className="flex-1 min-h-0 overflow-y-auto p-4 flex justify-center bg-slate-100 dark:bg-zinc-950/50">
                         <div
@@ -90,18 +104,31 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
 
                             {/* Cabeçalho da loja (bloco invertido) */}
                             <div className="zf-brand">
-                                <div className="zf-name">{(order?.empresa_nome || order?.nome_empresa || 'PEDIDO').toUpperCase()}</div>
-                                <div className="zf-sub">{new Date().toLocaleString('pt-BR')}</div>
+                                <div className="zf-name">{receipt.empresaNome?.toUpperCase()}</div>
+                                <div className="zf-sub">{formatReceiptOrderTime(receipt.criadoEm)}</div>
+                                {receipt.agendamentoLabel && <div className="zf-sub">{receipt.agendamentoLabel}</div>}
                             </div>
 
                             {/* Badge de tipo */}
                             <div className="zf-badge-wrap">
-                                <span className="zf-badge">{isDelivery ? 'DELIVERY' : 'RETIRADA'}</span>
+                                <span className="zf-badge">{atendimento.badge}</span>
                             </div>
 
                             {/* Número do pedido em destaque */}
                             <div className="zf-bignum-label">PEDIDO</div>
                             <div className="zf-bignum">#{order?.id}</div>
+                            {receipt.dadosSalvos && (
+                                <div className="zf-saved" role="status">
+                                    <strong>{SAVED_TICKET_TITLE}</strong>
+                                    <div>{SAVED_TICKET_NOTE}</div>
+                                </div>
+                            )}
+                            {receipt.cancelado && (
+                                <div className="zf-cancelled">
+                                    <strong>{CANCELLED_TICKET_TITLE}</strong>
+                                    <div>{CANCELLED_TICKET_NOTE}</div>
+                                </div>
+                            )}
 
                             <hr className="zf-dash" />
 
@@ -109,10 +136,10 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                             <div className="zf-section">Cliente</div>
                             <div className="zf-meta"><b>Nome:</b> {order?.nome_cliente || order?.cliente_nome || 'Cliente'}</div>
                             <div className="zf-meta"><b>Tel:</b> {order?.telefone_cliente || '-'}</div>
-                            {isDelivery ? (
-                                <div className="zf-meta"><b>End:</b> {order?.endereco_entrega}{order?.bairro_entrega ? ` - ${order.bairro_entrega}` : ''}</div>
+                            {atendimento.isDelivery ? (
+                                <div className="zf-meta"><b>End:</b> {receipt.endereco}{receipt.bairro ? ` - ${receipt.bairro}` : ''}</div>
                             ) : (
-                                <div className="zf-meta"><b>Retirada no balcão</b></div>
+                                <div className="zf-meta"><b>{atendimento.location}</b></div>
                             )}
 
                             <hr className="zf-dash" />
@@ -131,6 +158,9 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                                         <span className="zf-nm">{item.nome}</span>
                                         <span className="zf-pr">{formatPrice(item.subtotal ?? item.preco * item.qtd)}</span>
                                     </div>
+                                    {item.componentes?.map((name, componentIndex) => (
+                                        <div key={componentIndex} className="zf-component">+ {name}</div>
+                                    ))}
                                     {item.observacao && (
                                         <div className="zf-obs">&gt; {item.observacao}</div>
                                     )}
@@ -170,12 +200,12 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                             {/* TOTAL em caixa invertida */}
                             <div className="zf-total">
                                 <span>TOTAL</span>
-                                <span>{formatPrice(receipt.total ?? 0)}</span>
+                                <span>{receipt.total == null ? 'Não disponível' : formatPrice(receipt.total)}</span>
                             </div>
 
                             {/* Pagamento */}
                             <div className="zf-meta"><b>Pagamento:</b> {receipt.formaPagamento || 'Não informado'}</div>
-                            {receipt.statusPagamento && <div className="zf-meta">{receipt.statusPagamento}</div>}
+                            {paymentStatus && <div className="zf-meta">{paymentStatus}</div>}
                             {(receipt.troco ?? 0) > 0 && (
                                 <div className="zf-meta"><b>Troco para:</b> {formatPrice(receipt.troco ?? 0)}</div>
                             )}
@@ -233,6 +263,7 @@ export default function PrintModal({ isOpen, onClose, order }: PrintModalProps) 
                             No celular Android, instale o app <b>RawBT</b> (grátis na Play Store) e conecte a impressora térmica por cabo ou Bluetooth.
                         </p>
                     </div>
+                    </>}
                 </motion.div>
             </div>
         </AnimatePresence>

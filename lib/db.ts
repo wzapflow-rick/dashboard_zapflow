@@ -21,7 +21,7 @@ export async function query(text: string, params?: any[], retries = 2): Promise<
       const result = await pool.query(text, params);
       return result;
     } catch (error: any) {
-      console.error(`[DB] Query falhou (tentativa ${attempt}/${retries}):`, error.message);
+      console.error(`[DB] Query falhou (tentativa ${attempt}/${retries}):`, typeof error.code === 'string' && /^[A-Z0-9]{5,12}$/.test(error.code) ? error.code : 'desconhecido');
       
       // Se for erro de conexao e ainda temos retries, tenta novamente
       if (attempt < retries && !error.message?.includes('query_wait_timeout') && (

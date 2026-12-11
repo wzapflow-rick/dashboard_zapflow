@@ -2,13 +2,14 @@
 
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
     getCronStatuses,
     getCronRunHistory,
     triggerCron,
     type CronStatus,
 } from '@/app/actions/cron-monitoring';
+import { cronOriginFromSummary } from '@/lib/cron-origin';
 import type { CronLastRun } from '@/lib/cron-logger';
 import { Activity, CheckCircle, XCircle, Clock, Play, RefreshCw, AlertTriangle, ChevronDown, ChevronRight } from 'lucide-react';
 
@@ -28,9 +29,10 @@ function formatDateTime(iso: string | null | undefined): string {
 }
 
 /** Ha quanto tempo rodou (texto relativo simples). */
-function timeAgo(iso: string | null | undefined): string {
+function timeAgo(iso: string | null | undefined, now: number): string {
     if (!iso) return 'nunca executado';
-    const diffMs = Date.now() - new Date(iso).getTime();
+    const diffMs = now - Date.parse(iso);
+    if (!Number.isFinite(diffMs)) return 'horário indisponível';
     const min = Math.floor(diffMs / 60000);
     if (min < 1) return 'agora há pouco';
     if (min < 60) return `há ${min} min`;
@@ -40,10 +42,14 @@ function timeAgo(iso: string | null | undefined): string {
     return `há ${dias} dia${dias > 1 ? 's' : ''}`;
 }
 
-/** Considera o cron "atrasado" se nao roda ha mais de 26h (esperado: 1x/dia). */
-function isStale(iso: string | null | undefined): boolean {
-    if (!iso) return true;
-    return Date.now() - new Date(iso).getTime() > 26 * 60 * 60 * 1000;
+function isStale(iso: string | null | undefined, overdueAfterMinutes: number, now: number): boolean {
+    if (!iso) return false;
+    const lastRun = Date.parse(iso);
+    return Number.isFinite(lastRun) && now - lastRun >= overdueAfterMinutes * 60_000;
+}
+
+function durationLabel(minutes: number): string {
+    return minutes % 60 === 0 ? `${minutes / 60} h` : `${minutes} min`;
 }
 
 function SummaryBadges({ summary }: { summary: Record<string, unknown> | null }) {
@@ -52,7 +58,8 @@ function SummaryBadges({ summary }: { summary: Record<string, unknown> | null })
     }
     // Chaves de texto longo (motivos de erro/falha) sao exibidas como alerta, nao como badge.
     const textKeys = ['motivoFalhas', 'error', 'erro'];
-    const entries = Object.entries(summary);
+    const entries = Object.entries(summary).filter(([key]) => key !== 'trigger_origin');
+    if (entries.length === 0) return <span className="text-slate-500 text-sm">Sem dados</span>;
     const badges = entries.filter(([k]) => !textKeys.includes(k));
     const texts = entries.filter(([k]) => textKeys.includes(k));
 
@@ -65,7 +72,12 @@ function SummaryBadges({ summary }: { summary: Record<string, unknown> | null })
                             key={k}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#09090b] border border-[#27272a] text-xs text-slate-300"
                         >
-                            <span className="text-slate-500">{k}:</span>
+                            <span className="text-slate-500">{
+                                k === 'alerta_discord_aceito' ? 'Alertas aceitos pelo Discord' :
+                                k === 'alerta_discord_nao_confirmado' ? 'Alertas não confirmados pelo Discord' :
+                                k === 'lojas_sem_checagem_completa' ? 'Lojas com checagem incompleta' :
+                                k === 'lista_de_lojas_nao_confirmada' ? 'Lista de lojas não confirmada' : k
+                            }:</span>
                             <span className="font-semibold text-white">{String(v)}</span>
                         </span>
                     ))}
@@ -84,16 +96,26 @@ function SummaryBadges({ summary }: { summary: Record<string, unknown> | null })
     );
 }
 
-function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void }) {
+function originLabel(run: CronLastRun): string {
+    const origin = cronOriginFromSummary(run.summary);
+    if (origin === 'manual') return 'Manual';
+    if (origin === 'scheduled') return 'Agendada';
+    return 'Origem não identificada';
+}
+
+function CronCard({ cron, now, onChanged }: { cron: CronStatus; now: number; onChanged: () => Promise<void> }) {
     const [running, setRunning] = useState(false);
     const [expanded, setExpanded] = useState(false);
     const [history, setHistory] = useState<CronLastRun[]>([]);
     const [loadingHistory, setLoadingHistory] = useState(false);
-    const [feedback, setFeedback] = useState<string | null>(null);
+    const [historyUnavailable, setHistoryUnavailable] = useState(false);
+    const historyRequest = useRef(0);
+    const [feedback, setFeedback] = useState<{ kind: 'success' | 'warning' | 'error'; message: string } | null>(null);
 
     const last = cron.lastRun;
-    const stale = isStale(last?.created_at);
-    const errored = last?.status === 'error';
+    const lastScheduled = cron.lastScheduledRun;
+    const stale = isStale(lastScheduled?.created_at, cron.overdueAfterMinutes, now);
+    const errored = lastScheduled?.status === 'error';
 
     const handleRun = async () => {
         setRunning(true);
@@ -101,45 +123,61 @@ function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void
         try {
             const res = await triggerCron(cron.jobName);
             if (res.success) {
-                setFeedback('Disparado com sucesso.');
-                onChanged();
-                if (expanded) loadHistory();
+                setFeedback({ kind: 'success', message: 'Disparado com sucesso.' });
+            } else if (res.pendingStores !== undefined) {
+                const pending = res.pendingStores;
+                const count = pending === 1
+                    ? '1 loja ficou sem checagem completa.'
+                    : `${pending} lojas ficaram sem checagem completa.`;
+                setFeedback({ kind: 'warning', message: `Checagem incompleta: ${count} Consulte o resultado e o histórico.` });
             } else {
-                setFeedback(`Erro: ${res.error}`);
+                setFeedback({ kind: 'error', message: `Erro: ${res.error ?? 'Não foi possível confirmar a execução.'}` });
             }
+            if (res.success || res.refreshMonitoring) {
+                const shouldRefreshHistory = expanded || cron.jobName === 'evolution-watchdog';
+                await Promise.all([onChanged(), shouldRefreshHistory ? loadHistory() : undefined]);
+            }
+        } catch {
+            setFeedback({ kind: 'error', message: 'Erro: Não foi possível confirmar a execução.' });
         } finally {
             setRunning(false);
         }
     };
 
     const loadHistory = async () => {
+        const request = ++historyRequest.current;
         setLoadingHistory(true);
         try {
             const rows = await getCronRunHistory(cron.jobName);
-            setHistory(rows);
+            if (request === historyRequest.current) {
+                setHistory(rows);
+                setHistoryUnavailable(false);
+            }
+        } catch {
+            if (request === historyRequest.current) setHistoryUnavailable(true);
         } finally {
-            setLoadingHistory(false);
+            if (request === historyRequest.current) setLoadingHistory(false);
         }
     };
 
     const toggleExpand = () => {
         const next = !expanded;
         setExpanded(next);
-        if (next && history.length === 0) loadHistory();
+        if (next && (history.length === 0 || historyUnavailable)) loadHistory();
     };
 
     // Cor do indicador de status
     let statusColor = 'text-emerald-400';
     let StatusIcon = CheckCircle;
     let statusLabel = 'Operando';
-    if (!last) {
+    if (!lastScheduled) {
         statusColor = 'text-slate-500';
         StatusIcon = Clock;
-        statusLabel = 'Nunca executado';
+        statusLabel = 'Sem execução automática identificada';
     } else if (errored) {
         statusColor = 'text-red-400';
         StatusIcon = XCircle;
-        statusLabel = 'Falhou';
+        statusLabel = stale ? 'Falhou e está atrasado' : 'Falhou';
     } else if (stale) {
         statusColor = 'text-amber-400';
         StatusIcon = AlertTriangle;
@@ -156,10 +194,14 @@ function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void
                     <div>
                         <h3 className="font-bold text-white text-lg">{cron.label}</h3>
                         <p className="text-sm text-slate-400 mt-0.5 max-w-xl">{cron.description}</p>
+                        <p className="text-xs text-slate-400 mt-1">
+                            Frequência esperada: a cada {durationLabel(cron.expectedIntervalMinutes)}
+                            {' · '}Atraso a partir de {durationLabel(cron.overdueAfterMinutes)}
+                        </p>
                         <div className="flex items-center gap-2 mt-2 text-sm">
                             <span className={`font-semibold ${statusColor}`}>{statusLabel}</span>
                             <span className="text-slate-600">•</span>
-                            <span className="text-slate-400">Último disparo: {timeAgo(last?.created_at)}</span>
+                            <span className="text-slate-400">Último disparo automático: {lastScheduled ? timeAgo(lastScheduled.created_at, now) : 'sem registro identificado'}</span>
                         </div>
                     </div>
                 </div>
@@ -177,8 +219,13 @@ function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void
             {/* Detalhes do ultimo disparo */}
             <div className="mt-5 pt-5 border-t border-[#27272a]/60 grid sm:grid-cols-2 gap-4">
                 <div>
-                    <p className="text-xs uppercase tracking-wide text-slate-500 mb-1">Data e hora</p>
+                    <p className="text-xs uppercase tracking-wide text-slate-500 mb-1">Última execução registrada</p>
                     <p className="text-sm text-white">{formatDateTime(last?.created_at)}</p>
+                    {last && (
+                        <p className="text-xs text-slate-400 mt-1">
+                            {originLabel(last)}{' · '}{last.status === 'error' ? 'Execução com falha' : 'Execução sem falha registrada'}
+                        </p>
+                    )}
                     {last?.duration_ms != null && (
                         <p className="text-xs text-slate-500 mt-1">Duração: {last.duration_ms} ms</p>
                     )}
@@ -191,13 +238,16 @@ function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void
 
             {feedback && (
                 <div
+                    role={feedback.kind === 'success' ? 'status' : 'alert'}
                     className={`mt-4 text-sm rounded-lg px-3 py-2 ${
-                        feedback.startsWith('Erro')
+                        feedback.kind === 'error'
                             ? 'bg-red-500/10 text-red-400 border border-red-500/30'
-                            : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
+                            : feedback.kind === 'warning'
+                                ? 'bg-amber-500/10 text-amber-400 border border-amber-500/30'
+                                : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
                     }`}
                 >
-                    {feedback}
+                    {feedback.message}
                 </div>
             )}
 
@@ -212,12 +262,28 @@ function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void
 
             {expanded && (
                 <div className="mt-3 space-y-2">
-                    {loadingHistory ? (
+                    {historyUnavailable && (
+                        <div className="flex items-center gap-3 flex-wrap text-sm text-amber-300">
+                            <span role="alert">
+                                Não foi possível consultar o histórico.
+                                {history.length > 0 && ' Exibindo os últimos dados disponíveis.'}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={loadHistory}
+                                disabled={loadingHistory}
+                                className="underline disabled:opacity-60"
+                            >
+                                Tentar carregar o histórico novamente
+                            </button>
+                        </div>
+                    )}
+                    {loadingHistory && history.length === 0 ? (
                         <div className="flex items-center gap-2 text-slate-500 text-sm">
                             <MorphingInfinity className="size-4" /> Carregando...
                         </div>
                     ) : history.length === 0 ? (
-                        <p className="text-sm text-slate-500">Nenhuma execução registrada ainda.</p>
+                        !historyUnavailable && <p className="text-sm text-slate-500">Nenhuma execução registrada ainda.</p>
                     ) : (
                         history.map((h, i) => (
                             <div
@@ -231,6 +297,7 @@ function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void
                                         <CheckCircle className="size-4 text-emerald-400" />
                                     )}
                                     <span className="text-sm text-slate-300">{formatDateTime(h.created_at)}</span>
+                                    <span className="text-xs text-slate-400">{originLabel(h)}</span>
                                 </div>
                                 <SummaryBadges summary={h.summary} />
                             </div>
@@ -245,21 +312,30 @@ function CronCard({ cron, onChanged }: { cron: CronStatus; onChanged: () => void
 export default function MonitoramentoPage() {
     const [crons, setCrons] = useState<CronStatus[]>([]);
     const [loading, setLoading] = useState(true);
+    const [statusesUnavailable, setStatusesUnavailable] = useState(false);
+    const statusRequest = useRef(0);
+    const [now, setNow] = useState(() => Date.now());
 
     const load = async () => {
+        const request = ++statusRequest.current;
         setLoading(true);
         try {
             const data = await getCronStatuses();
-            setCrons(data);
-        } catch (error) {
-            console.error('Erro ao carregar status dos crons:', error);
+            if (request === statusRequest.current) {
+                setCrons(data);
+                setStatusesUnavailable(false);
+            }
+        } catch {
+            if (request === statusRequest.current) setStatusesUnavailable(true);
         } finally {
-            setLoading(false);
+            if (request === statusRequest.current) setLoading(false);
         }
     };
 
     useEffect(() => {
         queueMicrotask(load);
+        const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+        return () => window.clearInterval(timer);
     }, []);
 
     return (
@@ -288,23 +364,30 @@ export default function MonitoramentoPage() {
                 </button>
             </div>
 
-            {loading ? (
+            {statusesUnavailable && (
+                <p role="alert" className="mb-4 text-sm text-amber-300">
+                    Não foi possível consultar o status das rotinas.
+                    {crons.length > 0 && ' Exibindo os últimos dados disponíveis.'}
+                    {' Use Atualizar para tentar novamente.'}
+                </p>
+            )}
+
+            {loading && crons.length === 0 ? (
                 <div className="flex items-center justify-center py-20 text-slate-500">
                     <MorphingInfinity className="size-6 mr-2" /> Carregando...
                 </div>
             ) : (
                 <div className="space-y-5">
                     {crons.map((cron) => (
-                        <CronCard key={cron.jobName} cron={cron} onChanged={load} />
+                        <CronCard key={cron.jobName} cron={cron} now={now} onChanged={load} />
                     ))}
 
                     <div className="flex items-start gap-3 p-4 bg-[#111113] border border-[#27272a] rounded-xl text-sm text-slate-400">
                         <AlertTriangle className="size-5 text-amber-400 shrink-0 mt-0.5" />
                         <p>
-                            Os disparos automáticos dependem do agendamento no crontab da VPS (1x ao dia). O status{' '}
-                            <span className="text-amber-400 font-medium">Atrasado</span> indica que o cron não roda há mais de 26h —
-                            verifique se a linha do crontab está ativa. Use <span className="text-white font-medium">Executar agora</span> para
-                            disparar manualmente a qualquer momento.
+                            O aviso de atraso considera apenas execuções identificadas como automáticas.
+                            Se aparecer <span className="text-amber-400 font-medium">Atrasado</span>, verifique o agendador.
+                            Use <span className="text-white font-medium">Executar agora</span> para disparar manualmente.
                         </p>
                     </div>
                 </div>

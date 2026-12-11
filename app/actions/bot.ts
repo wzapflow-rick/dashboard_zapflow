@@ -6,6 +6,10 @@ import { pg } from '@/lib/postgres';
 import { readSavedBotMode } from '@/lib/customer-records';
 import { CLIENTES_TABLE } from '@/lib/tables';
 import { sendWhatsAppMessageFromInstance } from '@/lib/whatsapp';
+import { getMyPublicMenuLink } from '@/app/actions/menu-disclosure';
+import type { ShareableCompany } from '@/lib/public-menu-link';
+import { renderBotGreetingMessages } from '@/lib/bot-greeting-messages';
+import { isSavedBotGreetingActive } from '@/lib/bot-greeting-config';
 
 // ============================================================
 // TIPOS PARA CONFIGURACAO DO BOT DE SAUDACAO
@@ -27,7 +31,7 @@ export interface BotConfig {
 }
 
 const DEFAULT_BOT_CONFIG: Omit<BotConfig, 'empresa_id'> = {
-    bot_ativo: true,
+    bot_ativo: false,
     mensagem_1_ativa: true,
     mensagem_1_texto: 'Ola! Bem-vindo(a) ao nosso estabelecimento! Como posso ajudar voce hoje?',
     mensagem_2_ativa: true,
@@ -51,7 +55,7 @@ export async function getBotConfig(): Promise<BotConfig | null> {
         const user = await getMe();
         if (!user?.empresaId) throw new Error('Nao autorizado');
 
-        const config = await pg.findOne<BotConfig>('bot_config', {
+        const config = await pg.findOne<BotConfig & Record<string, unknown>>('bot_config', {
             where: { empresa_id: user.empresaId },
         });
 
@@ -59,7 +63,7 @@ export async function getBotConfig(): Promise<BotConfig | null> {
             return { ...DEFAULT_BOT_CONFIG, empresa_id: user.empresaId };
         }
 
-        return config;
+        return { ...config, bot_ativo: isSavedBotGreetingActive(config) };
     } catch (error) {
         console.error('[getBotConfig] Erro:', error);
         return null;
@@ -69,7 +73,7 @@ export async function getBotConfig(): Promise<BotConfig | null> {
 /**
  * Salva a configuracao do bot de saudacao
  */
-export async function saveBotConfig(config: Partial<BotConfig>): Promise<{ success: boolean; error?: string }> {
+export async function saveBotConfig(config: Partial<BotConfig>): Promise<{ success: boolean; id?: number; error?: string }> {
     try {
         const user = await getMe();
         if (!user?.empresaId) throw new Error('Nao autorizado');
@@ -79,19 +83,16 @@ export async function saveBotConfig(config: Partial<BotConfig>): Promise<{ succe
             where: { empresa_id: user.empresaId },
         });
 
-        const dataToSave = {
-            ...config,
-            empresa_id: user.empresaId,
-        };
+        // O identificador da configuração vem do banco, não do painel.
+        const { id: _id, ...fields } = config;
+        const dataToSave = { ...fields, empresa_id: user.empresaId };
+        const saved = existing?.id
+            ? await pg.update<BotConfig>('bot_config', existing.id, dataToSave)
+            : await pg.create<BotConfig>('bot_config', { ...DEFAULT_BOT_CONFIG, ...dataToSave });
 
-        if (existing?.id) {
-            await pg.update('bot_config', existing.id, dataToSave);
-        } else {
-            await pg.create('bot_config', dataToSave);
-        }
-
+        if (!saved?.id) return { success: false, error: 'Não foi possível confirmar a configuração salva.' };
         revalidatePath('/dashboard/settings');
-        return { success: true };
+        return { success: true, id: saved.id };
     } catch (error: any) {
         console.error('[saveBotConfig] Erro:', error);
         return { success: false, error: error.message || 'Erro ao salvar configuracoes do bot' };
@@ -102,26 +103,7 @@ export async function saveBotConfig(config: Partial<BotConfig>): Promise<{ succe
  * Busca o link do cardapio da empresa para substituir o placeholder
  */
 export async function getCardapioLink(): Promise<string> {
-    try {
-        const user = await getMe();
-        if (!user?.empresaId) return '';
-
-        const empresa = await pg.findById<{ nome_fantasia: string }>('empresas', user.empresaId);
-        if (!empresa?.nome_fantasia) return '';
-
-        // Gera slug a partir do nome fantasia
-        const slug = empresa.nome_fantasia
-            .toLowerCase()
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '')
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '');
-
-        return `https://cardapio.wzapflow.com.br/menu/${slug}`;
-    } catch (error) {
-        console.error('[getCardapioLink] Erro:', error);
-        return '';
-    }
+    return (await getMyPublicMenuLink())?.url ?? '';
 }
 
 /**
@@ -148,7 +130,7 @@ export async function testBotGreeting(phone: string): Promise<{
 
         const [config, empresa] = await Promise.all([
             getBotConfig(),
-            pg.findById<{ id: number; nome_fantasia?: string; nome?: string; instancia_evolution?: string | null }>(
+            pg.findById<ShareableCompany>(
                 'empresas',
                 user.empresaId,
             ),
@@ -165,22 +147,15 @@ export async function testBotGreeting(phone: string): Promise<{
         }
 
         const instanceName = empresa.instancia_evolution || `zapflow_${user.empresaId}`;
-        const slug = (empresa.nome_fantasia || empresa.nome || 'loja')
-            .toLowerCase()
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '')
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '');
-        const menuUrl = `https://cardapio.wzapflow.com.br/menu/${slug}`;
-        const processMessage = (text: string) => text
-            .replace('{LINK_CARDAPIO}', menuUrl)
-            .replace(/\/loja\//g, '/menu/');
-
-        const messages = [
-            config.mensagem_1_ativa && config.mensagem_1_texto ? processMessage(config.mensagem_1_texto) : '',
-            config.mensagem_2_ativa && config.mensagem_2_texto ? processMessage(config.mensagem_2_texto) : '',
-            config.mensagem_3_ativa && config.mensagem_3_texto ? processMessage(config.mensagem_3_texto) : '',
+        const templates = [
+            config.mensagem_1_ativa ? config.mensagem_1_texto : '',
+            config.mensagem_2_ativa ? config.mensagem_2_texto : '',
+            config.mensagem_3_ativa ? config.mensagem_3_texto : '',
         ].filter(Boolean);
+        const { messages, missingMenuLink } = await renderBotGreetingMessages(templates, empresa);
+        if (missingMenuLink) {
+            return { success: false, sent: 0, total: templates.length, error: 'Não encontrei um endereço público válido para o cardápio desta loja.' };
+        }
 
         if (messages.length === 0) {
             return { success: false, sent: 0, total: 0, error: 'Não há mensagens ativas configuradas para testar.' };

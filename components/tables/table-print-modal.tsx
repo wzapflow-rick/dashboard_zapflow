@@ -1,11 +1,13 @@
 'use client';
 
-import React, { useRef, useMemo, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Printer, X, ChevronLeft, Smartphone } from 'lucide-react';
+import { Printer, ChevronLeft, Smartphone } from 'lucide-react';
 import { type MesaComDetalhes, type ComandaComPedidos } from '@/app/actions/tables';
 import { printThermal, getReceiptCss, getLarguraPadrao, setLarguraPadrao, type LarguraPapel } from '@/lib/thermal-print';
-import { printTableViaRawBT, isIOS, type ReciboMesa } from '@/lib/rawbt-print';
+import { printTableViaRawBT, isIOS, type ReciboComanda, type ReciboMesa } from '@/lib/rawbt-print';
+import { getCompositeTicketNames, shouldShowCompositeTicketNames } from '@/lib/expedition-item-components';
+import { parsePedidoItens, type PedidoRow } from '@/lib/types/domain';
 
 interface TablePrintModalProps {
   isOpen: boolean;
@@ -26,40 +28,31 @@ export default function TablePrintModal({ isOpen, onClose, mesa, comanda, tipo }
     setLarguraPadrao(l);
   };
 
-  // Determinar quais comandas mostrar
-  const comandasParaImprimir = tipo === 'comanda' && comanda 
-    ? [comanda] 
-    : mesa.comandas;
-
-  // Extrair todos os itens de todas as comandas selecionadas
-  const todosItens = useMemo(() => {
-    return comandasParaImprimir.flatMap((cmd) => {
-      return cmd.pedidos.flatMap((pedido: any) => {
-        try {
-          const itens = typeof pedido.itens === 'string' ? JSON.parse(pedido.itens) : pedido.itens;
-          return Array.isArray(itens) ? itens.map((item: any) => ({
-            ...item,
-            comandaNome: cmd.nome_cliente || `Comanda ${cmd.id}`,
-            pedidoId: pedido.id,
-          })) : [];
-        } catch {
-          return [];
-        }
-      });
-    });
-  }, [comandasParaImprimir]);
-
-  // A taxa de entrega e da mesa inteira, entao so soma quando imprimimos a conta
-  // da mesa (nao numa comanda individual).
-  const taxaEntrega = tipo === 'mesa' ? Number(mesa.taxa_entrega) || 0 : 0;
-
-  // Calcular total (itens + taxa de entrega)
-  const totalItens = comandasParaImprimir.reduce((acc, cmd) => {
-    return acc + cmd.pedidos.reduce((sum, p: any) => sum + (Number(p.valor_total) || 0), 0);
-  }, 0);
-  const totalGeral = totalItens + taxaEntrega;
-
   if (!isOpen) return null;
+
+  // Usar os mesmos itens e totais na prévia, no HTML impresso e no RawBT.
+  const comandasParaImprimir = tipo === 'comanda' && comanda ? [comanda] : mesa.comandas;
+  const contas: (ReciboComanda & { id: number })[] = comandasParaImprimir.map(cmd => ({
+    id: cmd.id,
+    nome: cmd.nome_cliente || `Comanda ${cmd.id}`,
+    telefone: cmd.telefone_cliente || undefined,
+    endereco: cmd.endereco_entrega || undefined,
+    subtotal: cmd.pedidos.reduce((sum, pedido) => sum + (Number(pedido.valor_total) || 0), 0),
+    itens: cmd.pedidos.flatMap((pedido: Pick<PedidoRow, 'itens' | 'tipo_entrega' | 'canal'>) => {
+      const showCompositeNames = shouldShowCompositeTicketNames(pedido);
+      return parsePedidoItens(pedido.itens).filter(item => item && typeof item === 'object').map(item => ({
+        nome: item.produto || item.nome || 'Item',
+        qtd: Number(item.quantidade) || 1,
+        preco: Number(item.preco_unitario) || Number(item.preco) || 0,
+        componentes: showCompositeNames ? getCompositeTicketNames(item) : undefined,
+        observacao: typeof item.observacao === 'string' ? item.observacao : undefined,
+      }));
+    }),
+  }));
+
+  // A taxa de entrega é da mesa inteira, não de uma comanda individual.
+  const taxaEntrega = tipo === 'mesa' ? Number(mesa.taxa_entrega) || 0 : 0;
+  const totalGeral = contas.reduce((acc, cmd) => acc + cmd.subtotal, 0) + taxaEntrega;
 
   const handlePrint = () => {
     const printContent = printRef.current;
@@ -83,28 +76,7 @@ export default function TablePrintModal({ isOpen, onClose, mesa, comanda, tipo }
       mesaNome: mesa.nome || undefined,
       taxaEntrega: taxaEntrega || undefined,
       total: totalGeral,
-      comandas: comandasParaImprimir.map((cmd) => {
-        const itens = cmd.pedidos.flatMap((pedido: any) => {
-          try {
-            const parsed = typeof pedido.itens === 'string' ? JSON.parse(pedido.itens) : pedido.itens;
-            return Array.isArray(parsed) ? parsed : [];
-          } catch {
-            return [];
-          }
-        });
-        return {
-          nome: cmd.nome_cliente || `Comanda ${cmd.id}`,
-          telefone: cmd.telefone_cliente || undefined,
-          endereco: cmd.endereco_entrega || undefined,
-          subtotal: cmd.pedidos.reduce((sum, p: any) => sum + (Number(p.valor_total) || 0), 0),
-          itens: itens.map((item: any) => ({
-            nome: item.produto || item.nome,
-            qtd: item.quantidade || 1,
-            preco: Number(item.preco_unitario) || Number(item.preco) || 0,
-            observacao: item.observacao || undefined,
-          })),
-        };
-      }),
+      comandas: contas,
     };
     printTableViaRawBT(dados, largura);
   };
@@ -166,65 +138,53 @@ export default function TablePrintModal({ isOpen, onClose, mesa, comanda, tipo }
               <hr className="zf-dash" />
 
               {/* Itens por Comanda */}
-              {comandasParaImprimir.map((cmd) => {
-                const itensComanda = cmd.pedidos.flatMap((pedido: any) => {
-                  try {
-                    const itens = typeof pedido.itens === 'string' ? JSON.parse(pedido.itens) : pedido.itens;
-                    return Array.isArray(itens) ? itens : [];
-                  } catch {
-                    return [];
-                  }
-                });
+              {contas.map((cmd) => (
+                <div key={cmd.id}>
+                  <div className="zf-section">{cmd.nome}</div>
 
-                const totalComanda = cmd.pedidos.reduce(
-                  (sum, p: any) => sum + (Number(p.valor_total) || 0), 0
-                );
+                  {(cmd.telefone || cmd.endereco) && (
+                    <div className="zf-meta">
+                      {cmd.telefone && <div>Tel: {cmd.telefone}</div>}
+                      {cmd.endereco && <div>{'>'} ENTREGA: {cmd.endereco}</div>}
+                    </div>
+                  )}
 
-                return (
-                  <div key={cmd.id}>
-                    <div className="zf-section">{cmd.nome_cliente || `Comanda ${cmd.id}`}</div>
-
-                    {(cmd.telefone_cliente || cmd.endereco_entrega) && (
-                      <div className="zf-meta">
-                        {cmd.telefone_cliente && <div>Tel: {cmd.telefone_cliente}</div>}
-                        {cmd.endereco_entrega && <div>{'>'} ENTREGA: {cmd.endereco_entrega}</div>}
+                  {cmd.itens.length > 0 ? (
+                    <>
+                      <div className="zf-ihead">
+                        <span className="zf-q">Qtd</span>
+                        <span className="zf-nm">Itens</span>
+                        <span className="zf-pr">Preço</span>
                       </div>
-                    )}
+                      {cmd.itens.map((item, idx) => (
+                        <React.Fragment key={idx}>
+                          <div className="zf-li">
+                            <span className="zf-q">{item.qtd}x</span>
+                            <span className="zf-nm">{item.nome}</span>
+                            <span className="zf-pr">{formatPrice(item.preco * item.qtd)}</span>
+                          </div>
+                          {item.componentes?.map((nome, index) => (
+                            <div key={index} className="zf-component">+ {nome}</div>
+                          ))}
+                          {item.observacao && (
+                            <div className="zf-obs">&gt; {item.observacao}</div>
+                          )}
+                        </React.Fragment>
+                      ))}
+                      <div className="zf-row zf-strong">
+                        <span>Subtotal</span>
+                        <span>{formatPrice(cmd.subtotal)}</span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="zf-meta">Nenhum item</div>
+                  )}
 
-                    {itensComanda.length > 0 ? (
-                      <>
-                        <div className="zf-ihead">
-                          <span className="zf-q">Qtd</span>
-                          <span className="zf-nm">Itens</span>
-                          <span className="zf-pr">Preço</span>
-                        </div>
-                        {itensComanda.map((item: any, idx: number) => (
-                          <React.Fragment key={idx}>
-                            <div className="zf-li">
-                              <span className="zf-q">{item.quantidade}x</span>
-                              <span className="zf-nm">{item.produto || item.nome}</span>
-                              <span className="zf-pr">{formatPrice((Number(item.preco_unitario) || Number(item.preco) || 0) * (item.quantidade || 1))}</span>
-                            </div>
-                            {item.observacao && (
-                              <div className="zf-obs">&gt; {item.observacao}</div>
-                            )}
-                          </React.Fragment>
-                        ))}
-                        <div className="zf-row zf-strong">
-                          <span>Subtotal</span>
-                          <span>{formatPrice(totalComanda)}</span>
-                        </div>
-                      </>
-                    ) : (
-                      <div className="zf-meta">Nenhum item</div>
-                    )}
-
-                    {tipo === 'mesa' && comandasParaImprimir.length > 1 && (
-                      <hr className="zf-dash" />
-                    )}
-                  </div>
-                );
-              })}
+                  {tipo === 'mesa' && contas.length > 1 && (
+                    <hr className="zf-dash" />
+                  )}
+                </div>
+              ))}
 
               {/* Taxa de entrega da mesa (quando houver) */}
               {taxaEntrega > 0 && (
@@ -238,7 +198,7 @@ export default function TablePrintModal({ isOpen, onClose, mesa, comanda, tipo }
               )}
 
               {/* Total Geral em caixa invertida */}
-              {(tipo === 'mesa' || comandasParaImprimir.length > 1 || taxaEntrega > 0) && (
+              {(tipo === 'mesa' || contas.length > 1 || taxaEntrega > 0) && (
                 <div className="zf-total">
                   <span>TOTAL</span>
                   <span>{formatPrice(totalGeral)}</span>

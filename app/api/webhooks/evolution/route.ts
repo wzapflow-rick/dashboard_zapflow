@@ -7,6 +7,8 @@ import { CRM_INSTANCE } from '@/lib/crm-consentimento';
 import { tratarMensagemCrm } from '@/lib/crm-entrada';
 import { maskPhoneForLog } from '@/lib/logger';
 import { customerHasHumanMode } from '@/lib/customer-records';
+import { renderBotGreetingMessages } from '@/lib/bot-greeting-messages';
+import { isSavedBotGreetingActive } from '@/lib/bot-greeting-config';
 
 const EVO_API_URL = process.env.EVOLUTION_API_URL || 'https://evo.wzapflow.com.br';
 const EVO_API_KEY = process.env.EVOLUTION_API_KEY || '';
@@ -460,37 +462,14 @@ async function fetchEmpresaByInstance(instanceName: string): Promise<any> {
 async function getBotConfig(empresaId: number): Promise<any> {
   const cached = botConfigCache.get(empresaId);
   if (cached && cached.expires > Date.now()) return cached.value;
-  try {
-    const config = await pg.findOne('bot_config', {
-      where: { empresa_id: empresaId }
-    }) as any;
-    
-    if (config) {
-      // Normalizar o campo bot_ativo (pode vir com diferentes nomes)
-      const botAtivo = config.bot_ativo ?? config['Bot Ativo'] ?? config['bot ativo'] ?? config.Bot_Ativo ?? config.ativo ?? true;
-      config.bot_ativo = botAtivo === true || botAtivo === 'true' || botAtivo === 1 || botAtivo === '1';
-    }
-    
-    botConfigCache.set(empresaId, { value: config, expires: Date.now() + LOOKUP_TTL_MS });
-    return config;
-  } catch (error) {
-    console.error('[BOT] Erro ao buscar config:', error);
-    return null;
-  }
-}
 
-/**
- * Gerar link do cardapio
- */
-function getCardapioLink(empresa: any): string {
-  const slug = (empresa.nome_fantasia || empresa.nome || 'loja')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  
-  return `https://cardapio.wzapflow.com.br/menu/${slug}`;
+  const config = await pg.findOne('bot_config', { where: { empresa_id: empresaId } });
+  // Loja nova ainda não ativou o bot. Não guarde ausência em cache.
+  if (!config) return null;
+
+  const value = { ...config, bot_ativo: isSavedBotGreetingActive(config) };
+  botConfigCache.set(empresaId, { value, expires: Date.now() + LOOKUP_TTL_MS });
+  return value;
 }
 
 /**
@@ -713,15 +692,15 @@ export async function POST(req: NextRequest) {
     console.log(`[BOT] Lock ativado para ${maskPhoneForLog(phone)}`);
     
     try {
-      // Buscar configuracao do bot
-      const botConfig = await getBotConfig(empresa.id);
-      
-      if (!botConfig) {
-        console.error(`[BOT] Configuracao do bot indisponivel para empresa ${empresa.id}; solicitando reenvio do webhook`);
+      let botConfig;
+      try {
+        botConfig = await getBotConfig(empresa.id);
+      } catch (error) {
+        console.error(`[BOT] Falha ao ler configuração do bot para empresa ${empresa.id}`, error);
         return NextResponse.json({ received: false, retryable: true, reason: 'bot_config_unavailable' }, { status: 503 });
       }
 
-      if (!botConfig.bot_ativo) {
+      if (!botConfig?.bot_ativo) {
         console.log(`[BOT] Bot desativado para empresa ${empresa.id}`);
         return NextResponse.json({ received: true, bot_disabled: true });
       }
@@ -738,15 +717,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ received: true, recently_contacted: true });
       }
       
-      // 5. Passou em todas as verificacoes - preenche o cache agora
-      recentContactsCache.set(lockKey, Date.now());
-      console.log(`[BOT] Cliente ${maskPhoneForLog(phone)} liberado para receber saudacao`);
-    
-      // Verificar horario de funcionamento se configurado
-      const respeitar_horario = botConfig.respeitar_horario_funcionamento ?? 
-                                botConfig['respeitar_horario_funcionamento'] ?? 
-                                false;
-      
+      // Verificar horário de funcionamento se configurado.
+      const respeitar_horario = botConfig.respeitar_horario_funcionamento ?? false;
+
       console.log(`[BOT] Respeitar horario funcionamento: ${respeitar_horario}`);
       
       let empresaAberta = true;
@@ -755,39 +728,21 @@ export async function POST(req: NextRequest) {
         console.log(`[BOT] Empresa aberta: ${empresaAberta}`);
       }
       
-      // Gerar link do cardapio
-      const linkCardapio = getCardapioLink(empresa);
-      console.log(`[BOT] Link cardapio: ${linkCardapio}`);
-      
-      // Funcao auxiliar para processar mensagem (substituir placeholders e corrigir /loja/ para /menu/)
-      const processarMensagem = (texto: string): string => {
-        return texto
-          .replace('{LINK_CARDAPIO}', linkCardapio)
-          .replace(/\/loja\//g, '/menu/');
-      };
-      
-      // Preparar mensagens
-      const mensagens: string[] = [];
-      
-      // Se empresa esta fechada e tem mensagem de fora de horario
-      if (!empresaAberta && botConfig.mensagem_fora_horario) {
-        console.log(`[BOT] Empresa fechada, enviando mensagem fora de horario`);
-        mensagens.push(processarMensagem(botConfig.mensagem_fora_horario));
+      const templates: string[] = [];
+      if (!empresaAberta) {
+        const aviso = botConfig.mensagem_fora_horario;
+        // Sem aviso válido, não cai nas mensagens de loja aberta nem consome a saudação.
+        if (typeof aviso === 'string' && aviso.trim()) templates.push(aviso);
       } else {
-        // Empresa aberta ou nao respeita horario - enviar mensagens normais
-        if (botConfig.mensagem_1_ativa && botConfig.mensagem_1_texto) {
-          mensagens.push(processarMensagem(botConfig.mensagem_1_texto));
-        }
-        
-        if (botConfig.mensagem_2_ativa && botConfig.mensagem_2_texto) {
-          mensagens.push(processarMensagem(botConfig.mensagem_2_texto));
-        }
-        
-        if (botConfig.mensagem_3_ativa && botConfig.mensagem_3_texto) {
-          mensagens.push(processarMensagem(botConfig.mensagem_3_texto));
-        }
+        if (botConfig.mensagem_1_ativa && botConfig.mensagem_1_texto) templates.push(botConfig.mensagem_1_texto);
+        if (botConfig.mensagem_2_ativa && botConfig.mensagem_2_texto) templates.push(botConfig.mensagem_2_texto);
+        if (botConfig.mensagem_3_ativa && botConfig.mensagem_3_texto) templates.push(botConfig.mensagem_3_texto);
       }
-      
+
+      const { messages: mensagens, missingMenuLink } = await renderBotGreetingMessages(templates, empresa);
+      if (missingMenuLink) {
+        console.warn(`[BOT] Mensagem com link omitida: cardápio sem endereço verificável para empresa ${empresa.id}`);
+      }
       if (mensagens.length === 0) {
         console.log(`[BOT] Nenhuma mensagem configurada para empresa ${empresa.id}`);
         return NextResponse.json({ received: true, no_messages: true });
@@ -798,6 +753,8 @@ export async function POST(req: NextRequest) {
       // diferentes (ou reenvios da Evolution), apenas UMA execucao envie a
       // saudacao. As demais sao bloqueadas aqui, ANTES de qualquer envio.
       const claimed = await tryClaimSaudacao(empresa.id, phone, COOLDOWN_HOURS * 60);
+      // Só marca o cache depois de preparar mensagens e tentar reservar o envio.
+      recentContactsCache.set(lockKey, Date.now());
       if (!claimed) {
         console.log(`[BOT] Saudacao ja reivindicada para ${maskPhoneForLog(phone)} (trava de seguranca), ignorando duplicata`);
         return NextResponse.json({ received: true, duplicate_blocked: true });

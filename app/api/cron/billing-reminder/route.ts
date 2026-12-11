@@ -5,6 +5,7 @@ import { sendRenewalReminder } from '@/lib/whatsapp';
 import { criarLinkPagamentoRenovacao } from '@/app/actions/billing-renewal';
 import { notifyBillingReminder } from '@/lib/discord';
 import { logCronRun } from '@/lib/cron-logger';
+import { readCronOrigin } from '@/lib/cron-origin';
 
 // Protege o endpoint para ser chamado apenas pelo cron (crontab da VPS)
 const CRON_SECRET = process.env.CRON_SECRET;
@@ -180,6 +181,7 @@ async function handleBillingReminder(request: NextRequest) {
 
         await logCronRun({
             jobName: 'billing-reminder',
+            origin: readCronOrigin(request.headers),
             status: 'success',
             summary,
             durationMs: Date.now() - startedAt,
@@ -195,6 +197,7 @@ async function handleBillingReminder(request: NextRequest) {
         console.error('[CRON billing-reminder] Erro:', error);
         await logCronRun({
             jobName: 'billing-reminder',
+            origin: readCronOrigin(request.headers),
             status: 'error',
             summary: { error: error?.message ?? 'erro desconhecido' },
         });

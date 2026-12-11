@@ -1,3 +1,4 @@
+import { hasCompanyLoyalty } from '@/lib/loyalty-access';
 import type { PoolClient, QueryResultRow } from 'pg';
 import { readReservedUsage, stockFreeForOrder } from '@/lib/order-stock-reservation';
 import { pg } from '@/lib/postgres';
@@ -171,7 +172,7 @@ export async function applyOrderCompletion(client: PoolClient, order: PedidoRow,
   const { rows: [schema] } = await client.query<{ installed: boolean }>(
     "SELECT to_regclass('loyalty_config') IS NOT NULL AND to_regclass('loyalty_points') IS NOT NULL AS installed",
   );
-  if (!schema?.installed) return;
+  if (!schema?.installed || !(await hasCompanyLoyalty(Number(order.empresa_id), client))) return;
   await client.query(
     `INSERT INTO loyalty_points (empresa_id, cliente_telefone, pontos_acumulados)
      SELECT empresa_id, $2, FLOOR($3::numeric * pontos_por_real)::integer

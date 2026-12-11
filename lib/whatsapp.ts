@@ -1,5 +1,6 @@
 import { getOrderCreatedMessage, getOwnerNewOrderMessage, getStatusMessage, WhatsAppMessages } from '@/llm/messages';
 import { getTrackingPath } from '@/lib/order-tracking';
+import type { SignupPasswordHint } from '@/lib/signup-password-hint';
 
 const EVO_API_URL = process.env.EVOLUTION_API_URL || process.env.EVOLUTION_URL || 'https://evo.wzapflow.com.br';
 const EVO_API_KEY = process.env.EVOLUTION_API_KEY || '';
@@ -108,7 +109,7 @@ async function evoSendText(instanceName: string, number: string, text: string): 
         }
 
         if (!retryable || attempt === SEND_MAX_ATTEMPTS) break;
-        console.warn(`[WhatsApp] ${instanceName}: tentativa ${attempt} falhou (${last.error}), tentando de novo`);
+        console.warn('[WhatsApp] Nova tentativa de envio:', { attempt, status: last.status });
         await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
     }
 
@@ -139,18 +140,15 @@ export async function sendWhatsAppMessageDetailed(
         const normalized = normalizeBrazilPhone(phone);
         if (!normalized) {
             const error = `telefone invalido: "${phone}"`;
-            console.error(`[WhatsApp] ${error}`);
+            console.error('[WhatsApp] Telefone inválido');
             return { success: false, status: 0, error };
         }
         const formattedPhone = `${normalized}@s.whatsapp.net`;
 
-        console.log(`[WhatsApp] Enviando para: ${formattedPhone}`);
-        console.log(`[WhatsApp] Mensagem: ${message.substring(0, 50)}...`);
-
         const send = await evoSendText(EVO_INSTANCE, formattedPhone, message);
         const { result, rawText } = send;
         const response = { ok: send.ok, status: send.status };
-        console.log(`[WhatsApp] Resposta (${response.status}):`, JSON.stringify(result ?? send.error).substring(0, 200));
+        console.log('[WhatsApp] Status do envio:', response.status);
 
         if (response.ok) {
             return { success: true, status: response.status, error: null };
@@ -179,7 +177,7 @@ export async function sendWhatsAppMessageDetailed(
         return { success: false, status: response.status, error };
     } catch (error: any) {
         const msg = error?.message ?? 'erro de rede';
-        console.error('[WhatsApp] Erro ao enviar:', error);
+        console.error('[WhatsApp] Erro ao enviar');
         return { success: false, status: 0, error: msg };
     }
 }
@@ -314,7 +312,7 @@ export async function sendWhatsAppMessageFromInstance(
 
         return { success: true };
     } catch (error: any) {
-        console.error('[WhatsApp] Erro ao enviar:', error);
+        console.error('[WhatsApp] Erro ao enviar');
         return { success: false, error: error.message || 'Erro desconhecido' };
     }
 }
@@ -401,7 +399,7 @@ export async function sendWelcomeMessage(
     nome: string,
     email: string,
     plano: string,
-    senha?: string
+    passwordHint: SignupPasswordHint | null
 ): Promise<boolean> {
     const planNames: Record<string, string> = {
         start: 'Start',
@@ -412,7 +410,7 @@ export async function sendWelcomeMessage(
     
     const planName = planNames[plano] || plano;
     
-    const senhaInfo = senha ? `\n🔑 Senha: ${senha}` : '';
+    const senhaInfo = passwordHint ? `\n🔑 Final da senha: \`\`\` ${passwordHint} \`\`\`` : '';
     
     const message = `🎉 Bem-vindo ao ZapFlash, ${nome}!
 
@@ -420,6 +418,7 @@ Sua conta foi ativada com sucesso — agora é hora de começar a vender mais �
 
 📦 Plano: ${planName}
 📧 E-mail: ${email}${senhaInfo}
+Para entrar, use a senha completa que você criou no cadastro.
 
 🔗 Acesse seu painel:
 ${BASE_URL}
@@ -441,17 +440,14 @@ Boas vendas!
 export async function sendTrialWelcomeMessage(
     phone: string,
     nome: string,
-    email: string,
-    senha?: string
+    email: string
 ): Promise<boolean> {
-    const senhaInfo = senha ? `\n🔑 Senha: ${senha}` : '';
-    
     const message = `🎉 Bem-vindo ao ZapFlash, ${nome}!
 
 Sua conta TRIAL foi criada com sucesso — você tem 7 dias GRÁTIS para testar tudo! 🚀
 
 📦 Plano: Parceria (Trial)
-📧 E-mail: ${email}${senhaInfo}
+📧 E-mail: ${email}
 ⏰ Período: 7 dias grátis
 
 🔗 Acesse seu painel:

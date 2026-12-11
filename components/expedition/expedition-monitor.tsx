@@ -1,10 +1,14 @@
+'use client';
+
 import React, { useState, useEffect, useCallback } from 'react';
-import { Search, Printer, Eye, WifiOff, RefreshCw, CloudOff, Cloud, Keyboard } from 'lucide-react';
+import { Search, Printer, RefreshCw, CloudOff, Cloud, Keyboard } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import { KanbanColumn } from '@/components/expedition/kanban-column';
 import { DRIVER_REQUIRED_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, getOrderFulfillment, isOrderOnRoute, nextExpeditionStatus } from '@/lib/order-fulfillment';
 import { cancelOrderFromExpedition, getOrders, updateOrderStatus, verificarEstoqueDoPedido } from '@/app/actions/orders';
 import { checkExpeditionPix } from '@/app/actions/mercadopago';
+// O ticket precisa estar carregado junto com o painel para abrir mesmo sem rede.
+import PrintModal from '@/components/expedition/print-modal';
 import RegisterCustomerModal from '@/components/expedition/register-customer-modal';
 import StockWarningModal from '@/components/expedition/stock-warning-modal';
 import OrderDetailsModal from '@/components/expedition/order-details-modal';
@@ -12,16 +16,15 @@ import EditOrderModal from '@/components/expedition/edit-order-modal';
 import { toast } from 'sonner';
 import { Plus } from 'lucide-react';
 import OrderCreatorModal from '@/components/modals/order-creator-modal';
+import { toCachedExpeditionOrder } from '@/lib/expedition-cache';
+import { EXPEDITION_ORDERS_TTL_MS } from '@/lib/offline-store';
 import { useOffline } from '@/hooks/use-offline';
 import { useActionFeedback } from '@/components/ui/action-feedback';
 import { ContextualBanner } from '@/components/ui/contextual-banner';
-import { getOnboardingStatus, OnboardingStatus } from '@/app/actions/onboarding-status';
+import { getOnboardingStatus, type OnboardingStatus } from '@/app/actions/onboarding-status';
+import { PAYMENT_SETTINGS_URL } from '@/lib/payment-setup-status';
 import { PIX_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-pix';
 import { EARLY_SCHEDULE_MESSAGE, scheduledOrderMoveError, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
-
-const PrintModal = dynamic(() => import('@/components/expedition/print-modal'), {
-  ssr: false,
-});
 
 const CancelOrderModal = dynamic(() => import('@/components/expedition/cancel-order-modal'), {
   ssr: false,
@@ -37,6 +40,9 @@ const columns = [
   { id: 'finalizado', title: 'Concluídos', color: 'green' },
   { id: 'cancelado', title: 'Cancelados', color: 'gray' },
 ];
+
+const belongsToColumn = (status: string, column: string) =>
+  column === 'entrega' ? isOrderOnRoute(status) : status === column;
 
 function playNotificationSound() {
   try {
@@ -61,13 +67,16 @@ function playNotificationSound() {
   }
 }
 
-export default function ExpeditionMonitor() {
+type BoardLoadState = 'loading' | 'live' | 'saved' | 'unavailable';
+
+export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }) {
   const [orders, setOrders] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [boardState, setBoardState] = useState<BoardLoadState>('loading');
+  const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
-  const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
-  const [selectedOrderForPrint, setSelectedOrderForPrint] = useState<any>(null);
+  const [printOrderId, setPrintOrderId] = useState<number | null>(null);
+  const isPrintModalOpen = printOrderId != null;
   const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
   const [selectedOrderForRegister, setSelectedOrderForRegister] = useState<any>(null);
   const [isStockModalOpen, setIsStockModalOpen] = useState(false);
@@ -79,7 +88,6 @@ export default function ExpeditionMonitor() {
   const [selectedOrderForDetails, setSelectedOrderForDetails] = useState<any>(null);
   const [isCancelModalOpen, setIsCancelModalOpen] = useState(false);
   const [orderToCancel, setOrderToCancel] = useState<number | null>(null);
-  const [usingCache, setUsingCache] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [selectedOrderForEdit, setSelectedOrderForEdit] = useState<any>(null);
   const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatus | null>(null);
@@ -89,10 +97,9 @@ export default function ExpeditionMonitor() {
     isOnline, 
     isOfflineReady, 
     pendingCount, 
-    getCachedOrders, 
-    cacheOrders: saveOrdersToCache,
+    getCachedExpeditionSnapshot,
+    cacheExpeditionSnapshot,
     forceSync,
-    isSyncing 
   } = useOffline();
 
   // Hook de feedback flutuante
@@ -104,17 +111,24 @@ export default function ExpeditionMonitor() {
   }, []);
 
   const requestNumber = React.useRef(0);
+  const latestServerSnapshot = React.useRef<{
+    requestedAt: number;
+    orders: Awaited<ReturnType<typeof getOrders>>;
+  } | null>(null);
   const previousOnlineSchedules = React.useRef<Map<number, boolean> | null>(null);
 
   const loadOrders = useCallback(async () => {
     const request = ++requestNumber.current;
+    const requestedAt = performance.timeOrigin + performance.now();
+    setRefreshing(true);
     try {
       // Tenta buscar do servidor
       if (navigator.onLine === false) throw new Error('Painel offline');
-      const data = await getOrders();
+      const data = await getOrders(cacheScope);
       if (request !== requestNumber.current) return;
+      latestServerSnapshot.current = { requestedAt, orders: data };
       setOrders(data);
-      setUsingCache(false);
+      setBoardState('live');
 
       // Novos pedidos são avisados pelo cabeçalho, inclusive nesta tela.
       // Aqui avisamos só a liberação de agendamentos entre duas leituras do servidor.
@@ -128,51 +142,32 @@ export default function ExpeditionMonitor() {
         toast.info(dueCount === 1 ? 'Um pedido agendado já pode ser liberado.' : 'Há pedidos agendados prontos para liberar.');
       }
       
-      // Salva no cache para uso offline
-      if (isOfflineReady && data && data.length > 0) {
-        await saveOrdersToCache(data.map((o: any) => ({
-          id: o.id,
-          codigo: o.codigo,
-          status: o.status,
-          tipo_entrega: o.tipo_entrega,
-          endereco_entrega: o.endereco_entrega,
-          bairro_entrega: o.bairro_entrega,
-          entregador_id: o.entregador_id,
-          data_agendamento: o.data_agendamento,
-          agendamento_liberado: o.agendamento_liberado,
-          aguarda_confirmacao_pix: o.aguarda_confirmacao_pix,
-          status_pix_expedicao: o.status_pix_expedicao,
-          aguarda_cartao_agendado: o.aguarda_cartao_agendado,
-          cliente_nome: o.cliente_nome,
-          cliente_telefone: o.cliente_telefone,
-          total: o.total,
-          created_at: o.created_at,
-          items: o.items,
-          endereco: o.endereco,
-          observacao: o.observacao,
-        })));
+      // Uma resposta vazia também é um retrato válido e substitui os pedidos antigos.
+      if (isOfflineReady) {
+        await cacheExpeditionSnapshot(cacheScope, {
+          requestedAt, orders: data.map(toCachedExpeditionOrder),
+        }).catch(error => {
+          console.error('Erro ao salvar pedidos offline:', error);
+        });
       }
     } catch (err) {
       if (request !== requestNumber.current) return;
       console.error('Erro ao carregar pedidos:', err);
       
-      // Se falhar e tivermos cache, usa os dados do cache
-      if (isOfflineReady) {
-        try {
-          const cachedData = await getCachedOrders();
-          if (request === requestNumber.current && cachedData && cachedData.length > 0) {
-            setOrders(cachedData);
-            setUsingCache(true);
-            toast.warning('Usando dados offline. Algumas informacoes podem estar desatualizadas.');
-          }
-        } catch (cacheErr) {
-          console.error('Erro ao buscar cache:', cacheErr);
-        }
-      }
+      const persisted = isOfflineReady ? await getCachedExpeditionSnapshot(cacheScope).catch(cacheErr => {
+        console.error('Erro ao buscar cache:', cacheErr);
+        return null;
+      }) : null;
+      if (request !== requestNumber.current) return;
+      const latest = latestServerSnapshot.current;
+      const local = latest && requestedAt - latest.requestedAt <= EXPEDITION_ORDERS_TTL_MS ? latest : null;
+      const fallback = local && (!persisted || local.requestedAt >= persisted.requestedAt) ? local : persisted;
+      setOrders(fallback?.orders ?? []);
+      setBoardState(fallback ? 'saved' : 'unavailable');
     } finally {
-      if (request === requestNumber.current) setLoading(false);
+      if (request === requestNumber.current) setRefreshing(false);
     }
-  }, [isOfflineReady, getCachedOrders, saveOrdersToCache]);
+  }, [isOfflineReady, getCachedExpeditionSnapshot, cacheExpeditionSnapshot, cacheScope]);
 
   useEffect(() => {
     let cancelled = false;
@@ -217,11 +212,11 @@ export default function ExpeditionMonitor() {
 
   // Filtra pedidos pela busca
   const filteredOrders = React.useMemo(() => {
-    if (!searchQuery.trim()) return orders;
-    
     const query = searchQuery.toLowerCase().trim();
     return orders.filter(order => {
-      const clienteName = (order.cliente_nome || '').toLowerCase();
+      if (!columns.some(column => belongsToColumn(order.status, column.id))) return false;
+      if (!query) return true;
+      const clienteName = (order.nome_cliente || order.cliente_nome || '').toLowerCase();
       const clientePhone = (order.telefone_cliente || order.cliente_telefone || '').toLowerCase();
       const orderId = String(order.id || '');
       const codigo = String(order.codigo || '').toLowerCase();
@@ -236,6 +231,8 @@ export default function ExpeditionMonitor() {
       );
     });
   }, [orders, searchQuery]);
+
+  const visibleSelection = filteredOrders.find(order => order.id === selectedOrderId);
 
   // Auto-scroll para o card selecionado quando navegar com teclado
   useEffect(() => {
@@ -321,10 +318,17 @@ export default function ExpeditionMonitor() {
     }
   };
 
-  const openPrintModal = (order: any) => {
-    setSelectedOrderForPrint(JSON.parse(JSON.stringify(order)));
-    setIsPrintModalOpen(true);
-  };
+  const openPrintModal = useCallback((order: { id: number }) => {
+    setPrintOrderId(order.id);
+  }, []);
+
+  const openSelectedOrderPrint = useCallback(() => {
+    if (!visibleSelection) {
+      toast.info('Selecione um pedido visível no quadro para abrir a prévia.');
+      return;
+    }
+    openPrintModal(visibleSelection);
+  }, [visibleSelection, openPrintModal]);
 
   const openRegisterModal = (order: any) => {
     setSelectedOrderForRegister(JSON.parse(JSON.stringify(order)));
@@ -411,54 +415,68 @@ export default function ExpeditionMonitor() {
     }
   };
 
-  const handleConfirmPrint = () => {
-    console.log(`Imprimindo pedido ${selectedOrderForPrint?.id}`);
-    setIsPrintModalOpen(false);
-    setSelectedOrderForPrint(null);
-  };
-
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
       if (event.target instanceof HTMLElement && event.target.closest('input, textarea, button, a, select, [contenteditable]')) return;
       if (isPrintModalOpen || isRegisterModalOpen || isStockModalOpen || isOrderCreatorOpen || isDetailsOpen || isCancelModalOpen || isEditModalOpen) return;
 
-      const activeOrders = filteredOrders.filter(order => order.status !== 'finalizado' && order.status !== 'cancelado');
-      if (activeOrders.length === 0) return;
-      const currentIndex = selectedOrderId ? activeOrders.findIndex(order => order.id === selectedOrderId) : -1;
-
-      if (event.key === 'ArrowDown' || event.key === 'j') {
-        event.preventDefault();
-        const nextIndex = currentIndex === -1 ? 0 : Math.min(currentIndex + 1, activeOrders.length - 1);
-        setSelectedOrderId(activeOrders[nextIndex]?.id || null);
-      } else if (event.key === 'ArrowUp' || event.key === 'k') {
-        event.preventDefault();
-        const nextIndex = currentIndex === -1 ? activeOrders.length - 1 : Math.max(currentIndex - 1, 0);
-        setSelectedOrderId(activeOrders[nextIndex]?.id || null);
-      } else if (event.key === 'Escape') {
+      const key = event.key.toLowerCase();
+      if (key === 'escape' && selectedOrderId != null) {
         event.preventDefault();
         setSelectedOrderId(null);
-      } else if (event.key === 'Enter' && selectedOrderId) {
+        return;
+      }
+      if (!event.repeat && selectedOrderId != null) {
+        if (key === 'p') {
+          event.preventDefault();
+          openSelectedOrderPrint();
+          return;
+        }
+        if (key === 'd' && visibleSelection) {
+          event.preventDefault();
+          openDetailsModal(visibleSelection);
+          return;
+        }
+        if (key === 'e' && visibleSelection && ['pendente', 'preparando'].includes(visibleSelection.status)) {
+          event.preventDefault();
+          openEditModal(visibleSelection);
+          return;
+        }
+      }
+
+      const activeOrders = filteredOrders.filter(order => order.status !== 'finalizado' && order.status !== 'cancelado');
+      if (activeOrders.length === 0) return;
+      const currentIndex = activeOrders.findIndex(order => order.id === selectedOrderId);
+
+      if (key === 'arrowdown' || key === 'j') {
         event.preventDefault();
-        const order = activeOrders.find(item => item.id === selectedOrderId);
-        if (order) handleMoveOrder(order.id, order.status);
-      } else if ((event.key === 'p' || event.key === 'P') && selectedOrderId) {
+        const nextIndex = currentIndex === -1 ? 0 : Math.min(currentIndex + 1, activeOrders.length - 1);
+        setSelectedOrderId(activeOrders[nextIndex]?.id ?? null);
+      } else if (key === 'arrowup' || key === 'k') {
         event.preventDefault();
-        const order = orders.find(item => item.id === selectedOrderId);
-        if (order) openPrintModal(order);
-      } else if ((event.key === 'e' || event.key === 'E') && selectedOrderId) {
+        const nextIndex = currentIndex === -1 ? activeOrders.length - 1 : Math.max(currentIndex - 1, 0);
+        setSelectedOrderId(activeOrders[nextIndex]?.id ?? null);
+      } else if (key === 'enter' && !event.repeat && currentIndex !== -1) {
         event.preventDefault();
-        const order = orders.find(item => item.id === selectedOrderId);
-        if (order && (order.status === 'pendente' || order.status === 'preparando')) openEditModal(order);
-      } else if ((event.key === 'd' || event.key === 'D') && selectedOrderId) {
-        event.preventDefault();
-        const order = orders.find(item => item.id === selectedOrderId);
-        if (order) openDetailsModal(order);
+        const order = activeOrders[currentIndex];
+        void handleMoveOrder(order.id, order.status);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [filteredOrders, orders, selectedOrderId, isPrintModalOpen, isRegisterModalOpen, isStockModalOpen, isOrderCreatorOpen, isDetailsOpen, isCancelModalOpen, isEditModalOpen]);
+  }, [filteredOrders, visibleSelection, selectedOrderId, openSelectedOrderPrint, isPrintModalOpen, isRegisterModalOpen, isStockModalOpen, isOrderCreatorOpen, isDetailsOpen, isCancelModalOpen, isEditModalOpen]);
+
+  const live = isOnline && boardState === 'live';
+  const usingSavedOrders = boardState === 'saved' || (!isOnline && boardState === 'live');
+  // A ficha fica aberta, mas não usa o pagamento antigo se o pedido sumir do quadro.
+  const currentDetailsOrder = isDetailsOpen && selectedOrderForDetails
+    ? orders.find(order => order.id === selectedOrderForDetails.id)
+    : undefined;
+  const hasBoard = boardState === 'live' || boardState === 'saved';
+  const availabilityLabel = live ? 'Live' : usingSavedOrders ? 'Dados salvos' : !isOnline
+    ? 'Offline' : boardState === 'loading' ? 'Carregando' : 'Sem atualização';
 
   return (
     <>
@@ -470,22 +488,14 @@ export default function ExpeditionMonitor() {
             <h2 className="text-lg sm:text-xl font-bold text-slate-950 dark:text-white dark:font-extrabold">
               Monitor de Expedição
             </h2>
-            {isOnline ? (
-              <span className="px-3 py-1.5 rounded-full bg-slate-100 dark:bg-gradient-to-r dark:from-emerald-900/75 dark:to-teal-500/25 text-[10px] sm:text-xs font-bold text-slate-700 dark:text-emerald-300 uppercase tracking-wide border border-slate-200 dark:border-emerald-500/50 backdrop-blur-sm flex items-center gap-1.5">
-                <Cloud className="size-3" />
-                Live
-              </span>
-            ) : (
-              <span className="px-3 py-1.5 rounded-full bg-amber-100 dark:bg-gradient-to-r dark:from-amber-900/75 dark:to-orange-500/25 text-[10px] sm:text-xs font-bold text-amber-700 dark:text-amber-300 uppercase tracking-wide border border-amber-200 dark:border-amber-500/50 backdrop-blur-sm flex items-center gap-1.5 animate-pulse">
-                <CloudOff className="size-3" />
-                Offline
-              </span>
-            )}
-            {usingCache && (
-              <span className="px-2 py-1 rounded-full bg-blue-100 dark:bg-blue-900/50 text-[10px] font-medium text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-500/50">
-                Dados salvos
-              </span>
-            )}
+            <span role="status" className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] font-bold uppercase tracking-wide sm:text-xs ${
+              live ? 'border-slate-200 bg-slate-100 text-slate-700 dark:border-emerald-500/50 dark:bg-emerald-900/75 dark:text-emerald-300'
+                : usingSavedOrders ? 'border-blue-200 bg-blue-100 text-blue-700 dark:border-blue-800 dark:bg-blue-900/50 dark:text-blue-300'
+                : 'border-amber-200 bg-amber-100 text-amber-800 dark:border-amber-500/50 dark:bg-amber-900/75 dark:text-amber-300'
+            }`}>
+              {live ? <Cloud className="size-3" aria-hidden="true" /> : <CloudOff className="size-3" aria-hidden="true" />}
+              {availabilityLabel}
+            </span>
             {pendingCount > 0 && (
               <span className="px-2 py-1 rounded-full bg-orange-100 dark:bg-orange-900/50 text-[10px] font-medium text-orange-700 dark:text-orange-300 border border-orange-200 dark:border-orange-500/50 flex items-center gap-1">
                 <RefreshCw className="size-3" aria-hidden="true" />
@@ -493,7 +503,9 @@ export default function ExpeditionMonitor() {
               </span>
             )}
           </div>
-          <button className="sm:hidden size-9 flex items-center justify-center rounded-lg bg-slate-100 dark:bg-zinc-900/80 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-zinc-800 transition-all duration-200 hover:shadow-lg">
+          <button type="button" aria-label="Prévia de impressão do pedido selecionado"
+            onClick={openSelectedOrderPrint}
+            className="sm:hidden size-9 flex items-center justify-center rounded-lg bg-slate-100 dark:bg-zinc-900/80 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-zinc-800 transition-all duration-200 hover:shadow-lg">
             <Printer className="size-5" />
           </button>
         </div>
@@ -523,7 +535,9 @@ export default function ExpeditionMonitor() {
             <span className="text-slate-300 dark:text-slate-600">|</span>
             <span className="font-medium">P E D</span>
           </div>
-          <button className="hidden sm:flex size-9 items-center justify-center rounded-lg bg-slate-100 dark:bg-zinc-900/80 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-zinc-800 transition-all duration-200 hover:shadow-lg">
+          <button type="button" aria-label="Prévia de impressão do pedido selecionado"
+            onClick={openSelectedOrderPrint}
+            className="hidden sm:flex size-9 items-center justify-center rounded-lg bg-slate-100 dark:bg-zinc-900/80 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-zinc-800 transition-all duration-200 hover:shadow-lg">
             <Printer className="size-5" />
           </button>
         </div>
@@ -531,10 +545,14 @@ export default function ExpeditionMonitor() {
 
       {/* Banners contextuais */}
       <div className="flex shrink-0 flex-col gap-2 px-4 pt-4 sm:px-8">
-        {onboardingStatus && !onboardingStatus.hasMercadoPago && (
-          <ContextualBanner 
-            type="mercadopago" 
-            dismissKey="expedition_mp_banner"
+        {onboardingStatus?.paymentSetup.notice && (
+          <ContextualBanner
+            type="custom"
+            title={onboardingStatus.paymentSetup.notice.title}
+            description={onboardingStatus.paymentSetup.notice.description}
+            actionLabel="Revisar pagamentos"
+            actionUrl={PAYMENT_SETTINGS_URL}
+            dismissKey={`expedition_payment_${onboardingStatus.paymentSetup.notice.kind}`}
           />
         )}
         {onboardingStatus && !onboardingStatus.hasWhatsApp && (
@@ -545,12 +563,37 @@ export default function ExpeditionMonitor() {
         )}
       </div>
 
-      <div
+      {(usingSavedOrders || boardState === 'unavailable') && (
+        <div className="mx-4 mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/60 bg-amber-50 p-3 text-sm text-amber-950 sm:mx-8 dark:border-amber-500/40 dark:bg-amber-950/50 dark:text-amber-100">
+          <p role="status">
+            {usingSavedOrders
+              ? orders.length === 0
+                ? 'A última lista salva estava vazia. Pode haver pedidos novos.'
+                : 'Mostrando a última lista salva. Os pedidos podem ter mudado.'
+              : 'Não foi possível carregar os pedidos. Não há uma lista recente salva.'}
+          </p>
+          <button type="button" onClick={() => void loadOrders()} disabled={refreshing}
+            className="rounded-md bg-amber-200 px-3 py-1 font-medium text-amber-950 disabled:opacity-60">
+            {refreshing ? 'Atualizando…' : 'Tentar novamente'}
+          </button>
+        </div>
+      )}
+      {boardState === 'loading' && (
+        <p role="status" className="px-4 py-4 text-sm text-slate-600 sm:px-8 dark:text-slate-300">Carregando pedidos…</p>
+      )}
+      {live && orders.length === 0 && (
+        <p role="status" className="px-4 py-4 text-sm text-slate-600 sm:px-8 dark:text-slate-300">Nenhum pedido no quadro.</p>
+      )}
+      {hasBoard && orders.length > 0 && filteredOrders.length === 0 && (
+        <p role="status" className="px-4 py-4 text-sm text-slate-600 sm:px-8 dark:text-slate-300">Nenhum pedido corresponde à busca.</p>
+      )}
+
+      {hasBoard && <div
         className="custom-scrollbar flex min-h-0 min-w-0 flex-1 items-stretch gap-4 overflow-x-auto overflow-y-hidden rounded-b-xl border-x border-b border-slate-200 bg-gradient-to-br from-slate-50 via-slate-50 to-slate-100 p-4 dark:border-zinc-800/50 dark:from-zinc-950 dark:via-zinc-950 dark:to-zinc-950 sm:gap-6 sm:p-6"
         aria-label="Quadro Kanban de pedidos"
       >
         {columns.map((col) => {
-          const columnOrders = filteredOrders.filter(o => col.id === 'entrega' ? isOrderOnRoute(o.status) : o.status === col.id);
+          const columnOrders = filteredOrders.filter(o => belongsToColumn(o.status, col.id));
           return (
             <KanbanColumn
               key={col.id}
@@ -564,7 +607,7 @@ export default function ExpeditionMonitor() {
               }}
               onRegisterCustomer={openRegisterModal}
               onOpenDetails={openDetailsModal}
-              onCheckPix={isOnline && !usingCache ? handleCheckPix : undefined}
+              onCheckPix={live ? handleCheckPix : undefined}
               onCancelOrder={handleCancelOrder}
               onEditOrder={openEditModal}
               selectedOrderId={selectedOrderId}
@@ -572,13 +615,14 @@ export default function ExpeditionMonitor() {
             />
           );
         })}
-      </div>
+      </div>}
 
       {isPrintModalOpen && (
         <PrintModal
           isOpen={isPrintModalOpen}
-          onClose={() => setIsPrintModalOpen(false)}
-          order={selectedOrderForPrint}
+          onClose={() => setPrintOrderId(null)}
+          order={orders.find(order => order.id === printOrderId) ?? null}
+          usingSavedOrders={usingSavedOrders}
         />
       )}
 
@@ -627,7 +671,9 @@ export default function ExpeditionMonitor() {
             setIsDetailsOpen(false);
             setSelectedOrderForDetails(null);
           }}
-          order={selectedOrderForDetails}
+          order={currentDetailsOrder ?? selectedOrderForDetails}
+          usingSavedOrders={usingSavedOrders}
+          showingOpeningSnapshot={!currentDetailsOrder}
         />
       )}
 

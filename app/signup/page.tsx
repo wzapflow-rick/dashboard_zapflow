@@ -21,6 +21,7 @@ const planDetails: Record<string, { name: string; price: number; trialDays?: num
       'Painel Kanban basico',
       'Pix + Cartoes',
       'Taxa Fixa por bairro',
+      'Cupons de desconto',
       'Suporte por email',
       '7 dias gratis para testar',
     ],
@@ -33,6 +34,7 @@ const planDetails: Record<string, { name: string; price: number; trialDays?: num
       'Painel Kanban basico',
       'Pix + Cartoes',
       'Taxa Fixa por bairro',
+      'Cupons de desconto',
       'Suporte por email',
     ],
   },
@@ -44,7 +46,6 @@ const planDetails: Record<string, { name: string; price: number; trialDays?: num
       'Painel com notificacao WhatsApp',
       'Taxa por Google Maps',
       'Agente de IA no WhatsApp',
-      'Cupons de desconto',
       'Suporte prioritario',
     ],
   },
@@ -149,7 +150,7 @@ function SignupContent() {
         setLoading(false);
       }
     } catch (err) {
-      console.error('Erro no signup:', err);
+      console.error('Erro no signup');
       setError('Erro ao processar. Tente novamente.');
       setLoading(false);
     }

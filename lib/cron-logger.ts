@@ -1,4 +1,5 @@
 import { pg } from '@/lib/postgres';
+import type { CronOrigin } from '@/lib/cron-origin';
 
 /**
  * @file lib/cron-logger.ts
@@ -29,6 +30,7 @@ export interface CronLogEntry {
     status: 'success' | 'error';
     summary?: Record<string, unknown>;
     durationMs?: number;
+    origin?: CronOrigin | null;
 }
 
 /**
@@ -42,7 +44,7 @@ export async function logCronRun(entry: CronLogEntry): Promise<void> {
             [
                 entry.jobName,
                 entry.status,
-                JSON.stringify(entry.summary ?? {}),
+                JSON.stringify({ ...entry.summary, trigger_origin: entry.origin ?? undefined }),
                 entry.durationMs ?? null,
             ]
         );
@@ -62,18 +64,20 @@ export interface CronLastRun {
 /**
  * Retorna o ultimo registro de cada cron (um por job_name).
  */
-export async function getLastCronRuns(): Promise<CronLastRun[]> {
+export async function getLastCronRuns(origin?: CronOrigin): Promise<CronLastRun[]> {
     try {
         const rows = await pg.raw<CronLastRun>(
             `SELECT DISTINCT ON (job_name)
-                job_name, status, summary, duration_ms, created_at
+                job_name, status, summary - '_watchdog_resume' AS summary, duration_ms, created_at
              FROM cron_logs
-             ORDER BY job_name, created_at DESC`
+             WHERE ($1::text IS NULL OR summary->>'trigger_origin' = $1)
+             ORDER BY job_name, created_at DESC, id DESC`,
+            [origin ?? null],
         );
         return rows || [];
-    } catch (error: any) {
-        console.warn(`[cron-logger] Falha ao ler cron_logs: ${error?.message}`);
-        return [];
+    } catch {
+        console.warn('[cron-logger] Falha ao consultar o status das rotinas');
+        throw new Error('Não foi possível consultar o status das rotinas.');
     }
 }
 
@@ -83,7 +87,7 @@ export async function getLastCronRuns(): Promise<CronLastRun[]> {
 export async function getCronHistory(jobName: string, limit = 10): Promise<CronLastRun[]> {
     try {
         const rows = await pg.raw<CronLastRun>(
-            `SELECT job_name, status, summary, duration_ms, created_at
+            `SELECT job_name, status, summary - '_watchdog_resume' AS summary, duration_ms, created_at
              FROM cron_logs
              WHERE job_name = $1
              ORDER BY created_at DESC
@@ -91,8 +95,31 @@ export async function getCronHistory(jobName: string, limit = 10): Promise<CronL
             [jobName, limit]
         );
         return rows || [];
-    } catch (error: any) {
-        console.warn(`[cron-logger] Falha ao ler historico de "${jobName}": ${error?.message}`);
-        return [];
+    } catch {
+        console.warn('[cron-logger] Falha ao consultar o histórico da rotina');
+        throw new Error('Não foi possível consultar o histórico da rotina.');
+    }
+}
+
+
+/** Último ponto de retomada, por origem. Registros antigos ou sem checkpoint não são usados. */
+export async function getWatchdogResumeCursor(origin: CronOrigin | null): Promise<number | null> {
+    try {
+        const rows = await pg.raw<{ resume_id: unknown }>(
+            `SELECT summary->'_watchdog_resume' AS resume_id
+               FROM cron_logs
+              WHERE job_name = 'evolution-watchdog'
+                AND summary ? '_watchdog_resume'
+                AND (summary->>'trigger_origin') IS NOT DISTINCT FROM $1::text
+                AND created_at >= now() - interval '1 day'
+              ORDER BY created_at DESC, id DESC
+              LIMIT 1`,
+            [origin],
+        );
+        const id = rows[0]?.resume_id;
+        return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null;
+    } catch {
+        console.warn('[cron-logger] Não foi possível consultar o ponto de retomada');
+        return null;
     }
 }

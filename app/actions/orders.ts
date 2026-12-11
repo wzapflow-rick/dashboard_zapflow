@@ -39,9 +39,14 @@ import {
 import { readReservedUsage, stockFreeForOrder } from '@/lib/order-stock-reservation';
 import { reservePublicOrderStock } from '@/lib/public-checkout-stock';
 import { collectOrderStock } from '@/lib/order-completion-effects';
+import { ORDER_CREATED_INSTANT } from '@/lib/order-date-sql';
+import { getExpeditionCacheScope } from '@/lib/expedition-cache';
+import { MANUAL_ORDER_CHANNEL } from '@/lib/expedition-item-components';
+import { getExpeditionOrderOrigin, type ExpeditionOrderOrigin } from '@/lib/expedition-order-origin';
 
 export interface OrderWithClient {
     id: number;
+    empresa_nome: string | null;
     status: string;
     valor_total: PedidoRow['valor_total'];
     subtotal: PedidoRow['subtotal'];
@@ -59,6 +64,7 @@ export interface OrderWithClient {
     endereco_entrega: string;
     bairro_entrega: string;
     tipo_entrega: string;
+    numero_mesa: number | null;
     forma_pagamento: string | null;
     aguarda_confirmacao_pix: boolean;
     status_pix_expedicao: ExpeditionPixStatus | null;
@@ -69,6 +75,7 @@ export interface OrderWithClient {
     itens: PedidoRow['itens'];
     cupom_id: PedidoRow['cupom_id'];
     canal: string;
+    origem_expedicao: ExpeditionOrderOrigin | null;
     nome_cliente: string | null;
     is_recorrente: boolean;
     entregador_nome: string | null;
@@ -125,16 +132,19 @@ export async function getPendingOrderIds(): Promise<number[] | null> {
     }
 }
 
-export async function getOrders(): Promise<OrderWithClient[]> {
+export async function getOrders(expeditionCacheScope?: string): Promise<OrderWithClient[]> {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || (expeditionCacheScope !== undefined &&
+            expeditionCacheScope !== getExpeditionCacheScope(user))) throw new Error('Não autorizado');
 
         const { rows: orders } = await pg.query<PedidoRow & {
-            horario_agendado: string | null; agendamento_liberado: boolean;
+            horario_agendado: string | null; agendamento_liberado: boolean; criado_instante: Date | null; ticket_empresa_nome: string | null;
         }>(
             `SELECT p.*, p.data_agendamento::text AS horario_agendado,
-               ${SCHEDULE_ALLOWS_OPERATION} AS agendamento_liberado
+               ${SCHEDULE_ALLOWS_OPERATION} AS agendamento_liberado,
+               ${ORDER_CREATED_INSTANT} AS criado_instante,
+               (SELECT NULLIF(BTRIM(e.nome_fantasia), '') FROM empresas e WHERE e.id = $1) AS ticket_empresa_nome
              FROM pedidos p WHERE p.empresa_id = $1 ORDER BY p.id DESC LIMIT 1000`,
             [user.empresaId],
         );
@@ -179,6 +189,7 @@ export async function getOrders(): Promise<OrderWithClient[]> {
 
             return {
                 id: order.id,
+                empresa_nome: order.ticket_empresa_nome,
                 status: order.status === 'pendente' && order.horario_agendado && !order.agendamento_liberado
                     ? 'agendado' : order.status,
                 data_agendamento: order.horario_agendado,
@@ -195,11 +206,12 @@ export async function getOrders(): Promise<OrderWithClient[]> {
                     desconto: order.desconto ?? null,
                     total_vinculado_ao_pagamento: hasFixedPaymentAmount(order),
                 },
-                criado_em: order.criado_em,
+                criado_em: order.criado_instante,
                 telefone_cliente: order.telefone_cliente,
                 endereco_entrega: order.endereco_entrega || '',
                 bairro_entrega: order.bairro_entrega || '',
                 tipo_entrega: order.tipo_entrega || '',
+                numero_mesa: order.tipo_entrega === 'mesa' ? order.numero_mesa ?? null : null,
                 forma_pagamento: order.forma_pagamento || order.tipo_pagamento || null,
                 aguarda_confirmacao_pix: isWaitingForPixConfirmation(order),
                 status_pix_expedicao: getExpeditionPixStatus(order),
@@ -207,6 +219,7 @@ export async function getOrders(): Promise<OrderWithClient[]> {
                 itens: order.itens,
                 cupom_id: order.cupom_id || null,
                 canal: order.canal || '',
+                origem_expedicao: getExpeditionOrderOrigin(order),
                 nome_cliente: client?.nome || order.cliente_nome || null,
                 is_recorrente: !!client,
                 entregador_nome: driver?.nome || null,
@@ -232,7 +245,7 @@ export async function createManualOrder(data: {
         const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
 
         const attempt = orderAttempt(Number(user.empresaId), data.chaveReenvio, {
-            canal: 'Painel',
+            canal: MANUAL_ORDER_CHANNEL,
             nome: data.cliente_nome,
             telefone: data.telefone_cliente,
             itens: data.itens,
@@ -247,7 +260,7 @@ export async function createManualOrder(data: {
             itens: data.itens,
             valor_total: data.valor_total,
             status: 'pendente',
-            canal: 'Painel',
+            canal: MANUAL_ORDER_CHANNEL,
             tipo_entrega: 'retirada',
             empresa_id: user.empresaId,
             criado_em: new Date().toISOString(),

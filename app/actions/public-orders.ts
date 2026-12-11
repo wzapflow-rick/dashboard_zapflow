@@ -9,6 +9,8 @@ import { revalidatePath } from 'next/cache';
 import { sendOrderCreatedMessage, sendOrderStatusMessage, sendOwnerNewOrderMessage } from '@/lib/whatsapp';
 import { cancelDriverOrder, updateOpenOrderStatus } from '@/lib/driver-workload';
 import { pg } from '@/lib/postgres';
+import { getStoreOnlinePaymentOptions, STORE_PAYMENT_UNAVAILABLE } from '@/lib/store-payment-credentials';
+import { CheckoutLoyaltyUnavailable, hasCompanyLoyalty } from '@/lib/loyalty-access';
 import { moveReleasedScheduledOrder, needsScheduleGuard } from '@/lib/scheduled-order-status';
 import { findSubmittedOrder, insertSubmittedOrder, orderAttempt } from '@/lib/order-retry';
 import { getMe } from '@/lib/session-server';
@@ -143,7 +145,7 @@ export async function previewPublicCheckoutCoupon(input: {
         // Somente leitura. O valor dos itens vem do catálogo da própria loja.
         await assertPublicCouponEnabled({ ...empresa, id: input.empresaId });
         const pricing = await calculatePublicOrderPricing({
-            empresaId: input.empresaId, telefone: '', itens: input.itens, cupomCodigo: input.codigo,
+            empresaId: input.empresaId, telefone: '', itens: input.itens, cupomCodigo: input.codigo, includeLoyalty: false,
         });
         if (!pricing.couponCode || pricing.couponDiscount <= 0) {
             return { ok: false, message: 'Este cupom não gera desconto para os itens do carrinho.' };
@@ -192,10 +194,21 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             throw new Error('Esta loja não aceita pagamento em dinheiro');
         }
 
-        const pixIntegrado = data.formaPagamento === 'pix' && empresa.pagamento_integrado !== false;
-        if (data.formaPagamento === 'pix' && typeof data.pagamentoIntegrado === 'boolean' &&
-            data.pagamentoIntegrado !== pixIntegrado) {
-            throw new Error('A loja mudou a forma de receber Pix. Atualize o cardápio e tente novamente.');
+        const pagamentoIntegrado = data.formaPagamento !== 'dinheiro' && empresa.pagamento_integrado !== false;
+        const pixIntegrado = data.formaPagamento === 'pix' && pagamentoIntegrado;
+        if (data.formaPagamento !== 'dinheiro' && typeof data.pagamentoIntegrado === 'boolean' &&
+            data.pagamentoIntegrado !== pagamentoIntegrado) {
+            throw new Error(data.formaPagamento === 'pix'
+                ? 'A loja mudou a forma de receber Pix. Atualize o cardápio e tente novamente.'
+                : 'A loja mudou a forma de receber cartão. Atualize o cardápio e tente novamente.');
+        }
+
+        if (pagamentoIntegrado) {
+            const options = await getStoreOnlinePaymentOptions(Number(data.empresaId));
+            const available = pixIntegrado ? options.pix : options.cartao;
+            if (!available) {
+                return { success: false as const, reason: 'payment_unavailable' as const, message: STORE_PAYMENT_UNAVAILABLE };
+            }
         }
 
         if (data.tipoEntrega === 'delivery' && empresa.aceita_delivery === false) {
@@ -323,9 +336,7 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             // Quando o pagamento integrado esta DESATIVADO, a loja recebe o pagamento por fora,
             // entao o pedido vai direto para o painel (Kanban) como 'pendente', sem etapa de cobranca online.
             // Quando ATIVADO, mantem o comportamento anterior: dinheiro vai direto, demais aguardam pagamento.
-            status: (dadosEfetivos.formaPagamento === 'pix'
-                ? pixIntegrado
-                : dadosEfetivos.pagamentoIntegrado !== false && dadosEfetivos.formaPagamento !== 'dinheiro')
+            status: pagamentoIntegrado
                 ? 'pagamento_pendente'
                 : (dadosEfetivos.dataAgendamento ? 'agendado' : 'pendente'),
             ...(pixIntegrado ? { status_pagamento: PIX_NOT_SUBMITTED } : {}),
@@ -359,6 +370,9 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
                     );
                 }
                 if (!(pricing.pointsUsed > 0)) return;
+                if (!(await hasCompanyLoyalty(Number(data.empresaId), client))) {
+                    throw new CheckoutLoyaltyUnavailable();
+                }
                 const redemption = await client.query(
                     `UPDATE "loyalty_points"
                      SET pontos_acumulados = COALESCE(pontos_acumulados, 0) - $3
@@ -418,6 +432,11 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             if (previous) return recoveredPublicOrder(previous, data.dataAgendamento);
             const message = error instanceof CheckoutCouponError ? error.message : 'O cupom acabou de ficar indisponível para este pedido.';
             return { success: false as const, reason: 'coupon_unavailable' as const, message };
+        }
+        if (error instanceof CheckoutLoyaltyUnavailable) {
+            const previous = await findSubmittedOrder(attempt);
+            if (previous) return recoveredPublicOrder(previous, data.dataAgendamento);
+            return { success: false as const, reason: 'loyalty_unavailable' as const, message: error.message };
         }
         if (error instanceof CheckoutStockError) {
             return { success: false as const, reason: error.reason, message: error.message };

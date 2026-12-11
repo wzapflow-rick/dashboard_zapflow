@@ -3,10 +3,12 @@
  * Gerencia cache local usando IndexedDB para funcionamento offline
  */
 
+import type { OrderWithClient } from '@/app/actions/orders';
 import type { ExpeditionPixStatus } from '@/lib/integrated-pix';
 
 const DB_NAME = 'zapflow-offline';
 const DB_VERSION = 1;
+export const EXPEDITION_ORDERS_TTL_MS = 5 * 60 * 1000;
 
 // Stores disponiveis
 export type StoreName = 'orders' | 'products' | 'categories' | 'company' | 'sync-queue';
@@ -20,7 +22,7 @@ interface CachedItem<T> {
 
 // TTL padrao por store (em milissegundos)
 const DEFAULT_TTL: Record<StoreName, number> = {
-  'orders': 5 * 60 * 1000,      // 5 minutos
+  'orders': EXPEDITION_ORDERS_TTL_MS,
   'products': 30 * 60 * 1000,   // 30 minutos
   'categories': 60 * 60 * 1000, // 1 hora
   'company': 60 * 60 * 1000,    // 1 hora
@@ -317,9 +319,12 @@ export async function getSyncQueueCount(): Promise<number> {
 // FUNCOES ESPECIFICAS PARA PEDIDOS
 // ===========================================
 
-export interface CachedOrder {
+export interface CachedOrder extends Partial<Pick<OrderWithClient,
+  'nome_cliente' | 'empresa_nome' | 'telefone_cliente' | 'criado_em' | 'observacoes' | 'itens' | 'numero_mesa' | 'canal' | 'origem_expedicao' |
+  'valor_total' | 'subtotal' | 'taxa_entrega' | 'desconto' | 'forma_pagamento' | 'troco_necessario'>> {
+  cacheScope?: string;
   id: number;
-  codigo: string;
+  codigo?: string;
   status: string;
   data_agendamento?: string | null;
   agendamento_liberado?: boolean;
@@ -332,28 +337,60 @@ export interface CachedOrder {
   entregador_id?: number | string | null;
   cliente_nome?: string;
   cliente_telefone?: string;
-  total: number;
-  created_at: string;
+  total?: number;
+  created_at?: string;
   items?: any[];
   endereco?: any;
   observacao?: string;
 }
 
-/**
- * Salva pedidos no cache
- */
-export async function cacheOrders(orders: CachedOrder[]): Promise<void> {
-  await setItems(
-    'orders',
-    orders.map((order) => ({ id: order.id, data: order }))
-  );
+export interface ExpeditionSnapshot {
+  requestedAt: number;
+  orders: CachedOrder[];
+}
+
+const expeditionSnapshotKey = (scope: string) => JSON.stringify(['expedition-snapshot', scope]);
+
+export async function cacheExpeditionSnapshot(scope: string, data: ExpeditionSnapshot): Promise<void> {
+  const db = await openDB();
+  const id = expeditionSnapshotKey(scope);
+
+  // A comparação e a substituição acontecem na mesma transação, inclusive entre abas.
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('orders', 'readwrite');
+    const store = tx.objectStore('orders');
+    const read = store.get(id);
+
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('Cache da Expedição não salvo'));
+    read.onsuccess = () => {
+      const current = read.result as CachedItem<ExpeditionSnapshot> | undefined;
+      if (current && current.data.requestedAt >= data.requestedAt) return;
+      store.put({ id, data, timestamp: Date.now(), ttl: DEFAULT_TTL.orders });
+    };
+  });
+}
+
+export async function getCachedExpeditionSnapshot(scope: string): Promise<ExpeditionSnapshot | null> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('orders', 'readonly');
+    const read = tx.objectStore('orders').get(expeditionSnapshotKey(scope));
+    read.onerror = () => reject(read.error);
+    read.onsuccess = () => {
+      const current = read.result as CachedItem<ExpeditionSnapshot> | undefined;
+      // Não excluir assincronamente: outra aba pode publicar uma cópia nova em seguida.
+      resolve(current && Date.now() - current.timestamp <= current.ttl ? current.data : null);
+    };
+  });
 }
 
 /**
- * Busca pedidos do cache
+ * Busca pedidos do cache legado para o diagnóstico offline, sem expor snapshots da Expedição.
  */
 export async function getCachedOrders(): Promise<CachedOrder[]> {
-  return getAllItems<CachedOrder>('orders');
+  const orders = await getAllItems<CachedOrder | ExpeditionSnapshot>('orders');
+  return orders.filter((order): order is CachedOrder => 'id' in order && !order.cacheScope);
 }
 
 /**

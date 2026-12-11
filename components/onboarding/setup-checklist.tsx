@@ -4,46 +4,25 @@ import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Check, X, ChevronRight, Store, Package, Clock3, CreditCard, Rocket } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { OnboardingStatus } from '@/app/actions/onboarding-status';
+import type { OnboardingStatus } from '@/app/actions/onboarding-status';
+import { PAYMENT_SETTINGS_URL } from '@/lib/payment-setup-status';
 
 interface SetupChecklistProps {
   initialStatus: OnboardingStatus;
 }
 
 const STORAGE_KEY = 'zapflow_checklist_minimized';
-const COMPLETED_KEY = 'zapflow_checklist_completed_v2';
 
 export function SetupChecklist({ initialStatus }: SetupChecklistProps) {
   const router = useRouter();
   const [isMinimized, setIsMinimized] = useState(false);
-  const [isHidden, setIsHidden] = useState(false);
-  const [status, setStatus] = useState(initialStatus);
+  const status = initialStatus;
 
   useEffect(() => {
-    // Verificar se ja foi completado permanentemente
-    const completed = localStorage.getItem(COMPLETED_KEY);
-    if (completed === 'true') {
-      queueMicrotask(() => setIsHidden(true));
-      return;
-    }
-
-    // Verificar se esta minimizado
-    const minimized = localStorage.getItem(STORAGE_KEY);
-    if (minimized === 'true') {
+    if (localStorage.getItem(STORAGE_KEY) === 'true') {
       queueMicrotask(() => setIsMinimized(true));
     }
   }, []);
-
-  useEffect(() => {
-    // Se completou todas as etapas, esconder permanentemente
-    if (status.completedSteps === status.totalSteps) {
-      localStorage.setItem(COMPLETED_KEY, 'true');
-      // Pequeno delay para mostrar o estado completo antes de esconder
-      setTimeout(() => {
-        setIsHidden(true);
-      }, 2000);
-    }
-  }, [status.completedSteps, status.totalSteps]);
 
   const handleMinimize = () => {
     setIsMinimized(true);
@@ -66,15 +45,11 @@ export function SetupChecklist({ initialStatus }: SetupChecklistProps) {
       case 'hours':
         router.push('/dashboard/settings?section=general');
         break;
-      case 'mercadopago':
-        router.push('/dashboard/settings?section=payments');
+      case 'payments':
+        router.push(PAYMENT_SETTINGS_URL);
         break;
     }
   };
-
-  if (isHidden) {
-    return null;
-  }
 
   const progressPercent = Math.round((status.completedSteps / status.totalSteps) * 100);
   const isComplete = status.completedSteps === status.totalSteps;
@@ -102,10 +77,10 @@ export function SetupChecklist({ initialStatus }: SetupChecklistProps) {
       icon: Clock3,
     },
     {
-      id: 'mercadopago',
-      label: 'Ativar pagamentos online',
-      description: 'Conecte sua conta do Mercado Pago',
-      completed: status.hasMercadoPago,
+      id: 'payments',
+      label: 'Formas de pagamento',
+      description: status.paymentSetup.description,
+      completed: status.paymentSetup.completed,
       icon: CreditCard,
     },
   ];
@@ -235,7 +210,7 @@ export function SetupChecklist({ initialStatus }: SetupChecklistProps) {
                   {step.label}
                 </p>
                 <p className="text-xs text-gray-400 truncate">
-                  {step.completed ? 'Concluido' : step.description}
+                  {step.completed && step.id !== 'payments' ? 'Concluído' : step.description}
                 </p>
               </div>
 

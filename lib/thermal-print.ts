@@ -60,7 +60,7 @@ export function getReceiptCss(largura: LarguraPapel): string {
 
   /* Cabeçalho: só texto centralizado, sem fundo preto */
   .zf-brand { text-align:center; padding:2px 4px 8px; margin-bottom:6px; border-bottom:2px solid #000; }
-  .zf-brand .zf-name { font-size:${heading}px; font-weight:900; line-height:1.12; text-transform:uppercase; }
+  .zf-brand .zf-name { font-size:${heading}px; font-weight:900; line-height:1.12; overflow-wrap:anywhere; text-transform:uppercase; }
   .zf-brand .zf-sub { font-size:${base - 1}px; font-weight:700; margin-top:3px; }
 
   /* Tipo do pedido: texto forte centralizado (sem preenchimento) */
@@ -70,6 +70,9 @@ export function getReceiptCss(largura: LarguraPapel): string {
   /* Número grande (pedido/mesa) */
   .zf-bignum-label { text-align:center; font-size:${base - 1}px; font-weight:700; letter-spacing:2px; text-transform:uppercase; }
   .zf-bignum { text-align:center; font-size:${heading + 6}px; font-weight:900; line-height:1; margin:1px 0 2px; }
+  .zf-cancelled, .zf-saved { text-align:center; margin:8px 0; padding:5px 2px; border:2px solid #000; }
+  .zf-cancelled strong, .zf-saved strong { font-size:${base + 2}px; font-weight:900; }
+
 
   /* Títulos de seção: centralizados e em destaque (estilo cupom) */
   .zf-section { text-align:center; font-size:${base + 1}px; font-weight:900; letter-spacing:1px; margin:9px 0 4px; text-transform:uppercase; }
@@ -85,6 +88,7 @@ export function getReceiptCss(largura: LarguraPapel): string {
   .zf-nm { flex:1; font-weight:800; word-break:break-word; }
   .zf-pr { flex-shrink:0; font-weight:900; white-space:nowrap; text-align:right; }
   .zf-ihead .zf-nm { font-weight:900; }
+  .zf-component { font-size:${base - 1}px; margin:1px 0 3px ${qtyCol + 6}px; overflow-wrap:anywhere; }
   .zf-obs { font-size:${base - 2}px; font-style:italic; margin:1px 0 4px ${qtyCol + 6}px; }
 
   /* Linhas de subtotal */

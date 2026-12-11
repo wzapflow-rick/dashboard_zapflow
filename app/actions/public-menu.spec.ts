@@ -31,6 +31,7 @@ import {
   COMPLEMENTOS_TABLE,
   PRODUTOS_METADADOS_TABLE,
   HORARIOS_TABLE,
+  LOYALTY_CONFIG_TABLE,
 } from '@/lib/tables';
 
 const mockedRaw = pg.raw as jest.Mock;
@@ -80,6 +81,17 @@ describe('getPublicMenu - filtro de disponibilidade', () => {
     mockedAssinatura.mockResolvedValue({ status: 'authorized', plano });
     await expect(getPublicMenu('vr-pizza-show')).resolves.toMatchObject({ aceitaCupom: true });
   });
+
+  it.each([['start', false], ['pcr', false], ['eli', true]] as const)(
+    'publica fidelidade apenas para plano elegível (%s)', async (plano, enabled) => {
+      const config = { ativo: true, pontos_por_real: 2 };
+      mockedAssinatura.mockResolvedValue({ status: 'authorized', plano });
+      mockedFindOne.mockImplementation(async table => table === LOYALTY_CONFIG_TABLE ? config : null);
+      await expect(getPublicMenu('vr-pizza-show')).resolves.toMatchObject({
+        aceitaCupom: true, loyaltyConfig: enabled ? config : null,
+      });
+    },
+  );
 
   it('exclui produtos simples esgotados do cardapio', async () => {
     const data = await getPublicMenu('vr-pizza-show');

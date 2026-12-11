@@ -11,11 +11,10 @@ import {
 } from '@/lib/sync-manager';
 import {
   getSyncQueueCount,
-  cacheOrders,
-  getCachedOrders,
+  cacheExpeditionSnapshot,
+  getCachedExpeditionSnapshot,
   updateCachedOrderStatus,
   addToSyncQueue,
-  CachedOrder,
   isIndexedDBAvailable,
 } from '@/lib/offline-store';
 
@@ -25,8 +24,8 @@ interface UseOfflineReturn {
   isSyncing: boolean;
   pendingCount: number;
   // Funcoes para pedidos
-  getCachedOrders: () => Promise<CachedOrder[]>;
-  cacheOrders: (orders: CachedOrder[]) => Promise<void>;
+  getCachedExpeditionSnapshot: typeof getCachedExpeditionSnapshot;
+  cacheExpeditionSnapshot: typeof cacheExpeditionSnapshot;
   updateOrderStatusOffline: (orderId: number, status: string, empresaId: number) => Promise<void>;
   // Funcoes de sync
   forceSync: () => Promise<{ processed: number; failed: number; remaining: number }>;
@@ -155,8 +154,8 @@ export function useOffline(): UseOfflineReturn {
     isOfflineReady,
     isSyncing,
     pendingCount,
-    getCachedOrders,
-    cacheOrders,
+    getCachedExpeditionSnapshot,
+    cacheExpeditionSnapshot,
     updateOrderStatusOffline,
     forceSync,
     lastSyncTime,

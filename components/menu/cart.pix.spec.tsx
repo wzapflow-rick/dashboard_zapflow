@@ -509,3 +509,22 @@ test('revalida o cupom quando muda a quantidade e permite removê-lo para contin
         mockCart.items = oldItems;
     }
 });
+
+
+test('quando a loja não tem conta pronta, confirma só depois de escolher dinheiro', async () => {
+    jest.clearAllMocks();
+    (createPublicOrder as jest.Mock).mockResolvedValue({ success: true, orderId: 91 });
+    await act(async () => { render(<Cart empresaId={1} empresaNome="Loja QA" whatsappNumber="" aceitaDelivery={false}
+        opcoesPagamentoOnline={{ pix: false, cartao: false }} />); });
+    await click(/Ver meu pedido/);
+    await click('CONTINUAR');
+    fireEvent.change(screen.getByLabelText('WhatsApp com DDD'), { target: { value: '11900000000' } });
+    await click('IR PARA PAGAMENTO');
+    expect(screen.queryByRole('button', { name: /^pix/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^cartao/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'CONFIRMAR R$ 25,00' })).toBeDisabled();
+    await click(/^dinheiro/i);
+    await click('CONFIRMAR R$ 25,00');
+    expect(createPublicOrder).toHaveBeenCalledWith(expect.objectContaining({ formaPagamento: 'dinheiro' }));
+    expect(createPayment).not.toHaveBeenCalled();
+});

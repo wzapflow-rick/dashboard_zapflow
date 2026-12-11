@@ -1,4 +1,5 @@
 import { getPublicMenu } from '@/app/actions/public-menu';
+import { getStoreOnlinePaymentOptions } from '@/lib/store-payment-credentials';
 import { UtensilsCrossed, MapPin, AlertCircle, Clock } from 'lucide-react';
 import MenuClientWrapper from '@/components/menu/menu-client-wrapper';
 import MenuFilter from '@/components/menu/menu-filter';
@@ -142,6 +143,10 @@ export default async function PublicMenuPage({
     if (typeof empresa.id === 'number') empresaId = empresa.id;
     else if (typeof empresa.id === 'string') empresaId = parseInt(empresa.id, 10);
     
+    const opcoesPagamentoOnline = pagamentoIntegrado
+        ? await getStoreOnlinePaymentOptions(empresaId)
+        : undefined;
+
     const rawTelefone = typeof empresa.telefone === 'string' ? empresa.telefone : '';
     const whatsappNumber = rawTelefone.replace(/\D/g, '');
     const pontosPorReal = loyaltyConfig?.ativo ? Number(loyaltyConfig.pontos_por_real || 1) : 0;
@@ -185,6 +190,7 @@ export default async function PublicMenuPage({
             pontosPorReal={pontosPorReal}
             upsellProducts={safeUpsell}
             pagamentoIntegrado={pagamentoIntegrado}
+            opcoesPagamentoOnline={opcoesPagamentoOnline}
             aceitaDelivery={aceitaDelivery}
             aceitaDinheiro={aceitaDinheiro}
             aceitaCupom={data.aceitaCupom === true}

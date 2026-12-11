@@ -1,19 +1,18 @@
 'use server';
 
-import { saveCustomerByPhone } from '@/lib/customer-records';
+import { getIFoodConnection } from '@/lib/ifood-connection';
+import { syncConfiguredIFoodOrders } from '@/lib/ifood-sync-runner';
 import { pg } from '@/lib/postgres';
 import { EMPRESAS_TABLE, PEDIDOS_TABLE } from '@/lib/tables';
 import { requireAdmin } from '@/lib/session-server';
 import { 
-  getIFoodAccessToken, 
-  pollIFoodOrders, 
-  acknowledgeIFoodEvents,
-  getIFoodOrderDetails,
+  getIFoodAccessToken,
+  normalizeIFoodMerchantId,
+  IFoodPollingError,
   confirmIFoodOrder,
   startPreparationIFood,
   readyToPickupIFood,
-  dispatchIFoodOrder,
-  convertIFoodOrderToZapFlow
+  dispatchIFoodOrder
 } from '@/lib/ifood';
 
 /**
@@ -26,6 +25,11 @@ export async function saveIFoodCredentials(data: {
 }): Promise<{ success: boolean; error?: string }> {
   try {
     const user = await requireAdmin();
+
+    const merchantId = normalizeIFoodMerchantId(data.merchantId);
+    if (!merchantId) {
+      return { success: false, error: 'Informe um único ID válido da loja do iFood.' };
+    }
 
     // Validar credenciais testando autenticacao
     const tokenResult = await getIFoodAccessToken({
@@ -53,7 +57,7 @@ export async function saveIFoodCredentials(data: {
       [
         data.clientId,
         data.clientSecret,
-        data.merchantId,
+        merchantId,
         tokenResult.accessToken,
         tokenResult.refreshToken || null,
         expiresAt,
@@ -130,137 +134,34 @@ export async function disableIFoodIntegration(): Promise<{ success: boolean }> {
 }
 
 /**
- * Renovar token iFood se necessario
- */
-async function ensureValidToken(empresaId: number | string): Promise<string | null> {
-  const result: any = await pg.query(
-    `SELECT ifood_client_id, ifood_client_secret, ifood_access_token, 
-            ifood_refresh_token, ifood_token_expires_at
-     FROM ${EMPRESAS_TABLE} WHERE id = $1 AND ifood_ativo = true`,
-    [empresaId]
-  );
-
-  const empresa = result.rows?.[0] || result?.[0];
-  if (!empresa) return null;
-
-  const expiresAt = new Date(empresa.ifood_token_expires_at);
-  const now = new Date();
-
-  // Se token ainda valido (com margem de 5 minutos), retorna ele
-  if (expiresAt > new Date(now.getTime() + 5 * 60 * 1000)) {
-    return empresa.ifood_access_token;
-  }
-
-  // Token expirado ou proximo de expirar, renovar
-  const tokenResult = await getIFoodAccessToken({
-    clientId: empresa.ifood_client_id,
-    clientSecret: empresa.ifood_client_secret,
-    grantType: empresa.ifood_refresh_token ? 'authorization_code' : 'client_credentials',
-    refreshToken: empresa.ifood_refresh_token,
-  });
-
-  if (!tokenResult) {
-    console.error('[iFood] Falha ao renovar token');
-    return null;
-  }
-
-  // Atualizar token no banco
-  const newExpiresAt = new Date(Date.now() + tokenResult.expiresIn * 1000);
-  
-  await pg.query(
-    `UPDATE ${EMPRESAS_TABLE} SET 
-      ifood_access_token = $1,
-      ifood_refresh_token = COALESCE($2, ifood_refresh_token),
-      ifood_token_expires_at = $3
-     WHERE id = $4`,
-    [tokenResult.accessToken, tokenResult.refreshToken, newExpiresAt, empresaId]
-  );
-
-  return tokenResult.accessToken;
-}
-
-/**
  * Sincronizar pedidos do iFood (polling)
  * Deve ser chamado periodicamente (ex: a cada 30 segundos)
  */
 export async function syncIFoodOrders(): Promise<{
   success: boolean;
   newOrders: number;
+  pendingEvents?: number;
   error?: string;
 }> {
   try {
     const user = await requireAdmin();
 
-    const accessToken = await ensureValidToken(user.empresaId);
-    if (!accessToken) {
-      return { success: false, newOrders: 0, error: 'Token invalido' };
+    const sync = await syncConfiguredIFoodOrders(user.empresaId);
+    if (!sync.ok) return { success: false, newOrders: 0, error: sync.error };
+    const { result } = sync;
+    if (result.pendingEvents > 0) {
+      return {
+        success: false,
+        newOrders: result.newOrders,
+        pendingEvents: result.pendingEvents,
+        error: 'Alguns eventos do iFood ficaram pendentes para a próxima sincronização.',
+      };
     }
-
-    // Buscar eventos de pedidos
-    const events = await pollIFoodOrders(accessToken);
-    
-    if (events.length === 0) {
-      return { success: true, newOrders: 0 };
-    }
-
-    let newOrders = 0;
-    const eventIds: string[] = [];
-
-    for (const event of events) {
-      eventIds.push(event.id);
-
-      // Processar apenas novos pedidos (PLC = Placed)
-      if (event.code === 'PLC') {
-        const orderDetails = await getIFoodOrderDetails(accessToken, event.orderId);
-        
-        if (orderDetails) {
-          // Converter para formato ZapFlash
-          const zapflowOrder = convertIFoodOrderToZapFlow(orderDetails, user.empresaId);
-
-          // Verificar se pedido ja existe
-          const existingResult: any = await pg.query(
-            `SELECT id FROM ${PEDIDOS_TABLE} 
-             WHERE empresa_id = $1 AND pedido_externo_id = $2 AND origem = 'ifood'`,
-            [user.empresaId, orderDetails.id]
-          );
-
-          const existing = existingResult.rows?.[0] || existingResult?.[0];
-          
-          if (!existing) {
-            // Buscar ou criar cliente
-            const cliente = await saveCustomerByPhone(user.empresaId, zapflowOrder.cliente_telefone, {
-              nome: zapflowOrder.cliente_nome,
-            });
-            const clienteId = cliente?.id ?? null;
-
-            // Criar pedido
-            await pg.create(PEDIDOS_TABLE, {
-              empresa_id: user.empresaId,
-              cliente_id: clienteId,
-              origem: 'ifood',
-              pedido_externo_id: orderDetails.id,
-              itens: JSON.stringify(zapflowOrder.itens),
-              valor_total: zapflowOrder.valor_total,
-              taxa_entrega: zapflowOrder.taxa_entrega,
-              tipo_pedido: zapflowOrder.tipo_pedido,
-              endereco_entrega: zapflowOrder.endereco ? JSON.stringify(zapflowOrder.endereco) : null,
-              forma_pagamento: zapflowOrder.pagamento,
-              status: 'pendente',
-            });
-
-            newOrders++;
-          }
-        }
-      }
-    }
-
-    // Confirmar recebimento dos eventos
-    if (eventIds.length > 0) {
-      await acknowledgeIFoodEvents(accessToken, eventIds);
-    }
-
-    return { success: true, newOrders };
+    return { success: true, newOrders: result.newOrders };
   } catch (error) {
+    if (error instanceof IFoodPollingError) {
+      return { success: false, newOrders: 0, error: error.message };
+    }
     console.error('[iFood] Erro ao sincronizar pedidos:', error);
     return { success: false, newOrders: 0, error: 'Erro ao sincronizar' };
   }
@@ -276,25 +177,40 @@ export async function updateIFoodOrderStatus(
   try {
     const user = await requireAdmin();
 
-    const accessToken = await ensureValidToken(user.empresaId);
-    if (!accessToken) {
+    const orderId = typeof pedidoExternoId === 'string' ? pedidoExternoId.trim() : '';
+    // O ID é obrigatório e segue como um único segmento nas rotas de pedidos do iFood.
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(orderId)) {
+      return { success: false, error: 'Pedido do iFood não encontrado para esta loja.' };
+    }
+    const { rows } = await pg.query(
+      `SELECT 1 FROM ${PEDIDOS_TABLE}
+       WHERE empresa_id = $1 AND origem = 'ifood' AND pedido_externo_id = $2 LIMIT 1`,
+      [user.empresaId, orderId],
+    );
+    if (!rows.length) {
+      return { success: false, error: 'Pedido do iFood não encontrado para esta loja.' };
+    }
+
+    const connection = await getIFoodConnection(user.empresaId);
+    if (!connection.ok) {
       return { success: false, error: 'Token invalido' };
     }
 
+    const { accessToken } = connection;
     let result = false;
 
     switch (novoStatus) {
       case 'confirmar':
-        result = await confirmIFoodOrder(accessToken, pedidoExternoId);
+        result = await confirmIFoodOrder(accessToken, orderId);
         break;
       case 'preparando':
-        result = await startPreparationIFood(accessToken, pedidoExternoId);
+        result = await startPreparationIFood(accessToken, orderId);
         break;
       case 'pronto':
-        result = await readyToPickupIFood(accessToken, pedidoExternoId);
+        result = await readyToPickupIFood(accessToken, orderId);
         break;
       case 'despachado':
-        result = await dispatchIFoodOrder(accessToken, pedidoExternoId);
+        result = await dispatchIFoodOrder(accessToken, orderId);
         break;
     }
 

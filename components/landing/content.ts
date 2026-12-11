@@ -22,6 +22,7 @@ export const plans: Plan[] = [
       'Painel Kanban de pedidos',
       'Pix e cartões',
       'Taxa fixa por bairro',
+      'Resposta automática no WhatsApp (bot simples)',
     ],
   },
   {

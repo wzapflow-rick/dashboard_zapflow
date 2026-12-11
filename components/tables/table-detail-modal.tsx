@@ -7,6 +7,8 @@ import Link from 'next/link';
 import { X, Plus, Receipt, Trash2, Check, UserPlus, ShoppingBag, DollarSign, Clock, AlertCircle, Printer, PlusCircle, ExternalLink, Pencil, MapPin } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '@/lib/utils';
+import { getCompositeTicketNames, shouldShowCompositeTicketNames } from '@/lib/expedition-item-components';
+import { parsePedidoItens, type PedidoRow } from '@/lib/types/domain';
 import {
   type MesaComDetalhes,
   type ComandaComPedidos,
@@ -697,17 +699,15 @@ function ComandaCard({
   );
 
   // Extrair todos os itens de todos os pedidos
-  const todosItens = comanda.pedidos.flatMap((pedido: any) => {
-    try {
-      const itens = typeof pedido.itens === 'string' ? JSON.parse(pedido.itens) : pedido.itens;
-      return Array.isArray(itens) ? itens.map((item: any) => ({
-        ...item,
-        pedidoId: pedido.id,
-        pedidoStatus: pedido.status,
-      })) : [];
-    } catch {
-      return [];
-    }
+  const todosItens = comanda.pedidos.flatMap((pedido: Pick<PedidoRow, 'id' | 'status' | 'itens' | 'tipo_entrega' | 'canal'>) => {
+    const showCompositeNames = shouldShowCompositeTicketNames(pedido);
+    return parsePedidoItens(pedido.itens).filter(item => item && typeof item === 'object').map(item => ({
+      ...item,
+      pedidoId: pedido.id,
+      pedidoStatus: pedido.status,
+      observacao: typeof item.observacao === 'string' ? item.observacao : undefined,
+      componentes: showCompositeNames ? getCompositeTicketNames(item) : [],
+    }));
   });
 
   return (
@@ -766,6 +766,7 @@ function ComandaCard({
         <div className="mb-3">
           <button
             onClick={() => setShowItens(!showItens)}
+            aria-expanded={showItens}
             className="w-full text-left text-xs text-slate-400 hover:text-slate-300 flex items-center gap-1 mb-1"
           >
             <span className={`transition-transform ${showItens ? 'rotate-90' : ''}`}>▶</span>
@@ -780,7 +781,7 @@ function ComandaCard({
                 exit={{ opacity: 0, height: 0 }}
                 className="space-y-1 mt-2"
               >
-                {todosItens.map((item: any, idx: number) => (
+                {todosItens.map((item, idx) => (
                   <div
                     key={`${item.pedidoId}-${idx}`}
                     className="flex flex-col text-xs py-1.5 px-2 bg-slate-800/50 rounded"
@@ -801,7 +802,7 @@ function ComandaCard({
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="text-slate-400 shrink-0">
-                          R$ {((Number(item.preco_unitario) || 0) * (item.quantidade || 1)).toFixed(2).replace('.', ',')}
+                          R$ {((Number(item.preco_unitario) || 0) * Number(item.quantidade || 1)).toFixed(2).replace('.', ',')}
                         </span>
                         {item.pedidoStatus !== 'finalizado' && item.pedidoStatus !== 'cancelado' && (
                           <button
@@ -820,6 +821,13 @@ function ComandaCard({
                         )}
                       </div>
                     </div>
+                    {item.componentes.length > 0 && (
+                      <ul className="mt-1 ml-6 space-y-0.5 text-[11px] text-slate-300">
+                        {item.componentes.map((nome, index) => (
+                          <li key={index} className="break-words">+ {nome}</li>
+                        ))}
+                      </ul>
+                    )}
                     {item.observacao && (
                       <p className="text-[10px] text-amber-400 mt-1 ml-6 italic">
                         OBS: {item.observacao}

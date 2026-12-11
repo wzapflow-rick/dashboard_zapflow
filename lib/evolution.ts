@@ -1,11 +1,30 @@
 const EVO_URL = process.env.EVOLUTION_URL || 'https://evo.wzapflow.com.br';
 const EVO_KEY = process.env.EVOLUTION_API_KEY || '';
 
-async function evoFetch(path: string, method: string = 'GET', body?: any, timeoutMs: number = 25000) {
+// A Evolution já respondeu tanto com HTTP 404 quanto com `error: true`
+// dentro de um 2xx. Um 404 genérico da rota não significa instância ausente.
+function isMissingInstance(payload: any): boolean {
+    const messages = [payload?.message, payload?.response?.message];
+    return messages.flat().some((message) =>
+        typeof message === 'string' && /\binstance does not exist\b/i.test(message),
+    );
+}
+
+type EvolutionResponse = {
+    data: any;
+    error: any;
+    httpStatus?: number;
+    missingInstance?: true;
+};
+
+type EvolutionBudget = { remainingMs: () => number; beforeMutation: () => void };
+
+async function evoFetch(path: string, method: string = 'GET', body?: any, timeoutMs = 25000, budget?: EvolutionBudget): Promise<EvolutionResponse> {
     // Timeout explicito: sem isso, uma instancia travada no servidor Evolution
     // deixa a server action pendurada por ~60s ate o gateway derrubar.
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const allowedMs = Math.min(timeoutMs, budget?.remainingMs() ?? timeoutMs);
+    const timer = setTimeout(() => controller.abort(), allowedMs);
 
     try {
         const res = await fetch(`${EVO_URL}${path}`, {
@@ -34,31 +53,36 @@ async function evoFetch(path: string, method: string = 'GET', body?: any, timeou
             }
         }
 
+        const instanceOperation = /^\/instance\/(connectionState|restart|connect)\//.test(path);
+        if (instanceOperation && (res.status === 400 || res.status === 404 || (res.ok && data?.error === true))
+            && isMissingInstance(data)) {
+            if (path.startsWith('/instance/connectionState/')) {
+                // Mantém "close" para telas de configuração e revela a distinção ao monitor.
+                return { error: null, data: { state: 'close' }, missingInstance: true };
+            }
+            return { error: 'Instância não encontrada na Evolution', data: null, missingInstance: true };
+        }
+        if (instanceOperation && res.ok && data?.error === true) {
+            return { error: 'A Evolution rejeitou a operação da instância', data: null };
+        }
+
         // Resposta HTML = gateway error (nginx 502/504): o servidor Evolution
         // esta fora do ar ou sobrecarregado. Mensagem clara em vez do crash.
-        if (looksLikeHtml || (data === null && rawText.length > 0)) {
-            console.error(`Evolution API HTML/nao-JSON [${method} ${path}] status ${res.status}:`, rawText.slice(0, 200));
+        // /webhook/find devolve JSON null quando a instância não tem webhook.
+        const webhookAbsent = path.startsWith('/webhook/find/') && rawText.trim() === 'null';
+        if (!webhookAbsent && (looksLikeHtml || (data === null && rawText.length > 0) ||
+            (path.startsWith('/webhook/find/') && data === null))) {
+            console.error(`Evolution API HTML/nao-JSON [${method} ${path}] status ${res.status}`);
             return {
                 error: `Servidor WhatsApp indisponível (erro ${res.status || 'gateway'}). O servidor da Evolution está fora do ar ou sobrecarregado — reinicie o container da Evolution e tente novamente.`,
                 data: null,
+                httpStatus: res.status,
             };
         }
 
         if (!res.ok) {
             const errorMsg = JSON.stringify(data ?? {});
-            const missingConnectionStateInstance =
-                res.status === 404 &&
-                method === 'GET' &&
-                path.startsWith('/instance/connectionState/') &&
-                errorMsg.toLowerCase().includes('instance does not exist');
-
-            // A empresa pode ainda não ter conectado o WhatsApp. Trate a ausência
-            // da instância como desconectada, sem registrar um erro esperado.
-            if (missingConnectionStateInstance) {
-                return { error: null, data: { instance: { state: 'close' }, state: 'close' } };
-            }
-
-            console.error(`Evolution API Error [${method} ${path}]:`, data);
+            console.error(`Evolution API Error [${method} ${path}]:`, res.status);
 
             // Detecta erros específicos do Prisma/banco de dados
             if (errorMsg.includes('PrismaClient') || errorMsg.includes('database') || res.status === 500) {
@@ -68,19 +92,19 @@ async function evoFetch(path: string, method: string = 'GET', body?: any, timeou
                 };
             }
 
-            return { error: data?.message || `Erro na Evolution API (HTTP ${res.status})`, data: null };
+            return { error: data?.message || `Erro na Evolution API (HTTP ${res.status})`, data: null, httpStatus: res.status };
         }
 
         return { error: null, data };
     } catch (err: any) {
         if (err?.name === 'AbortError') {
-            console.error(`Evolution Fetch Timeout [${method} ${path}] apos ${timeoutMs}ms`);
+            console.error(`Evolution Fetch Timeout [${method} ${path}] apos ${allowedMs}ms`);
             return {
                 error: 'O servidor WhatsApp não respondeu a tempo. Provavelmente há uma instância travada no servidor Evolution — reinicie o serviço e tente novamente.',
                 data: null,
             };
         }
-        console.error('Evolution Fetch Exception:', err);
+        console.error(`Evolution Fetch Exception [${method} ${path}]`);
         return { error: 'Falha de conexão com a Evolution API', data: null };
     } finally {
         clearTimeout(timer);
@@ -90,11 +114,9 @@ async function evoFetch(path: string, method: string = 'GET', body?: any, timeou
 export async function createEvolutionInstance(empresaId: string | number) {
     const instanceName = `zapflow_${empresaId}`;
     console.log('[v0] createEvolutionInstance - empresaId:', empresaId, 'instanceName:', instanceName);
-    console.log('[v0] EVO_URL:', EVO_URL, 'EVO_KEY exists:', !!EVO_KEY);
 
     // Verifica se já existe
     const existing = await evoFetch(`/instance/fetchInstances`);
-    console.log('[v0] fetchInstances response:', JSON.stringify(existing).slice(0, 500));
     
     if (existing.data) {
         const instances = Array.isArray(existing.data) ? existing.data : [];
@@ -110,7 +132,7 @@ export async function createEvolutionInstance(empresaId: string | number) {
 
     // Se houve erro ao buscar instâncias (ex: Evolution API com problema)
     if (existing.error) {
-        console.error('[v0] Erro ao buscar instâncias existentes:', existing.error);
+        console.error('[v0] Erro ao buscar instâncias existentes');
         return { error: existing.error };
     }
 
@@ -121,7 +143,6 @@ export async function createEvolutionInstance(empresaId: string | number) {
         qrcode: true,
         integration: 'WHATSAPP-BAILEYS',
     }, 40000);
-    console.log('[v0] Create instance response:', JSON.stringify(result).slice(0, 500));
 
     if (result.error) return { error: result.error };
 
@@ -149,10 +170,11 @@ export async function getEvolutionQRCode(instanceName: string) {
 /**
  * Verifica o status de conexão de uma instância.
  */
-export async function getInstanceStatus(instanceName: string) {
-    const result = await evoFetch(`/instance/connectionState/${instanceName}`);
+export async function getInstanceStatus(instanceName: string, budget?: EvolutionBudget) {
+    const result = await evoFetch(`/instance/connectionState/${instanceName}`, 'GET', undefined, undefined, budget);
     if (result.error) return { error: result.error, state: null };
 
+    if (result.missingInstance) return { state: 'close', missingInstance: true };
     const state = result.data?.instance?.state || result.data?.state || 'unknown';
     return { state };
 }
@@ -161,88 +183,109 @@ export async function getInstanceStatus(instanceName: string) {
  * Reinicia a sessao de uma instancia sem apagar as credenciais salvas, entao o
  * WhatsApp reconecta sozinho, sem novo QR Code. Resolve a sessao "zumbi" em que
  * a Evolution mostra "open" mas parou de receber mensagens.
- * A v2 usa POST; versoes antigas usam PUT, por isso o fallback.
+ * Tenta PUT apenas se POST não estiver disponível nessa instalação.
  */
-export async function restartEvolutionInstance(instanceName: string) {
-    let result = await evoFetch(`/instance/restart/${instanceName}`, 'POST', undefined, 30000);
-    if (result.error) {
-        result = await evoFetch(`/instance/restart/${instanceName}`, 'PUT', undefined, 30000);
+export async function restartEvolutionInstance(instanceName: string, budget?: EvolutionBudget) {
+    budget?.beforeMutation();
+    let result = await evoFetch(`/instance/restart/${instanceName}`, 'POST', undefined, 30000, budget);
+    if (!result.missingInstance && (result.httpStatus === 404 || result.httpStatus === 405)) {
+        budget?.beforeMutation();
+        result = await evoFetch(`/instance/restart/${instanceName}`, 'PUT', undefined, 30000, budget);
     }
-    if (result.error) return { error: result.error };
-    return { success: true };
+    if (result.missingInstance) return { outcome: 'missing' } as const;
+    if (result.error) return { outcome: 'failed' } as const;
+    return { outcome: 'accepted' } as const;
 }
 
 /**
  * Pede para a instancia reconectar usando a sessao salva. Se as credenciais
  * ainda forem validas, conecta sem QR; caso contrario a Evolution devolve um QR.
  */
-export async function reconnectEvolutionInstance(instanceName: string) {
-    const result = await evoFetch(`/instance/connect/${instanceName}`, 'GET', undefined, 30000);
-    if (result.error) return { error: result.error, needsQr: false };
-    const needsQr = Boolean(result.data?.base64 || result.data?.qrcode?.base64 || result.data?.code);
-    return { success: true, needsQr };
+export async function reconnectEvolutionInstance(instanceName: string, budget?: EvolutionBudget) {
+    budget?.beforeMutation();
+    const result = await evoFetch(`/instance/connect/${instanceName}`, 'GET', undefined, 30000, budget);
+    if (result.missingInstance) return { outcome: 'missing' } as const;
+    if (result.error) return { outcome: 'failed' } as const;
+    const needsQr = Boolean(result.data?.base64 || result.data?.qrcode?.base64 || result.data?.code || result.data?.qrcode?.code);
+    return { outcome: needsQr ? 'needs_qr' as const : 'accepted' as const };
 }
 
-/**
- * Configura o webhook de uma instância para receber mensagens.
- */
-export async function configureInstanceWebhook(instanceName: string) {
-    const webhookUrl = process.env.NEXT_PUBLIC_APP_URL 
+const webhookEvents = ['MESSAGES_UPSERT', 'CONNECTION_UPDATE'];
+
+function expectedWebhookUrl() {
+    return process.env.NEXT_PUBLIC_APP_URL
         ? `${process.env.NEXT_PUBLIC_APP_URL}/api/webhooks/evolution`
         : 'https://cardapio.wzapflow.com.br/api/webhooks/evolution';
-    
-    console.log('[Evolution] Configurando webhook para', instanceName, '-> URL:', webhookUrl);
-    
-    const expectedEvents = ['MESSAGES_UPSERT', 'CONNECTION_UPDATE'];
+}
+
+async function inspectInstanceWebhook(instanceName: string, webhookUrl: string, budget?: EvolutionBudget) {
+    const { data, error } = await evoFetch(`/webhook/find/${instanceName}`, 'GET', undefined, undefined, budget);
+    if (error) return { status: 'failed', error } as const;
+    const configured = data && Object.prototype.hasOwnProperty.call(data, 'webhook')
+        ? data.webhook : data;
+    if (data?.error !== true && configured === null) return { status: 'needs_update' } as const;
+    if (!configured || typeof configured.enabled !== 'boolean' || data?.error === true) {
+        return { status: 'failed', error: 'Resposta inválida ao consultar o webhook.' } as const;
+    }
+
+    const events = Array.isArray(configured.events) ? configured.events : [];
+    const byEvents = configured.webhookByEvents ?? configured.byEvents ?? configured.webhook_by_events;
+    const base64 = configured.webhookBase64 ?? configured.base64 ?? configured.webhook_base64;
+    const actualUrl = typeof configured.url === 'string' ? configured.url.replace(/\/+$/, '') : '';
+    const valid = configured.enabled &&
+        actualUrl === webhookUrl.replace(/\/+$/, '') &&
+        webhookEvents.every((event) => events.includes(event)) &&
+        byEvents !== true && base64 !== true;
+
+    return { status: valid ? 'verified' : 'needs_update' } as const;
+}
+
+async function writeAndVerifyWebhook(instanceName: string, webhookUrl: string, budget?: EvolutionBudget) {
+    budget?.beforeMutation();
     const result = await evoFetch(`/webhook/set/${instanceName}`, 'POST', {
         webhook: {
             enabled: true,
             url: webhookUrl,
-            // A Evolution espera byEvents e base64 neste endpoint.
-            // webhookByEvents e webhookBase64 são nomes da resposta/DB.
             byEvents: false,
             base64: false,
-            events: expectedEvents,
-        }
-    });
-    
-    if (result.error) {
-        console.error('[Evolution] Erro ao configurar webhook:', result.error);
-        return { error: result.error };
+            events: webhookEvents,
+        },
+    }, undefined, budget);
+    if (result.error || result.data?.error === true) {
+        console.error('[Evolution] Erro ao configurar webhook');
+        return { outcome: 'update_failed', error: result.error || 'A Evolution rejeitou a configuração do webhook.' } as const;
     }
 
-    // HTTP 201 confirma que a configuração foi aceita; lê de volta para
-    // detectar URL/eventos divergentes antes de mostrar a instância como pronta.
-    const verification = await evoFetch(`/webhook/find/${instanceName}`);
-    if (verification.error) {
-        console.error('[Evolution] Webhook foi salvo, mas não pôde ser verificado:', verification.error);
-        return { error: `Webhook salvo, mas a verificação falhou: ${verification.error}` };
+    const readback = await inspectInstanceWebhook(instanceName, webhookUrl, budget);
+    if (readback.status === 'failed') {
+        console.error('[Evolution] Webhook foi salvo, mas não pôde ser verificado');
+        return { outcome: 'unverified', error: `Webhook salvo, mas a verificação falhou: ${readback.error}` } as const;
     }
-
-    const configured = verification.data?.webhook ?? verification.data;
-    const actualEvents = Array.isArray(configured?.events) ? configured.events : [];
-    const actualByEvents = configured?.webhookByEvents ?? configured?.byEvents;
-    const expectedUrl = webhookUrl.replace(/\/+$/, '');
-    const actualUrl = typeof configured?.url === 'string' ? configured.url.replace(/\/+$/, '') : '';
-    const valid =
-        configured?.enabled === true &&
-        actualUrl === expectedUrl &&
-        expectedEvents.every((event) => actualEvents.includes(event)) &&
-        actualByEvents !== true;
-
-    if (!valid) {
-        const details = {
-            enabled: configured?.enabled,
-            url: actualUrl || null,
-            events: actualEvents,
-            byEvents: actualByEvents ?? null,
-        };
-        console.error('[Evolution] Configuração do webhook diverge do esperado:', instanceName, details);
-        return { error: 'A Evolution aceitou a configuração, mas a leitura confirmou URL ou eventos incorretos.' };
+    if (readback.status !== 'verified') {
+        console.error('[Evolution] Configuração do webhook diverge do esperado');
+        return { outcome: 'unverified', error: 'A Evolution aceitou a configuração, mas a leitura confirmou uma divergência.' } as const;
     }
-    
-    console.log('[Evolution] Webhook verificado para', instanceName, { url: actualUrl, events: actualEvents });
-    return { success: true };
+    return { outcome: 'updated' } as const;
+}
+
+/**
+ * Configuração explícita: mantém a gravação para criação e configuração manual.
+ */
+export async function configureInstanceWebhook(instanceName: string) {
+    const result = await writeAndVerifyWebhook(instanceName, expectedWebhookUrl());
+    return result.outcome === 'updated' ? { success: true } : { error: result.error };
+}
+
+/**
+ * No monitor, só grava após confirmar ausência ou divergência. Uma leitura
+ * indisponível não é motivo para sobrescrever a configuração atual.
+ */
+export async function ensureInstanceWebhook(instanceName: string, budget?: EvolutionBudget) {
+    const url = expectedWebhookUrl();
+    const current = await inspectInstanceWebhook(instanceName, url, budget);
+    if (current.status === 'verified') return { outcome: 'verified' } as const;
+    if (current.status === 'failed') return { outcome: 'check_failed' } as const;
+    return writeAndVerifyWebhook(instanceName, url, budget);
 }
 
 /**
@@ -256,7 +299,7 @@ export async function setupEvolutionInstance(empresaId: string | number) {
     const createResult = await createEvolutionInstance(empresaId);
     
     if (createResult.error) {
-        console.error('[Evolution] Erro ao criar instancia:', createResult.error);
+        console.error('[Evolution] Erro ao criar instancia');
         return { error: createResult.error };
     }
     
@@ -270,7 +313,7 @@ export async function setupEvolutionInstance(empresaId: string | number) {
     const webhookResult = await configureInstanceWebhook(instanceName);
     
     if (webhookResult.error) {
-        console.warn('[Evolution] Webhook nao configurado, mas instancia criada:', webhookResult.error);
+        console.warn('[Evolution] Webhook nao configurado, mas instancia criada');
         // Nao retorna erro pois a instancia foi criada - webhook pode ser configurado depois
     }
     

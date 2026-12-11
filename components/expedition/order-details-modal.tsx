@@ -3,31 +3,61 @@
 import React from 'react';
 import { X, User, Phone, MapPin, CreditCard, Clock, Package, Star } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { getOrderFulfillment } from '@/lib/order-fulfillment';
+import { expeditionOrderOriginLabel, getExpeditionOrderOrigin } from '@/lib/expedition-order-origin';
+import { getCompositeTicketNames, shouldShowCompositeTicketNames } from '@/lib/expedition-item-components';
+import { parsePedidoItens } from '@/lib/types/domain';
+import { readExpeditionAmount, readExpeditionItemAmounts } from '@/lib/expedition-amounts';
+import { formatExpeditionOrderCreatedAt, formatExpeditionScheduleLabel } from '@/lib/expedition-order-time';
+import { describeScheduledPrep } from '@/lib/scheduled-order-messages';
+import { getExpeditionPaymentStatus } from '@/lib/expedition-payment-display';
+import { CANCELLED_TICKET_NOTE, CANCELLED_TICKET_TITLE, formatReceiptPaymentStatus } from '@/lib/rawbt-print';
 
 interface OrderDetailsModalProps {
   isOpen: boolean;
   onClose: () => void;
   order: any;
+  usingSavedOrders?: boolean;
+  showingOpeningSnapshot?: boolean;
 }
 
 const formatPrice = (price: number) => `R$ ${Number(price || 0).toFixed(2).replace('.', ',')}`;
 
-export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetailsModalProps) {
+export default function OrderDetailsModal({
+  isOpen, onClose, order, usingSavedOrders = false, showingOpeningSnapshot = false,
+}: OrderDetailsModalProps) {
   if (!order) return null;
 
-  // Formatar itens do pedido
-  let items: any[] = [];
-  try {
-    if (typeof order.itens === 'string') {
-      items = JSON.parse(order.itens);
-    } else if (Array.isArray(order.itens)) {
-      items = order.itens;
-    }
-  } catch (e) {
-    items = [];
-  }
+  const fulfillment = getOrderFulfillment(order);
+  const createdAt = formatExpeditionOrderCreatedAt(order.criado_em);
+  const schedule = formatExpeditionScheduleLabel(order.data_agendamento, order.status);
+  const isCancelled = order.status === 'cancelado';
+  const historicalDetails = usingSavedOrders || showingOpeningSnapshot;
+  const prepNotice = describeScheduledPrep(order, historicalDetails);
+  const paymentStatus = showingOpeningSnapshot ? 'Status do pagamento indisponível' : formatReceiptPaymentStatus({
+    dadosSalvos: usingSavedOrders,
+    statusPagamento: getExpeditionPaymentStatus(order),
+  });
+  // Cópias anteriores à projeção podem ter o canal manual, mas não a origem.
+  const origin = order.origem_expedicao === undefined ? getExpeditionOrderOrigin(order) : order.origem_expedicao;
+  const mesa = typeof order.numero_mesa === 'number' && Number.isInteger(order.numero_mesa) && order.numero_mesa > 0
+    ? order.numero_mesa : null;
 
-	  const formaPagamento: { [key: string]: string } = {
+  // Não deduzir o subtotal: pedidos antigos podem guardar só o total.
+  const subtotalPedido = readExpeditionAmount(order.subtotal);
+  const showCompositeNames = shouldShowCompositeTicketNames(order);
+  const items = parsePedidoItens(order.itens).filter(item => item && typeof item === 'object').map(item => {
+    const { qtd, preco, subtotal } = readExpeditionItemAmounts(item);
+    return {
+      nome: item.produto || item.nome || 'Item',
+      quantidade: qtd,
+      observacao: typeof item.observacao === 'string' ? item.observacao : undefined,
+      componentes: showCompositeNames ? getCompositeTicketNames(item) : [],
+      valor: subtotal ?? (preco === undefined ? undefined : readExpeditionAmount(preco * qtd)),
+    };
+  });
+
+  const formaPagamento: { [key: string]: string } = {
 	    'pix': 'PIX',
 	    'dinheiro': 'Dinheiro',
 	    'cartao': 'Cartão',
@@ -63,7 +93,7 @@ export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetai
                 <div>
                   <h2 className="font-bold text-slate-900 dark:text-white">Pedido #{order.id}</h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {order.criado_em ? new Date(order.criado_em).toLocaleString('pt-BR') : 'N/A'}
+                    {createdAt ? `Pedido feito em: ${createdAt}` : 'Horário do pedido indisponível'}
                   </p>
                 </div>
               </div>
@@ -74,6 +104,37 @@ export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetai
                 <X className="size-5 text-slate-400 dark:text-slate-500" />
               </button>
             </div>
+
+            {(usingSavedOrders || showingOpeningSnapshot) && (
+              <div role="status" className="mx-4 mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100">
+                <p className="text-sm font-bold">
+                  {showingOpeningSnapshot ? 'Pedido sem atualização' : 'Cópia de dados salvos'}
+                </p>
+                <p className="text-xs">
+                  {showingOpeningSnapshot
+                    ? 'Esta ficha mostra os dados de quando foi aberta. Confira o pedido no quadro antes de preparar.'
+                    : 'Esta ficha não está atualizada em tempo real. Confira o status antes de preparar.'}
+                </p>
+              </div>
+            )}
+
+            {isCancelled && (
+              <div role="alert" className="mx-4 mt-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-red-800 dark:border-red-800 dark:bg-red-950/50 dark:text-red-200">
+                {historicalDetails && <p className="text-xs">Último registro:</p>}
+                <p className="text-sm font-bold">{CANCELLED_TICKET_TITLE}</p>
+                <p className="text-xs">{CANCELLED_TICKET_NOTE}</p>
+              </div>
+            )}
+
+            {schedule && (
+              <div className="mx-4 mt-3 flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm font-semibold text-blue-900 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-100">
+                <Clock aria-hidden="true" className="size-4 shrink-0" />
+                <div className="min-w-0">
+                  <p>{schedule}</p>
+                  {prepNotice && <p className="mt-0.5 text-xs font-medium">{prepNotice}</p>}
+                </div>
+              </div>
+            )}
 
             {/* Content */}
             <div className="p-4 space-y-4 max-h-[60vh] overflow-y-auto">
@@ -90,13 +151,17 @@ export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetai
                 </p>
               </div>
 
-              {/* Endereço / Retirada */}
+              {/* Atendimento no local, retirada ou entrega */}
               <div className="bg-slate-50 dark:bg-zinc-800 rounded-xl p-4">
                 <h3 className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-3 flex items-center gap-2">
                   <MapPin className="size-3" />
-                  {order.tipo_entrega === 'retirada' ? 'Retirada' : 'Endereço de Entrega'}
+                  {fulfillment === 'mesa' ? 'Consumo no local' : fulfillment === 'retirada' ? 'Retirada' : 'Endereço de Entrega'}
                 </h3>
-                {order.tipo_entrega === 'retirada' ? (
+                {fulfillment === 'mesa' ? (
+                  <p className="text-sm text-slate-600 dark:text-slate-300 font-medium">
+                    {mesa != null ? `Mesa ${mesa}` : 'Pedido de mesa'}
+                  </p>
+                ) : fulfillment === 'retirada' ? (
                   <p className="text-sm text-slate-600 dark:text-slate-300 font-medium">Retirada no balcão</p>
                 ) : (
                   <div className="space-y-1">
@@ -121,18 +186,23 @@ export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetai
                 <h3 className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase mb-3">Itens do Pedido</h3>
                 <div className="space-y-2">
                   {items.length > 0 ? (
-                    items.map((item: any, idx: number) => (
+                    items.map((item, idx) => (
                       <div key={idx} className="flex justify-between items-start py-2 border-b border-slate-200 dark:border-zinc-700 last:border-0">
-                        <div className="flex-1">
+                        <div className="flex-1 min-w-0">
                           <p className="text-sm font-medium text-slate-900 dark:text-white">
-                            {item.quantidade || 1}x {item.produto || item.nome || 'Item'}
+                            {item.quantidade}x {item.nome}
                           </p>
+                          {item.componentes.length > 0 && (
+                            <ul className="mt-0.5 text-xs text-slate-600 dark:text-slate-400 break-words">
+                              {item.componentes.map((nome, index) => <li key={index}>+ {nome}</li>)}
+                            </ul>
+                          )}
                           {item.observacao && (
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Obs: {item.observacao}</p>
                           )}
                         </div>
                         <p className="text-sm font-bold text-slate-900 dark:text-white">
-                          {formatPrice(item.subtotal || (item.preco * (item.quantidade || 1)))}
+                          {item.valor === undefined ? 'Não disponível' : formatPrice(item.valor)}
                         </p>
                       </div>
                     ))
@@ -156,7 +226,7 @@ export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetai
                 <div className="space-y-2 text-sm">
                   <div className="flex justify-between">
                     <span className="text-slate-500 dark:text-slate-400">Subtotal</span>
-                    <span className="font-medium dark:text-white">{formatPrice(order.subtotal)}</span>
+                    <span className="font-medium dark:text-white">{subtotalPedido === undefined ? 'Não registrado' : formatPrice(subtotalPedido)}</span>
                   </div>
                   {order.desconto > 0 && (
                     <div className="flex justify-between text-green-600 dark:text-green-400">
@@ -191,6 +261,11 @@ export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetai
 	                     order.tipo_pagamento || 
 	                     'N/A'}
 	                  </p>
+                  {paymentStatus && (
+                    <p className="mt-1 text-xs font-medium text-slate-700 dark:text-slate-200" aria-live="polite">
+                      {paymentStatus}
+                    </p>
+                  )}
                   {order.forma_pagamento === 'dinheiro' && order.troco_necessario > 0 && (
                     <p className="text-xs text-slate-500 dark:text-slate-400">Troco para: {formatPrice(order.troco_necessario)}</p>
                   )}
@@ -213,7 +288,7 @@ export default function OrderDetailsModal({ isOpen, onClose, order }: OrderDetai
             {/* Footer */}
             <div className="p-4 border-t border-slate-100 dark:border-zinc-800/60 bg-slate-50 dark:bg-zinc-800">
               <p className="text-xs text-center text-slate-400 dark:text-slate-500">
-                Origem: {order.origem === 'cardapio_publico' ? 'Cardápio Online' : 'Painel Admin'}
+                Origem: {expeditionOrderOriginLabel(origin)}
               </p>
             </div>
           </motion.div>

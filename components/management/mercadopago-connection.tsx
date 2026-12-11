@@ -3,39 +3,85 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import React, { useState, useEffect } from 'react';
-import { getMPAuthorizationUrl, getMPConnectionStatus, disconnectMP, checkPixAvailability } from '@/app/actions/mercadopago';
+import { getMPAuthorizationUrl, getMPConnectionStatus, pauseMPPayments } from '@/app/actions/mercadopago';
 import { CreditCard, CheckCircle, XCircle, ExternalLink, RefreshCw, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import { useSearchParams } from 'next/navigation';
 
-export default function MercadoPagoConnection() {
-    const [loading, setLoading] = useState(true);
-    const [status, setStatus] = useState<{ connected: boolean; userId: string | null; publicKey: string | null } | null>(null);
-    const [pixCheck, setPixCheck] = useState<{ checking: boolean; available: boolean | null; reason?: string }>({ checking: false, available: null });
-    const searchParams = useSearchParams();
+import { getMenuPaymentMethods, MENU_PAYMENT_METHODS } from '@/lib/menu-payment-options';
 
-    const verifyPix = async () => {
-        setPixCheck({ checking: true, available: null });
-        try {
-            const res = await checkPixAvailability();
-            setPixCheck({ checking: false, available: res.available, reason: res.reason });
-        } catch (error) {
-            console.error('Erro ao verificar PIX:', error);
-            setPixCheck({ checking: false, available: null, reason: 'Erro ao verificar o PIX.' });
-        }
-    };
+type ConnectionStatus = Awaited<ReturnType<typeof getMPConnectionStatus>>;
+const unavailable: ConnectionStatus = { state: 'unavailable', userId: null, onlineOptions: null };
+const names = { pix: 'Pix', cartao: 'Cartão', dinheiro: 'Dinheiro' } as const;
+
+function MenuPaymentSummary({ integrated, cash, status }: {
+    integrated: boolean;
+    cash: boolean;
+    status: ConnectionStatus;
+}) {
+    const known = !integrated || status.onlineOptions !== null;
+    const methods = getMenuPaymentMethods(integrated, cash, status.onlineOptions ?? { pix: false, cartao: false });
+
+    return (
+        <section aria-label="Formas de pagamento no cardápio" className="rounded-2xl border border-slate-200 p-4 dark:border-zinc-700">
+            <h4 className="font-bold text-slate-900 dark:text-white">Formas de pagamento no cardápio</h4>
+            <dl className="mt-2 divide-y divide-slate-100 dark:divide-zinc-800">
+                {MENU_PAYMENT_METHODS.map(method => {
+                    let label: string;
+                    let detail: string;
+                    if (method === 'dinheiro') {
+                        label = cash ? 'Na entrega ou retirada' : 'Não aparece';
+                        detail = cash ? 'O cliente paga diretamente à loja.' : 'Ative “Aceitar pagamento em dinheiro” para exibir.';
+                    } else if (!known) {
+                        label = 'Não confirmado';
+                        detail = 'Não foi possível consultar a configuração. Tente novamente abaixo.';
+                    } else if (!methods.includes(method)) {
+                        label = 'Não aparece';
+                        detail = status.state === 'not_configured'
+                            ? 'Conecte a conta da loja no Mercado Pago.'
+                            : status.state === 'incomplete'
+                                ? 'Reautorize a conta do Mercado Pago para completar a configuração.'
+                                : 'Reautorize a conta do Mercado Pago para configurar o cartão online.';
+                    } else if (integrated) {
+                        label = 'Online no cardápio';
+                        detail = 'Configuração salva. O recebimento não foi testado.';
+                    } else {
+                        label = 'Combinado com a loja';
+                        detail = 'Sem cobrança pelo cardápio. A loja recebe na entrega ou retirada.';
+                    }
+                    return (
+                        <div key={method} className="grid gap-1 py-2 text-sm sm:grid-cols-[6rem_1fr]">
+                            <dt className="font-semibold text-slate-900 dark:text-white">{names[method]}</dt>
+                            <dd className="text-slate-600 dark:text-slate-300">
+                                <span className="font-semibold">{label}.</span> {detail}
+                            </dd>
+                        </div>
+                    );
+                })}
+            </dl>
+            {known && methods.length === 0 && (
+                <p className="mt-2 text-sm font-medium text-amber-700 dark:text-amber-300">
+                    Nenhuma opção é exibida no cardápio. Configure o Mercado Pago, aceite dinheiro ou desative o pagamento integrado para combinar o pagamento com o cliente.
+                </p>
+            )}
+        </section>
+    );
+}
+
+export default function MercadoPagoConnection({
+    onPaymentsPaused, paymentsEnabled = true, acceptsCash = true, settingsKnown = true,
+}: { onPaymentsPaused?: () => void; paymentsEnabled?: boolean; acceptsCash?: boolean; settingsKnown?: boolean } = {}) {
+    const [loading, setLoading] = useState(true);
+    const [pausing, setPausing] = useState(false);
+    const [status, setStatus] = useState<ConnectionStatus>(unavailable);
+    const searchParams = useSearchParams();
 
     const loadStatus = async () => {
         setLoading(true);
         try {
-            const res = await getMPConnectionStatus();
-            setStatus(res);
-            // Se a conta esta conectada, verifica se o PIX esta habilitado.
-            if (res?.connected) {
-                verifyPix();
-            }
-        } catch (error) {
-            console.error('Erro ao carregar status MP:', error);
+            setStatus(await getMPConnectionStatus());
+        } catch {
+            setStatus(unavailable);
         } finally {
             setLoading(false);
         }
@@ -49,13 +95,17 @@ export default function MercadoPagoConnection() {
         const error = searchParams.get('error');
 
         if (success === 'mp_connected') {
-            toast.success('Mercado Pago conectado com sucesso!');
+            toast.success('Configuração do Mercado Pago salva.');
         } else if (error === 'mp_auth_failed') {
             toast.error('Falha na autorização com Mercado Pago.');
         } else if (error === 'mp_token_failed') {
             toast.error('Erro ao obter acesso do Mercado Pago. Tente conectar novamente.');
         } else if (error === 'mp_no_empresa') {
-            toast.error('Não foi possível identificar sua conta ao voltar do Mercado Pago. Tente novamente sem fechar a aba.');
+            toast.error('A autorização não pôde ser retomada. Abra Conectar com Mercado Pago novamente pelo painel.');
+        } else if (error === 'mp_pause_required') {
+            toast.error('Pause os pagamentos online antes de trocar de conta. A conta atual foi mantida.');
+        } else if (error === 'mp_payments_pending') {
+            toast.error('A conta atual foi mantida. Acompanhe ou encerre os pagamentos em aberto antes de trocar de conta.');
         } else if (error === 'internal_error') {
             toast.error('Erro ao concluir a conexão com o Mercado Pago. Tente novamente.');
         }
@@ -70,17 +120,17 @@ export default function MercadoPagoConnection() {
         }
     };
 
-    const handleDisconnect = async () => {
-        if (!confirm('Tem certeza que deseja desconectar sua conta do Mercado Pago? Você deixará de receber pagamentos online.')) {
-            return;
-        }
-
+    const handlePause = async () => {
+        if (pausing || !confirm('Pausar novas cobranças online? As cobranças já emitidas continuam sendo acompanhadas pelo ZapFlash.')) return;
+        setPausing(true);
         try {
-            await disconnectMP();
-            toast.success('Mercado Pago desconectado.');
-            loadStatus();
-        } catch (error: any) {
-            toast.error(error.message || 'Erro ao desconectar');
+            await pauseMPPayments();
+            toast.success('Novas cobranças online pausadas.');
+            onPaymentsPaused?.();
+        } catch {
+            toast.error('Não foi possível pausar as cobranças online.');
+        } finally {
+            setPausing(false);
         }
     };
 
@@ -104,64 +154,48 @@ export default function MercadoPagoConnection() {
                         <p className="text-sm text-slate-500 dark:text-slate-400">Receba via PIX e Cartão direto na sua conta.</p>
                     </div>
                 </div>
-                {status?.connected && (
+                {status.state === 'configured' && (
                     <span className="px-3 py-1 bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400 text-xs font-bold rounded-full flex items-center gap-1">
                         <CheckCircle className="size-3" />
-                        Conectado
+                        Configuração salva
                     </span>
                 )}
             </div>
 
+            {settingsKnown
+                ? <MenuPaymentSummary integrated={paymentsEnabled} cash={acceptsCash} status={status} />
+                : <p role="status" className="text-sm text-slate-600">Não foi possível confirmar as opções salvas do cardápio.</p>}
+
             <div className="bg-slate-50 dark:bg-zinc-800/50 border border-slate-200 dark:border-zinc-800/60 rounded-2xl p-6">
-                {status?.connected ? (
+                {status.state === 'unavailable' ? (
+                    <div className="space-y-3" role="status">
+                        <p className="text-sm text-slate-600 dark:text-slate-300">Não foi possível consultar a configuração do Mercado Pago.</p>
+                        <button type="button" onClick={loadStatus} className="text-sm font-bold text-primary hover:underline">
+                            Tentar novamente
+                        </button>
+                    </div>
+                ) : status.state === 'configured' || status.state === 'incomplete' ? (
                     <div className="space-y-4">
                         <div className="flex items-start gap-4">
-                            <div className="size-10 bg-green-500 rounded-full flex items-center justify-center shrink-0">
-                                <CheckCircle className="size-6 text-white" />
-                            </div>
+                            {status.state === 'configured'
+                                ? <CheckCircle className="size-6 text-green-600 shrink-0" aria-hidden="true" />
+                                : <AlertTriangle className="size-6 text-amber-600 shrink-0" aria-hidden="true" />}
                             <div>
-                                <p className="font-bold text-slate-900 dark:text-white">Sua conta está ativa!</p>
+                                <p className="font-bold text-slate-900 dark:text-white">
+                                    {status.state === 'configured' ? 'Conta cadastrada no ZapFlash' : 'Configuração incompleta'}
+                                </p>
                                 <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                                    Os pagamentos dos seus clientes cairão diretamente na sua conta do Mercado Pago (ID: {status.userId}).
+                                    {status.state === 'configured'
+                                        ? (status.userId ? `ID da conta: ${status.userId}.` : 'Há credenciais salvas para esta loja.')
+                                        : 'Autorize a conta novamente para concluir a configuração.'}
                                 </p>
                             </div>
                         </div>
 
-                        {/* Aviso quando a conta nao tem chave PIX habilitada no Mercado Pago */}
-                        {pixCheck.available === false && (
-                            <div className="flex items-start gap-3 p-4 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl">
-                                <AlertTriangle className="size-5 text-amber-500 shrink-0 mt-0.5" />
-                                <div className="space-y-1">
-                                    <p className="font-bold text-amber-800 dark:text-amber-300 text-sm">PIX indisponível para seus clientes</p>
-                                    <p className="text-sm text-amber-700 dark:text-amber-400">
-                                        Sua conta do Mercado Pago não tem uma chave PIX habilitada, então o QR Code não é gerado no cardápio.
-                                        Cadastre uma chave PIX no app do Mercado Pago (Seu negócio → PIX → Minhas chaves) e verifique novamente.
-                                    </p>
-                                    <button
-                                        onClick={verifyPix}
-                                        disabled={pixCheck.checking}
-                                        className="inline-flex items-center gap-2 mt-2 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-white rounded-lg text-xs font-bold transition-all"
-                                    >
-                                        {pixCheck.checking ? <MorphingInfinity className="size-3.5" /> : <RefreshCw className="size-3.5" />}
-                                        Verificar novamente
-                                    </button>
-                                </div>
-                            </div>
-                        )}
-
-                        {/* Confirmacao quando o PIX esta funcionando */}
-                        {pixCheck.available === true && (
-                            <div className="flex items-center gap-2 text-sm text-green-600 dark:text-green-400 font-medium">
-                                <CheckCircle className="size-4" />
-                                PIX habilitado e funcionando.
-                            </div>
-                        )}
-
-                        {pixCheck.checking && pixCheck.available === null && (
-                            <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
-                                <MorphingInfinity className="size-4" />
-                                Verificando disponibilidade do PIX...
-                            </div>
+                        {status.state === 'configured' && (
+                            <p className="text-sm text-slate-600 dark:text-slate-300">
+                                Pix não verificado. Confira se sua chave Pix está ativa no app do Mercado Pago. Esta tela não gera cobrança de teste.
+                            </p>
                         )}
 
                         <div className="pt-4 flex flex-wrap gap-3">
@@ -172,13 +206,16 @@ export default function MercadoPagoConnection() {
                                 <RefreshCw className="size-4" />
                                 Alterar Conta
                             </button>
-                            <button
-                                onClick={handleDisconnect}
-                                className="flex items-center gap-2 px-4 py-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-xl text-sm font-bold transition-all"
-                            >
-                                <XCircle className="size-4" />
-                                Desconectar
-                            </button>
+                            {paymentsEnabled && (
+                                <button
+                                    onClick={handlePause}
+                                    disabled={pausing}
+                                    className="flex items-center gap-2 px-4 py-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-xl text-sm font-bold transition-all"
+                                >
+                                    <XCircle className="size-4" />
+                                    {pausing ? 'Pausando...' : 'Pausar pagamentos online'}
+                                </button>
+                            )}
                         </div>
                     </div>
                 ) : (

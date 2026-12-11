@@ -40,15 +40,18 @@ const COLORS = {
 /**
  * Envia mensagem para o Discord
  */
-async function sendToDiscord(message: DiscordMessage): Promise<boolean> {
+async function sendToDiscord(message: DiscordMessage, timeoutMs?: number): Promise<boolean> {
   if (!DISCORD_WEBHOOK_URL) {
     console.warn('[Discord] Webhook URL nao configurada');
     return false;
   }
 
+  const controller = timeoutMs === undefined ? undefined : new AbortController();
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
     const response = await fetch(DISCORD_WEBHOOK_URL, {
       method: 'POST',
+      ...(controller ? { signal: controller.signal } : {}),
       headers: {
         'Content-Type': 'application/json',
       },
@@ -59,14 +62,19 @@ async function sendToDiscord(message: DiscordMessage): Promise<boolean> {
     });
 
     if (!response.ok) {
-      console.error('[Discord] Erro ao enviar:', response.status, await response.text());
+      void response.body?.cancel().catch(() => undefined);
+      console.error('[Discord] Erro ao enviar:', response.status);
       return false;
     }
 
     return true;
-  } catch (error) {
-    console.error('[Discord] Erro ao enviar notificacao:', error);
+  } catch {
+    console.error(controller?.signal.aborted
+      ? '[Discord] Tempo limite ao enviar notificação'
+      : '[Discord] Erro ao enviar notificação');
     return false;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -134,7 +142,7 @@ export async function notifyWhatsAppDisconnected(data: {
   nomeFantasia: string;
   instancia: string;
   motivo?: string;
-}): Promise<boolean> {
+}, options?: { timeoutMs: number }): Promise<boolean> {
   return sendToDiscord({
     embeds: [{
       title: '⚠️ WhatsApp Desconectado',
@@ -149,7 +157,7 @@ export async function notifyWhatsAppDisconnected(data: {
       footer: { text: 'Evolution API' },
       timestamp: new Date().toISOString(),
     }],
-  });
+  }, options?.timeoutMs);
 }
 
 /**

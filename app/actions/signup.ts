@@ -14,6 +14,9 @@ import { v4 as uuidv4 } from 'uuid';
 import { setupEvolutionInstance } from '@/lib/evolution';
 import { createTrialAccount as createCanonicalTrialAccount } from '@/app/actions/signup-trial';
 import { registrarLeadDoCadastro } from '@/lib/funil-leads';
+import { getVerifiedSubscriptionCard, type VerifiedSubscriptionCard } from '@/lib/subscription-card-metadata';
+import { getSignupPasswordHint } from '@/lib/signup-password-hint';
+import { matchesSignupCardReference, signupCardReference } from '@/lib/signup-card-reference';
 
 // Helper para hash de senha
 function hashPassword(password: string): string {
@@ -52,49 +55,71 @@ interface PendingSignup {
 // CRIAR SESSAO DE CHECKOUT
 // ============================================================
 
-export async function createCheckoutSession(data: CheckoutData) {
-  console.log('[v0] createCheckoutSession iniciado:', JSON.stringify(data));
-  
+const CARD_CHECKOUT_UNAVAILABLE = 'Não foi possível abrir o checkout de cartão. Tente novamente ou escolha Pix.';
+
+const PIX_CHECKOUT_UNAVAILABLE = 'Não foi possível abrir o pagamento por Pix. Tente novamente em instantes.';
+
+function parseCheckoutUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
   try {
-    const { email, nome, telefone, plano } = data;
-    
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseCardCheckoutResponse(data: unknown): { id: string | null; checkoutUrl: string | null } {
+  if (!data || typeof data !== 'object') return { id: null, checkoutUrl: null };
+  const { id, init_point } = data as { id?: unknown; init_point?: unknown };
+  const providerId = typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : null;
+  return { id: providerId, checkoutUrl: parseCheckoutUrl(init_point) };
+}
+
+async function cancelUnlinkedCardCheckout(subscriptionId: string) {
+  try {
+    const response = await fetch(`https://api.mercadopago.com/preapproval/${encodeURIComponent(subscriptionId)}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${MP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'canceled' }),
+    });
+    if (!response.ok) console.warn('[Signup] Checkout sem vínculo não cancelado:', response.status);
+  } catch {
+    console.warn('[Signup] Não foi possível cancelar o checkout sem vínculo');
+  }
+}
+
+export async function createCheckoutSession(data: CheckoutData) {
+  try {
+    const { nome, telefone, plano } = data;
+    const email = typeof data.email === 'string' ? data.email.trim() : '';
+
     if (!email || !nome || !telefone || !plano) {
-      console.log('[v0] Campos faltando em createCheckoutSession');
       return { success: false, error: 'Todos os campos sao obrigatorios' };
     }
-    
-    console.log('[v0] Verificando email existente:', email);
-    
-    const existingCompany = await pg.list('empresas', {
-      where: { email },
-      limit: 1,
-    });
-    
-    console.log('[v0] Resultado busca email:', existingCompany?.list?.length || 0);
-    
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return { success: false, error: 'Confira o e-mail informado e tente novamente.' };
+    }
+
+    const existingCompany = await pg.list('empresas', { where: { email }, limit: 1 });
     if (existingCompany?.list?.length > 0) {
       return { success: false, error: 'Este email ja esta cadastrado. Faca login.' };
     }
-    
+
     const planKey = plano.toUpperCase() as keyof typeof SUBSCRIPTION_PLANS;
     const planData = SUBSCRIPTION_PLANS[planKey];
-    
     if (!planData || planData.id === 'iniciante') {
       return { success: false, error: 'Plano invalido' };
     }
-    
+
     const token = uuidv4();
-    
-    const externalReference = JSON.stringify({
-      token,
-      email,
-      nome,
-      telefone,
-      plano,
-    });
-    
     const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || 'https://cardapio.wzapflow.com.br';
-    
+    const backUrl = new URL(`/ativar/${encodeURIComponent(token)}`, baseUrl);
+    if (backUrl.protocol !== 'https:' || backUrl.username || backUrl.password) {
+      console.error('[Signup] Origem inválida para retorno da assinatura');
+      return { success: false, error: CARD_CHECKOUT_UNAVAILABLE };
+    }
+
     const preference = {
       reason: `ZapFlash - Plano ${planData.name}`,
       auto_recurring: {
@@ -103,72 +128,49 @@ export async function createCheckoutSession(data: CheckoutData) {
         transaction_amount: planData.price,
         currency_id: 'BRL',
       },
-      back_url: `${baseUrl}/ativar/${token}`,
-      external_reference: externalReference,
+      back_url: backUrl.href,
+      external_reference: signupCardReference(token),
       payer_email: email,
       status: 'pending',
     };
-    
-    console.log('[v0] Criando assinatura no MP com preference:', JSON.stringify(preference));
-    console.log('[v0] MP_ACCESS_TOKEN presente:', !!MP_ACCESS_TOKEN);
-    
+
     const response = await fetch('https://api.mercadopago.com/preapproval', {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${MP_ACCESS_TOKEN}`,
+        Authorization: `Bearer ${MP_ACCESS_TOKEN}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(preference),
     });
-    
-    console.log('[v0] Resposta MP status:', response.status);
-    
+
     if (!response.ok) {
-      const errorData = await response.json();
-      console.error('[v0] Erro MP detalhado:', JSON.stringify(errorData));
-      return { success: false, error: 'Erro ao criar checkout' };
+      const providerError = await response.json().catch(() => null);
+      const code = providerError?.code === 'invalid_field_content' ? 'invalid_field_content' : 'rejected';
+      console.error('[Signup] Mercado Pago recusou o checkout de cartão:', response.status, code);
+      return { success: false, error: CARD_CHECKOUT_UNAVAILABLE };
     }
-    
-    const mpData = await response.json();
-    console.log('[v0] MP Data success:', JSON.stringify(mpData));
+
+    const { id, checkoutUrl } = parseCardCheckoutResponse(await response.json().catch(() => null));
+    if (!id || !checkoutUrl) {
+      if (id) await cancelUnlinkedCardCheckout(id);
+      console.error('[Signup] Checkout de cartão sem ID ou link válido');
+      return { success: false, error: CARD_CHECKOUT_UNAVAILABLE };
+    }
 
     // Salva o vínculo antes de devolver o checkout. A página de ativação
-    // consulta o estado real desta assinatura na API do Mercado Pago.
+    // consulta o estado real desta assinatura já vinculada na API do Mercado Pago.
     const pendingSignup = await createPendingSignup({
-      token,
-      email,
-      nome,
-      telefone,
-      plano,
-      mp_subscription_id: String(mpData.id),
+      token, email, nome, telefone, plano, mp_subscription_id: id,
     });
-
     if (!pendingSignup) {
-      try {
-        await fetch(`https://api.mercadopago.com/preapproval/${mpData.id}`, {
-          method: 'PUT',
-          headers: {
-            'Authorization': `Bearer ${MP_ACCESS_TOKEN}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ status: 'canceled' }),
-        });
-      } catch (cancelError) {
-        console.error('[Signup] Não foi possível cancelar assinatura sem cadastro pendente:', cancelError);
-      }
+      await cancelUnlinkedCardCheckout(id);
       return { success: false, error: 'Não foi possível preparar sua ativação. Tente novamente.' };
     }
-    
-    return {
-      success: true,
-      initPoint: mpData.init_point,
-      token,
-      tipo: 'cartao',
-    };
-    
-  } catch (error: any) {
-    console.error('[Signup] Erro:', error);
-    return { success: false, error: 'Erro interno' };
+
+    return { success: true, initPoint: checkoutUrl, token, tipo: 'cartao' };
+  } catch {
+    console.error('[Signup] Erro ao iniciar checkout de cartão');
+    return { success: false, error: CARD_CHECKOUT_UNAVAILABLE };
   }
 }
 
@@ -177,7 +179,6 @@ export async function createCheckoutSession(data: CheckoutData) {
 // ============================================================
 
 export async function createPixCheckoutSession(data: CheckoutData) {
-  console.log('[v0] createPixCheckoutSession iniciado:', JSON.stringify(data));
   
   try {
     const { email, nome, telefone, plano } = data;
@@ -246,7 +247,6 @@ export async function createPixCheckoutSession(data: CheckoutData) {
       notification_url: `${baseUrl}/api/webhooks/mercadopago`,
     };
     
-    console.log('[v0] Criando PIX no MP:', JSON.stringify(preference));
     
     const response = await fetch('https://api.mercadopago.com/checkout/preferences', {
       method: 'POST',
@@ -257,27 +257,31 @@ export async function createPixCheckoutSession(data: CheckoutData) {
       body: JSON.stringify(preference),
     });
     
-    console.log('[v0] Resposta MP PIX status:', response.status);
-    
     if (!response.ok) {
-      const errorData = await response.json();
-      console.error('[v0] Erro MP PIX detalhado:', JSON.stringify(errorData));
-      return { success: false, error: 'Erro ao criar checkout PIX' };
+      console.error('[Signup] Mercado Pago recusou o checkout Pix:', response.status);
+      return { success: false, error: PIX_CHECKOUT_UNAVAILABLE };
     }
     
-    const mpData = await response.json();
-    console.log('[v0] MP PIX Data success:', JSON.stringify(mpData));
+    const mpData = await response.json().catch(() => null) as { init_point?: unknown } | null;
+    const link = mpData?.init_point;
+    const checkoutUrl = typeof link === 'string' && /^https:\/\/[^/\\\s]/i.test(link.trim())
+      ? parseCheckoutUrl(link)
+      : null;
+    if (!checkoutUrl) {
+      console.warn('[Signup] Mercado Pago não devolveu um link válido para o checkout Pix');
+      return { success: false, error: PIX_CHECKOUT_UNAVAILABLE };
+    }
     
     return {
       success: true,
-      initPoint: mpData.init_point,
+      initPoint: checkoutUrl,
       token,
       tipo: 'pix',
     };
     
-  } catch (error: any) {
-    console.error('[Signup] Erro PIX:', error);
-    return { success: false, error: 'Erro interno' };
+  } catch {
+    console.error('[Signup] Erro PIX');
+    return { success: false, error: PIX_CHECKOUT_UNAVAILABLE };
   }
 }
 
@@ -336,7 +340,7 @@ export async function createPendingSignup(data: {
     
     return signup;
   } catch (error) {
-    console.error('[Signup] Erro ao criar pending signup:', error);
+    console.error('[Signup] Erro ao criar pending signup');
     return null;
   }
 }
@@ -345,7 +349,7 @@ export async function createPendingSignup(data: {
 // BUSCAR PENDING SIGNUP
 // ============================================================
 
-export async function getPendingSignup(token: string): Promise<PendingSignup | null> {
+async function readPendingSignup(token: string): Promise<{ signup: PendingSignup; card: VerifiedSubscriptionCard | null } | null> {
   try {
     if (!token) {
       return null;
@@ -379,10 +383,11 @@ export async function getPendingSignup(token: string): Promise<PendingSignup | n
     // Para checkout por cartão, confirmamos pelo recurso oficial antes de liberar
     // a criação da conta.
     if (!signup.mp_subscription_id) {
-      return { ...signup, paymentConfirmed: true };
+      return { signup: { ...signup, paymentConfirmed: true }, card: null };
     }
 
     let paymentConfirmed = false;
+    let card: VerifiedSubscriptionCard | null = null;
     try {
       const response = await fetch(
         `https://api.mercadopago.com/preapproval/${encodeURIComponent(signup.mp_subscription_id)}`,
@@ -394,31 +399,29 @@ export async function getPendingSignup(token: string): Promise<PendingSignup | n
 
       if (response.ok) {
         const subscription = await response.json();
-        let reference: Record<string, unknown> | null = null;
-        try {
-          reference = JSON.parse(String(subscription.external_reference || ''));
-        } catch {
-          reference = null;
-        }
-
         paymentConfirmed =
-          subscription.status === 'authorized' &&
-          reference?.token === token &&
-          String(reference?.email || '').toLowerCase() === signup.email.toLowerCase() &&
-          reference?.plano === signup.plano;
+          subscription?.status === 'authorized' &&
+          (typeof subscription.id !== 'string' || subscription.id === signup.mp_subscription_id) &&
+          matchesSignupCardReference(subscription.external_reference, signup);
+        if (paymentConfirmed) card = getVerifiedSubscriptionCard(subscription);
       } else {
         console.warn('[Signup] Mercado Pago ainda não confirmou a assinatura:', response.status);
       }
     } catch (paymentError) {
       // Falha temporária da API não invalida o link; a pessoa pode verificar de novo.
-      console.error('[Signup] Erro ao verificar assinatura do Mercado Pago:', paymentError);
+      console.error('[Signup] Erro ao verificar assinatura do Mercado Pago');
     }
 
-    return { ...signup, paymentConfirmed };
+    return { signup: { ...signup, paymentConfirmed }, card };
   } catch (error) {
-    console.error('[Signup] Erro ao buscar pending signup:', error);
+    console.error('[Signup] Erro ao buscar pending signup');
     return null;
   }
+}
+
+export async function getPendingSignup(token: string): Promise<PendingSignup | null> {
+  // A página só precisa do cadastro, não dos detalhes do meio de pagamento.
+  return (await readPendingSignup(token))?.signup ?? null;
 }
 
 // ============================================================
@@ -427,12 +430,13 @@ export async function getPendingSignup(token: string): Promise<PendingSignup | n
 
 export async function completeSignup(token: string, password: string) {
   try {
-    const signup = await getPendingSignup(token);
+    const pending = await readPendingSignup(token);
     
-    if (!signup) {
+    if (!pending) {
       return { success: false, error: 'Link invalido ou expirado' };
     }
 
+    const { signup, card } = pending;
     if (signup.mp_subscription_id && !signup.paymentConfirmed) {
       return {
         success: false,
@@ -523,7 +527,8 @@ export async function completeSignup(token: string, password: string) {
         
         const plano = signup.plano || 'start';
         const valor = planData?.price || 0;
-        const mpSubscriptionId = signup.mp_payment_id || signup.mp_subscription_id || 'pix_' + Date.now();
+        const paidByPix = !signup.mp_subscription_id && Boolean(signup.mp_payment_id);
+        const mpSubscriptionId = signup.mp_subscription_id || signup.mp_payment_id || null;
         
         await db.query(`
           INSERT INTO assinaturas (
@@ -542,13 +547,13 @@ export async function completeSignup(token: string, password: string) {
           plano,
           hoje.toISOString(),
           proximaCobranca.toISOString(),
-          'PIX',
-          'PIX'
+          paidByPix ? 'PIX' : card?.lastFour ?? null,
+          paidByPix ? 'PIX' : card?.brand ?? null
         ]);
         
         console.log('[v0] Assinatura criada com sucesso via SQL');
     } catch (subError) {
-      console.error('[v0] Erro ao criar assinatura (nao bloqueante):', subError);
+      console.error('[Signup] Erro ao criar assinatura (não bloqueante)');
     }
     
     // Criar instancia Evolution automaticamente
@@ -557,7 +562,7 @@ export async function completeSignup(token: string, password: string) {
       const evolutionResult = await setupEvolutionInstance(empresaId);
       
       if (evolutionResult.error) {
-        console.error('[Signup] Erro ao criar instancia Evolution:', evolutionResult.error);
+        console.error('[Signup] Erro ao criar instancia Evolution');
       } else {
         // Atualizar empresa com o nome da instancia
         await pg.update('empresas', empresaId, {
@@ -567,7 +572,7 @@ export async function completeSignup(token: string, password: string) {
           'webhook:', evolutionResult.webhookConfigured ? 'configurado' : 'pendente');
       }
     } catch (evoError) {
-      console.error('[Signup] Erro ao configurar Evolution:', evoError);
+      console.error('[Signup] Erro ao configurar Evolution');
       // Nao bloqueia o cadastro se falhar
     }
     
@@ -599,9 +604,10 @@ export async function completeSignup(token: string, password: string) {
     
     try {
       const { sendWelcomeMessage } = await import('@/lib/whatsapp');
-      await sendWelcomeMessage(signup.telefone, signup.nome, signup.email, signup.plano, password);
+      const passwordHint = getSignupPasswordHint(password);
+      await sendWelcomeMessage(signup.telefone, signup.nome, signup.email, signup.plano, passwordHint);
     } catch (waError) {
-      console.error('[Signup] Erro ao enviar WhatsApp de boas-vindas:', waError);
+      console.error('[Signup] Erro ao enviar WhatsApp de boas-vindas');
     }
     
     return {
@@ -613,7 +619,7 @@ export async function completeSignup(token: string, password: string) {
     };
     
   } catch (error: any) {
-    console.error('[Signup] Erro ao completar:', error);
+    console.error('[Signup] Erro ao completar');
     return { success: false, error: 'Erro ao criar conta' };
   }
 }

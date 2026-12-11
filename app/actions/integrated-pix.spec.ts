@@ -68,7 +68,8 @@ beforeEach(() => {
     });
     pricing.calculatePublicDeliveryFee.mockResolvedValue({ taxa: 0, fallback: false });
     find.mockImplementation(async (table: string) => table === 'empresas' ? { id: 1, pagamento_integrado: true } : null);
-    (pg.findOne as jest.Mock).mockResolvedValue(null);
+    (pg.findOne as jest.Mock).mockImplementation(async (table: string) =>
+        table === 'pagamentos_config' ? { mp_access_token: 'token-ficticio-qa' } : null);
     (pg.listAll as jest.Mock).mockResolvedValue([]);
     query.mockResolvedValue({ rows: [] });
     update.mockResolvedValue({ id: 7 });

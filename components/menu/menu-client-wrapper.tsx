@@ -2,6 +2,7 @@
 
 import { CartProvider } from './cart-context';
 import Cart from './cart';
+import type { StoreOnlinePaymentOptions } from '@/lib/menu-payment-options';
 
 interface UpsellProduct {
   id: number;
@@ -21,6 +22,7 @@ interface MenuClientWrapperProps {
   pontosPorReal?: number;
   upsellProducts?: UpsellProduct[];
   pagamentoIntegrado?: boolean;
+  opcoesPagamentoOnline?: StoreOnlinePaymentOptions;
   aceitaDelivery?: boolean;
   aceitaDinheiro?: boolean;
   aceitaCupom?: boolean;
@@ -39,6 +41,7 @@ export default function MenuClientWrapper({
   pontosPorReal = 1,
   upsellProducts = [],
   pagamentoIntegrado = true,
+  opcoesPagamentoOnline,
   aceitaDelivery = true,
   aceitaDinheiro = true,
   aceitaCupom = false,
@@ -58,6 +61,7 @@ export default function MenuClientWrapper({
         empresaEstado={empresaEstado}
         upsellProducts={upsellProducts}
         pagamentoIntegrado={pagamentoIntegrado}
+        opcoesPagamentoOnline={opcoesPagamentoOnline}
         aceitaDelivery={aceitaDelivery}
         aceitaDinheiro={aceitaDinheiro}
         aceitaCupom={aceitaCupom}

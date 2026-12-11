@@ -40,7 +40,7 @@ const sections = [
   { id: 'loyalty', name: 'Fidelidade', icon: Award, feature: 'loyalty' as const },
   { id: 'notifications', name: 'Notificações', icon: Bell },
   { id: 'security', name: 'Segurança', icon: Shield },
-  { id: 'bot', name: 'Bot', icon: Bot, feature: 'whatsappAutomation' as const },
+  { id: 'bot', name: 'Bot', icon: Bot, feature: 'whatsappGreeting' as const },
 ];
 
 const DIAS_SEMANA = ['Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'];
@@ -501,12 +501,17 @@ export default function SettingsPage() {
   };
 
   const handleToggleCash = async (enabled: boolean) => {
-    const previous = cashEnabled;
-    setCashEnabled(enabled);
+    if (savingCashEnabled || !company) return;
     setSavingCashEnabled(true);
 
     try {
-      await updateCompany({ aceita_dinheiro: enabled });
+      const saved = await updateCompany({ aceita_dinheiro: enabled });
+      if (saved?.success === false) {
+        toast.error(saved.error);
+        return;
+      }
+      if (saved?.aceita_dinheiro !== enabled) throw new Error('Não foi possível confirmar a alteração.');
+      setCashEnabled(enabled);
       setCompany((prev: any) => (prev ? { ...prev, aceita_dinheiro: enabled } : prev));
       toast.success(
         enabled
@@ -515,7 +520,6 @@ export default function SettingsPage() {
       );
     } catch (err: any) {
       console.error('Erro ao atualizar pagamento em dinheiro:', err);
-      setCashEnabled(previous);
       toast.error(err.message || 'Não foi possível atualizar o pagamento em dinheiro.');
     } finally {
       setSavingCashEnabled(false);
@@ -546,20 +550,24 @@ export default function SettingsPage() {
 
   // Salva o toggle de pagamento integrado imediatamente ao alternar
   const handleTogglePaymentIntegration = async (enabled: boolean) => {
-    const previous = paymentIntegrationEnabled;
-    setPaymentIntegrationEnabled(enabled);
+    if (savingPaymentIntegration || !company) return;
     setSavingPaymentIntegration(true);
     try {
-      await updateCompany({ pagamento_integrado: enabled });
+      const saved = await updateCompany({ pagamento_integrado: enabled });
+      if (saved?.success === false) {
+        toast.error(saved.error);
+        return;
+      }
+      if (saved?.pagamento_integrado !== enabled) throw new Error('Não foi possível confirmar a alteração.');
+      setPaymentIntegrationEnabled(enabled);
       setCompany((prev: any) => (prev ? { ...prev, pagamento_integrado: enabled } : prev));
       toast.success(
         enabled
-          ? 'Pagamento integrado ativado. Os clientes pagarão pelo cardápio.'
+          ? 'Pagamento integrado ativado. Confira abaixo quais formas aparecem no cardápio.'
           : 'Pagamento integrado desativado. Os pedidos irão direto para o painel.'
       );
     } catch (err: any) {
       console.error('Erro ao atualizar pagamento integrado:', err);
-      setPaymentIntegrationEnabled(previous);
       toast.error(err.message || 'Não foi possível atualizar a configuração.');
     } finally {
       setSavingPaymentIntegration(false);
@@ -877,7 +885,7 @@ export default function SettingsPage() {
                         <div>
                           <p className="font-bold text-slate-900 dark:text-white">Pagamento integrado</p>
                           <p className="text-sm text-slate-500 dark:text-slate-400">
-                            Quando ativo, o cliente paga diretamente pelo cardápio (Mercado Pago / Pix).
+                            Permite cobrar no cardápio pelas modalidades configuradas na conta da loja.
                           </p>
                         </div>
                       </div>
@@ -885,8 +893,9 @@ export default function SettingsPage() {
                         <input
                           type="checkbox"
                           className="sr-only peer"
+                          aria-label="Ativar pagamento integrado"
                           checked={paymentIntegrationEnabled}
-                          disabled={savingPaymentIntegration}
+                          disabled={savingPaymentIntegration || !company}
                           onChange={(e) => handleTogglePaymentIntegration(e.target.checked)}
                         />
                         <div className="w-11 h-6 bg-slate-200 dark:bg-zinc-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary peer-disabled:opacity-50"></div>
@@ -921,7 +930,7 @@ export default function SettingsPage() {
                           className="sr-only peer"
                           aria-label="Aceitar pagamento em dinheiro"
                           checked={cashEnabled}
-                          disabled={savingCashEnabled}
+                          disabled={savingCashEnabled || !company}
                           onChange={(e) => handleToggleCash(e.target.checked)}
                         />
                         <div className="w-11 h-6 bg-slate-200 dark:bg-zinc-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary peer-disabled:opacity-50"></div>
@@ -929,7 +938,15 @@ export default function SettingsPage() {
                     </div>
                   </div>
 
-                  {paymentIntegrationEnabled && <MercadoPagoConnection />}
+                  <MercadoPagoConnection
+                    paymentsEnabled={paymentIntegrationEnabled}
+                    acceptsCash={cashEnabled}
+                    settingsKnown={!!company}
+                    onPaymentsPaused={() => {
+                      setPaymentIntegrationEnabled(false);
+                      setCompany((prev: any) => prev ? { ...prev, pagamento_integrado: false } : prev);
+                    }}
+                  />
                 </div>
               )}
 
@@ -1335,14 +1352,15 @@ export default function SettingsPage() {
                 <div className="space-y-6">
                   <PushNotificationsCard />
 
-                  {planAccess.features.whatsappAutomation && (
+                  {(planAccess.features.whatsappGreeting || planAccess.features.whatsappAutomation) && (
                     <>
                   <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
                     <Bell className="size-5 text-primary" />
-                    Notificacoes WhatsApp
+                    WhatsApp
                   </h3>
 
-                  {/* Card: receber pedidos no WhatsApp da loja */}
+                  {/* O bot simples só exige conexão e recebimento, não avisos de pedidos. */}
+                  {planAccess.features.whatsappAutomation && (
                   <div className="p-5 border border-slate-200 dark:border-zinc-800/60 rounded-2xl bg-white dark:bg-zinc-900/50 space-y-3">
                     <div className="flex items-start justify-between gap-4">
                       <div className="flex items-start gap-3">
@@ -1379,6 +1397,8 @@ export default function SettingsPage() {
                       </label>
                     </div>
                   </div>
+
+                  )}
 
                   {/* Card de Conexao WhatsApp */}
                   <div className="p-5 border border-slate-200 dark:border-zinc-800/60 rounded-2xl bg-gradient-to-br from-green-50 to-emerald-50 dark:from-green-900/20 dark:to-emerald-900/20 space-y-4">
@@ -1642,7 +1662,7 @@ export default function SettingsPage() {
                 </div>
               )}
 
-              {activeSection === 'bot' && planAccess.features.whatsappAutomation && (
+              {activeSection === 'bot' && planAccess.features.whatsappGreeting && (
                 <div className="space-y-6">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-3">
@@ -1650,32 +1670,30 @@ export default function SettingsPage() {
                         <Bot className="size-6" />
                       </div>
                       <div>
-                        <h3 className="text-lg font-bold text-slate-900 dark:text-white">Bot de Saudacao WhatsApp</h3>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">Mensagens automaticas para novos clientes.</p>
+                        <h3 className="text-lg font-bold text-slate-900 dark:text-white">Bot de saudação do WhatsApp</h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">Envia uma saudação automática e pode incluir o link do cardápio. Não conversa com o cliente.</p>
                       </div>
                     </div>
                     <label className="relative inline-flex items-center cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={botConfig?.bot_ativo ?? true}
-                        disabled={savingBotToggle}
+                        checked={botConfig?.bot_ativo ?? false}
+                        aria-label="Ativar bot de saudação"
+                        disabled={!botConfig || savingBot || savingBotToggle}
                         aria-busy={savingBotToggle}
                         onChange={async (e) => {
-                          if (savingBotToggle) return;
+                          if (!botConfig || savingBot || savingBotToggle) return;
                           const newValue = e.target.checked;
-                          setBotConfig(prev => prev ? { ...prev, bot_ativo: newValue } : null);
-                          // Salvar automaticamente quando toggle e alterado
-                          if (botConfig) {
-                            setSavingBotToggle(true);
-                            try {
-                              await saveBotConfig({ ...botConfig, bot_ativo: newValue });
-                              toast.success(newValue ? 'Bot ativado!' : 'Bot desativado!');
-                            } catch (err) {
-                              toast.error('Erro ao salvar. Tente novamente.');
-                              setBotConfig(prev => prev ? { ...prev, bot_ativo: !newValue } : null);
-                            } finally {
-                              setSavingBotToggle(false);
-                            }
+                          setSavingBotToggle(true);
+                          try {
+                            const result = await saveBotConfig({ ...botConfig, bot_ativo: newValue });
+                            if (!result.success) throw new Error(result.error || 'Erro ao salvar');
+                            setBotConfig(prev => prev ? { ...prev, id: result.id, bot_ativo: newValue } : null);
+                            toast.success(newValue ? 'Bot ativado!' : 'Bot desativado!');
+                          } catch {
+                            toast.error('Erro ao salvar. Tente novamente.');
+                          } finally {
+                            setSavingBotToggle(false);
                           }
                         }}
                         className="sr-only peer"
@@ -1683,10 +1701,17 @@ export default function SettingsPage() {
                       <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary/20 rounded-full peer dark:bg-zinc-800 peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-zinc-700 peer-checked:bg-primary"></div>
                       {savingBotToggle && <MorphingInfinity className="ms-3 size-4 text-primary" aria-hidden="true" />}
                       <span className={cn('text-sm font-bold text-slate-700 dark:text-slate-300', !savingBotToggle && 'ms-3')}>
-                        {savingBotToggle ? 'Salvando...' : botConfig?.bot_ativo ? 'Ativo' : 'Inativo'}
+                        {savingBotToggle ? 'Salvando...' : !botConfig ? 'Indisponível' : !botConfig.id ? 'Não configurado' : botConfig.bot_ativo ? 'Ativo' : 'Inativo'}
                       </span>
                     </label>
                   </div>
+
+                  <p className="text-sm text-slate-600 dark:text-slate-400">
+                    As mensagens de exemplo não são enviadas até você ativar o bot. Conecte o WhatsApp para usá-lo.{' '}
+                    <button type="button" onClick={() => setActiveSection('notifications')} className="font-medium text-primary hover:underline">
+                      Ver conexão do WhatsApp
+                    </button>
+                  </p>
 
                   {cardapioLink && (
                     <div className="p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-xl">
@@ -1832,6 +1857,9 @@ export default function SettingsPage() {
                           rows={3}
                           className="w-full px-4 py-2.5 bg-white dark:bg-zinc-900 border border-amber-200 dark:border-amber-700 rounded-xl focus:ring-2 focus:ring-amber-500/20 outline-none text-sm dark:text-white resize-none"
                         />
+                        <p className="text-xs text-amber-800 dark:text-amber-200">
+                          Se deixar em branco, o bot não responde automaticamente enquanto a loja estiver fechada.
+                        </p>
                       </div>
                     )}
                   </div>
@@ -1876,7 +1904,7 @@ export default function SettingsPage() {
                             setIsTestingBotGreeting(false);
                           }
                         }}
-                        disabled={whatsappStatus !== 'connected' || isTestingBotGreeting}
+                        disabled={!botConfig?.bot_ativo || whatsappStatus !== 'connected' || isTestingBotGreeting || savingBotToggle || savingBot}
                         aria-busy={isTestingBotGreeting}
                         className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-sm font-bold transition-colors disabled:opacity-50"
                       >
@@ -1893,11 +1921,12 @@ export default function SettingsPage() {
                   <div className="flex justify-end pt-4">
                     <button
                 onClick={async () => {
-                  if (!botConfig || savingBot) return;
+                  if (!botConfig || savingBot || savingBotToggle) return;
                   setSavingBot(true);
                   try {
                     const result = await saveBotConfig(botConfig);
                     if (result.success) {
+                      setBotConfig(prev => prev ? { ...prev, id: result.id } : null);
                       toast.success('Configuracoes do bot salvas com sucesso!');
                     } else {
                       toast.error(result.error || 'Erro ao salvar configuracoes');
@@ -1908,7 +1937,7 @@ export default function SettingsPage() {
                     setSavingBot(false);
                   }
                 }}
-                      disabled={savingBot}
+                      disabled={!botConfig || savingBot || savingBotToggle}
                       className="bg-primary hover:bg-primary/90 text-white px-6 py-2.5 rounded-xl text-sm font-bold flex items-center gap-2 shadow-lg shadow-primary/20 transition-all disabled:opacity-50"
                     >
                       {savingBot ? (

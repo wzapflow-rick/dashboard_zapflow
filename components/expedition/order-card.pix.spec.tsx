@@ -166,3 +166,58 @@ test('retirada pronta não exige entregador; mesa direciona para a comanda', () 
     renderOrder({ status: 'pronto', tipo_entrega: 'mesa' }, 'pronto');
     expect(screen.getByText('Feche a comanda em Mesas.')).toBeVisible();
 });
+
+test.each([
+    [{ agendamento_liberado: false }, 'Aguardando até 04/12/2026 às 12:30', false],
+    [{ agendamento_liberado: true, aguarda_confirmacao_pix: true, status_pix_expedicao: 'aguardando' },
+        'Preparo bloqueado até confirmar o Pix', false],
+    [{ agendamento_liberado: true, aguarda_cartao_agendado: true, forma_pagamento: 'cartao' },
+        'Aguarde a confirmação do pagamento online.', false],
+    [{ agendamento_liberado: true }, null, true],
+] as const)('Ver detalhes funciona uma única vez no cartão agendado (%j)', async (extra, reason, released) => {
+    const scheduled = { ...order, status: 'agendado', data_agendamento: '2026-12-04 12:30:00', ...extra };
+    const details = jest.fn();
+    const move = jest.fn();
+    const print = jest.fn();
+    render(<OrderCard order={scheduled} columnId="agendado" onMoveOrder={move} onOpenPrintModal={print}
+        onRegisterCustomer={jest.fn()} onOpenDetails={details} />);
+
+    const button = screen.getByRole('button', { name: 'Ver detalhes' });
+    expect(button).toBeVisible();
+    if (reason) expect(screen.getByText(reason)).toBeVisible();
+    await userEvent.setup().click(button);
+    expect(details).toHaveBeenCalledTimes(1);
+    expect(details).toHaveBeenCalledWith(scheduled);
+    expect(move).not.toHaveBeenCalled();
+    expect(print).not.toHaveBeenCalled();
+
+    const releaseButton = screen.queryByRole('button', { name: 'Liberar para preparo' });
+    if (released) {
+        expect(releaseButton).toBeEnabled();
+        fireEvent.click(releaseButton!);
+        expect(move).toHaveBeenCalledWith(7, 'agendado');
+    } else {
+        expect(button).toHaveTextContent('Ver detalhes');
+        expect(releaseButton).not.toBeInTheDocument();
+    }
+});
+
+test.each(['delivery', 'retirada', 'mesa'])('Ver detalhes consulta o pedido finalizado de %s sem reabri-lo', async (tipo_entrega) => {
+    const completed = { ...order, status: 'finalizado', tipo_entrega, forma_pagamento: 'dinheiro' };
+    const details = jest.fn();
+    const move = jest.fn();
+    const print = jest.fn();
+    const select = jest.fn();
+    render(<OrderCard order={completed} columnId="finalizado" onMoveOrder={move} onOpenPrintModal={print}
+        onRegisterCustomer={jest.fn()} onOpenDetails={details} onSelect={select} />);
+
+    expect(screen.getByText('Concluído com Sucesso')).toBeVisible();
+    const button = screen.getByRole('button', { name: 'Ver detalhes' });
+    expect(button).toBeVisible();
+    await userEvent.setup().click(button);
+    expect(details).toHaveBeenCalledTimes(1);
+    expect(details).toHaveBeenCalledWith(completed);
+    expect(move).not.toHaveBeenCalled();
+    expect(print).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+});

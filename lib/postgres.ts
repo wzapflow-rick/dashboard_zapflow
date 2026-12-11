@@ -316,7 +316,7 @@ async function executeQuery<T>(
       return result.rows as T[];
     } catch (error: unknown) {
       const err = error as { code?: string; message?: string };
-      console.error(`[PostgreSQL] Query falhou (tentativa ${attempt}/${retries}):`, err.message);
+      console.error(`[PostgreSQL] Query falhou (tentativa ${attempt}/${retries}):`, typeof err.code === 'string' && /^[A-Z0-9]{5,12}$/.test(err.code) ? err.code : 'desconhecido');
 
       // Fila do PgBouncer cheia: repetir só aumenta a fila e atrasa todos.
       const poolSaturated = err.message?.includes('query_wait_timeout');

@@ -71,6 +71,7 @@ interface IFoodOrderEvent {
   id: string;
   code: 'PLC' | 'CFM' | 'RTP' | 'DSP' | 'CON' | 'CAN';
   fullCode: string;
+  merchantId?: string;
   orderId: string;
   createdAt: string;
 }
@@ -81,22 +82,26 @@ interface IFoodOrderEvent {
 export async function getIFoodAccessToken(credentials: {
   clientId: string;
   clientSecret: string;
-  grantType?: 'client_credentials' | 'authorization_code';
+  grantType?: 'client_credentials' | 'authorization_code' | 'refresh_token';
   authorizationCode?: string;
+  authorizationCodeVerifier?: string;
   refreshToken?: string;
 }): Promise<{ accessToken: string; refreshToken?: string; expiresIn: number } | null> {
   try {
-    const body = new URLSearchParams();
-    body.append('client_id', credentials.clientId);
-    body.append('client_secret', credentials.clientSecret);
-    body.append('grant_type', credentials.grantType || 'client_credentials');
-    
-    if (credentials.authorizationCode) {
-      body.append('authorizationCode', credentials.authorizationCode);
+    const grantType = credentials.grantType || 'client_credentials';
+    const body = new URLSearchParams({
+      clientId: credentials.clientId,
+      clientSecret: credentials.clientSecret,
+      grantType,
+    });
+    if (grantType === 'authorization_code') {
+      if (!credentials.authorizationCode || !credentials.authorizationCodeVerifier) return null;
+      body.set('authorizationCode', credentials.authorizationCode);
+      body.set('authorizationCodeVerifier', credentials.authorizationCodeVerifier);
     }
-    
-    if (credentials.refreshToken) {
-      body.append('refresh_token', credentials.refreshToken);
+    if (grantType === 'refresh_token') {
+      if (!credentials.refreshToken?.trim()) return null;
+      body.set('refreshToken', credentials.refreshToken);
     }
 
     const response = await fetch(IFOOD_AUTH_URL, {
@@ -108,51 +113,90 @@ export async function getIFoodAccessToken(credentials: {
     });
 
     if (!response.ok) {
-      const error = await response.text();
-      console.error('[iFood] Erro na autenticacao:', error);
+      console.error('[iFood] Erro na autenticação. HTTP:', response.status);
       return null;
     }
 
     const data = await response.json();
-    
+    const accessToken = data?.accessToken ?? data?.access_token;
+    const refreshToken = data?.refreshToken ?? data?.refresh_token;
+    const rawExpiry = data?.expiresIn ?? data?.expires_in;
+    const expiresIn = typeof rawExpiry === 'number' || typeof rawExpiry === 'string' ? Number(rawExpiry) : NaN;
+    if (typeof accessToken !== 'string' || !accessToken.trim() ||
+        !Number.isFinite(expiresIn) || expiresIn <= 0 ||
+        !Number.isFinite(new Date(Date.now() + expiresIn * 1000).getTime())) {
+      console.error('[iFood] Resposta de autenticação sem token ou validade.');
+      return null;
+    }
     return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-      expiresIn: data.expires_in,
+      accessToken,
+      refreshToken: typeof refreshToken === 'string' && refreshToken.trim() ? refreshToken : undefined,
+      expiresIn,
     };
-  } catch (error) {
-    console.error('[iFood] Erro ao obter token:', error);
+  } catch {
+    console.error('[iFood] Erro ao obter token.');
     return null;
   }
 }
 
-/**
- * Buscar eventos de pedidos (polling)
- * O iFood usa polling, nao webhook
- */
-export async function pollIFoodOrders(accessToken: string): Promise<IFoodOrderEvent[]> {
+/** Um identificador por consulta: listas, espaços internos e cabeçalhos inválidos não são aceitos. */
+export function normalizeIFoodMerchantId(value: unknown): string | null {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : null;
+}
+
+/** Mantém a margem de cinco minutos e nunca considera um token ausente como válido. */
+export function hasUsableIFoodToken(token: unknown, expiresAt: unknown): token is string {
+  if (typeof token !== 'string' || !token.trim()) return false;
+  const expiry = expiresAt instanceof Date
+    ? expiresAt.getTime()
+    : typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
+  return expiry > Date.now() + 5 * 60 * 1000;
+}
+
+export class IFoodPollingError extends Error {
+  constructor(message: string, readonly status?: number) {
+    super(message);
+    this.name = 'IFoodPollingError';
+  }
+}
+
+/** Só devolve fila vazia quando a API respondeu com sucesso. */
+export async function pollIFoodOrders(accessToken: string, merchantId: string): Promise<IFoodOrderEvent[]> {
+  const scope = normalizeIFoodMerchantId(merchantId);
+  if (!scope) throw new Error('Informe o ID da loja na integração do iFood.');
+
+  let response: Response;
   try {
-    const response = await fetch(`${IFOOD_API_URL}/order/v1.0/events:polling`, {
+    response = await fetch(`${IFOOD_API_URL}/order/v1.0/events:polling`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
+        'x-polling-merchants': scope,
       },
     });
-
-    if (!response.ok) {
-      if (response.status === 401) {
-        console.error('[iFood] Token expirado, necessario renovar');
-      }
-      return [];
-    }
-
-    const events = await response.json();
-    return events || [];
-  } catch (error) {
-    console.error('[iFood] Erro ao buscar eventos:', error);
-    return [];
+  } catch {
+    throw new IFoodPollingError('Não foi possível conectar ao iFood. Tente sincronizar novamente.');
   }
+
+  if (response.status === 204) return [];
+  if (!response.ok) {
+    const message = response.status === 401 || response.status === 403
+      ? 'O iFood recusou a consulta. Confira as credenciais e a autorização da loja.'
+      : response.status === 429
+        ? 'O iFood limitou as consultas. Aguarde antes de tentar novamente.'
+        : 'O iFood não respondeu à consulta com sucesso. Tente novamente.';
+    throw new IFoodPollingError(message, response.status);
+  }
+
+  const events: unknown = await response.json().catch(() => null);
+  if (!Array.isArray(events) || events.some(event =>
+    !event || typeof event.id !== 'string' || !event.id.trim() ||
+    typeof event.code !== 'string' || !event.code.trim())) {
+    throw new IFoodPollingError('O iFood devolveu uma resposta inválida. Tente sincronizar novamente.', response.status);
+  }
+  return events;
 }
 
 /**

@@ -49,7 +49,7 @@ async function isSubscriptionPaymentProcessed(empresaId: number, paymentId: stri
     );
     return result.rows.length > 0;
   } catch (error) {
-    console.error('[Webhook] Falha na checagem de idempotencia (assinatura):', (error as Error)?.message);
+    console.error('[Webhook] Falha na checagem de idempotencia (assinatura)');
     return false;
   }
 }
@@ -63,7 +63,7 @@ async function isSignupPaymentProcessed(paymentId: string, token: string): Promi
     );
     return result.rows.length > 0;
   } catch (error) {
-    console.error('[Webhook] Falha na checagem de idempotencia (signup):', (error as Error)?.message);
+    console.error('[Webhook] Falha na checagem de idempotencia (signup)');
     return false;
   }
 }
@@ -117,7 +117,7 @@ async function getAccessTokenForOrder(orderId: number) {
             }
         }
     } catch (e) {
-        console.error('[Webhook] Erro ao buscar token da empresa:', e);
+        console.error('[Webhook] Erro ao buscar token da empresa');
     }
     return MP_ACCESS_TOKEN_FALLBACK;
 }
@@ -216,7 +216,7 @@ async function handleSubscriptionEvent(subscriptionId: string) {
       }
     }
   } catch (error) {
-    console.error('[Webhook] Erro ao processar subscription:', error);
+    console.error('[Webhook] Erro ao processar subscription');
   }
 }
 // ============================================================
@@ -233,7 +233,7 @@ function parseJsonReference(externalRef: string): JsonReference | null {
     const parsed = JSON.parse(externalRef);
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
-    console.error('[Webhook] external_reference JSON invalido:', externalRef.slice(0, 80));
+    console.error('[Webhook] external_reference JSON inválido');
     return null;
   }
 }
@@ -339,7 +339,7 @@ async function applyMonthlyPayment(params: {
       metodoPagamento: metodo,
     });
   } catch (discordError) {
-    console.error('[Webhook] Erro ao notificar Discord:', discordError);
+    console.error('[Webhook] Erro ao notificar Discord');
   }
 
   return 'applied';
@@ -484,7 +484,7 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
       ctx.paymentStatus = paymentCheck.status;
       ctx.externalReference = externalRef;
       console.log(
-        `[Webhook] Pagamento ${paymentId} status=${paymentCheck.status} ref=${externalRef.slice(0, 80)}`
+        `[Webhook] Pagamento ${paymentId} status=${paymentCheck.status}`
       );
 
       const jsonRef = parseJsonReference(externalRef);
@@ -704,8 +704,8 @@ export async function POST(req: NextRequest) {
   try {
     response = await handleWebhook(req, ctx);
   } catch (error: any) {
-    console.error('[Webhook] Erro ao processar notificacao:', error);
-    ctx.error = error?.message || String(error);
+    console.error('[Webhook] Erro ao processar notificação');
+    ctx.error = 'processing_failed';
     response = NextResponse.json({ error: 'Internal error' }, { status: 500 });
   }
 

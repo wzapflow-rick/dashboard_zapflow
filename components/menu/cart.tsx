@@ -16,6 +16,7 @@ import { calculateDeliveryFee, geocodeAddress, getDeliveryConfig, getAvailableBa
 import { createPayment, getCheckoutPixStatus, resumeCheckoutPix } from '@/app/actions/mercadopago';
 import { forgetPixCheckoutKey, readPixCheckoutKey, storePixCheckoutKey } from '@/lib/pix-checkout-session';
 import { canReplaceCheckoutPix, type PixCheckoutStatus } from '@/lib/pix-checkout-state';
+import { getMenuPaymentMethods, type StoreOnlinePaymentOptions } from '@/lib/menu-payment-options';
 import { toast } from 'sonner';
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
@@ -31,6 +32,7 @@ interface CartProps {
   clienteTelefone?: string;
   upsellProducts?: UpsellProduct[];
   pagamentoIntegrado?: boolean;
+  opcoesPagamentoOnline?: StoreOnlinePaymentOptions;
   aceitaDelivery?: boolean;
   aceitaDinheiro?: boolean;
   aceitaCupom?: boolean;
@@ -53,7 +55,7 @@ const formatPrice = (price: number) => {
   return `R$ ${price.toFixed(2).replace('.', ',')}`;
 };
 
-export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCidade, empresaEstado, clienteTelefone, upsellProducts = [], pagamentoIntegrado = true, aceitaDelivery = true, aceitaDinheiro = true, aceitaCupom = false, lojaAberta = true, proximaAberturaIso = null, proximaAberturaLabel = null }: CartProps) {
+export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCidade, empresaEstado, clienteTelefone, upsellProducts = [], pagamentoIntegrado = true, opcoesPagamentoOnline, aceitaDelivery = true, aceitaDinheiro = true, aceitaCupom = false, lojaAberta = true, proximaAberturaIso = null, proximaAberturaLabel = null }: CartProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [step, setStep] = useState<CheckoutStep>('cart');
   const [cupomInput, setCupomInput] = useState('');
@@ -114,6 +116,9 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     forma: 'pix' as 'pix' | 'dinheiro' | 'cartao',
     troco: 0,
   });
+
+  const paymentMethods = getMenuPaymentMethods(pagamentoIntegrado, aceitaDinheiro, opcoesPagamentoOnline);
+  const selectedPaymentAvailable = paymentMethods.includes(paymentData.forma);
 
   // Mercado Pago payment state
   const [pixStatus, setPixStatus] = useState<PixCheckoutStatus | null>(null);
@@ -606,6 +611,11 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
       return;
     }
 
+    if (!orderId && !selectedPaymentAvailable) {
+      toast.error('Escolha uma forma de pagamento disponível.');
+      return;
+    }
+
     submittingOrder.current = true;
     setLoading(true);
     let submittedKey: string | null = null;
@@ -665,6 +675,10 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
           setCupomInput(cupom?.codigo ?? '');
           setCupomError(orderResult.message + ' Aplique outro código ou continue sem cupom.');
           setStep('cart');
+        } else if (orderResult.reason === 'loyalty_unavailable') {
+          setUsePoints(false);
+          setStep('cart');
+          toast.error(orderResult.message);
         } else if (orderResult.reason === 'quote_changed') {
           setUpdatedQuote({ selection: checkoutSelection, previousTotal: totalFinal, quote: orderResult.quote });
         } else if (orderResult.reason === 'store_schedule_changed') {
@@ -1275,7 +1289,15 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                             </p>
                           </div>
                         )}
-                        {(aceitaDinheiro ? ['pix', 'cartao', 'dinheiro'] : ['pix', 'cartao']).map((method) => (
+                        {pagamentoIntegrado && paymentMethods.length === 0 && (
+                          <p role="status" className="text-sm text-gray-300">
+                            A loja está sem formas de pagamento disponíveis no cardápio. Fale com a loja para fazer o pedido.
+                          </p>
+                        )}
+                        {pagamentoIntegrado && paymentMethods.length > 0 && !selectedPaymentAvailable && (
+                          <p role="status" className="text-sm text-gray-300">Escolha uma forma de pagamento disponível.</p>
+                        )}
+                        {paymentMethods.map((method) => (
                           <button
                             key={method}
                             disabled={loading || (pixRecovery === 'missing' && pagamentoIntegrado && method !== 'pix')}
@@ -1289,7 +1311,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                             </div>
                             <div className="text-left">
                               <p className="font-bold text-white uppercase text-xs tracking-wider">{method}</p>
-                              <p className="text-[10px] text-gray-500">Pague na {isDelivery ? 'entrega' : 'retirada'}</p>
+                              <p className="text-[10px] text-gray-500">{pagamentoIntegrado && method !== 'dinheiro' ? 'Pague online' : `Pague na ${isDelivery ? 'entrega' : 'retirada'}`}</p>
                             </div>
                           </button>
                         ))}
@@ -1330,7 +1352,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
             }
           } else void finishOrder();
         }}
-        disabled={loading || loadingCupom || (step !== 'customer' && couponReviewRequired) || deliveryLoading || closingBlocksCheckout || pixRecovery === 'checking' || pixRecovery === 'unavailable' || items.length === 0}
+        disabled={(step === 'payment' && !orderId && !selectedPaymentAvailable) || loading || loadingCupom || (step !== 'customer' && couponReviewRequired) || deliveryLoading || closingBlocksCheckout || pixRecovery === 'checking' || pixRecovery === 'unavailable' || items.length === 0}
         className="w-full p-4 bg-[#22c55e] hover:bg-[#1ea34d] disabled:bg-[#1a1a1a] disabled:text-gray-600 text-white font-black rounded-xl shadow-lg shadow-green-900/30 transition-all flex items-center justify-center gap-2"
       >
         {loading ? <MorphingInfinity className="size-5" /> : (

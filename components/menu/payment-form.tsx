@@ -105,10 +105,11 @@ export default function PaymentForm({ pedidoId, total, empresaId, onSuccess, onE
 
     const init = async () => {
       try {
-        // Busca a chave pública correta (da empresa ou fallback)
+        // Só inicializa cartão com a chave pública da própria loja.
         const publicKey = await getMPPublicKey(empresaId);
         if (!publicKey) {
-          console.error('[PaymentForm] Public Key não encontrada');
+          setPaymentState('error');
+          setStatusMessage('Cartão online indisponível nesta loja.');
           return;
         }
 
@@ -140,6 +141,8 @@ export default function PaymentForm({ pedidoId, total, empresaId, onSuccess, onE
         }
       } catch (error) {
         console.error('[PaymentForm] Erro na inicialização:', error);
+        setPaymentState('error');
+        setStatusMessage('Não foi possível iniciar o pagamento por cartão.');
       }
     };
 
@@ -305,7 +308,7 @@ export default function PaymentForm({ pedidoId, total, empresaId, onSuccess, onE
         </div>
       </div>
 
-      {!sdkReady && (
+      {!sdkReady && paymentState !== 'error' && (
         <div className="flex items-center gap-2 text-sm text-gray-400">
           <MorphingInfinity className="size-4" />
           Carregando módulo de pagamento...

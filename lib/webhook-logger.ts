@@ -58,6 +58,26 @@ function ensureTable(): Promise<void> {
   return tableReady;
 }
 
+// Referências de checkout podem carregar contatos e tokens de ativação.
+function safeExternalReference(reference: string | undefined): string | null {
+  if (!reference) return null;
+  if (/^\d{1,10}$/.test(reference)) return reference;
+  if (/^empresa_\d+_(?:iniciante|parceria|start|pro|elite)$/.test(reference)) return reference;
+  if (/^sub_\d+_(?:iniciante|parceria|start|pro|elite)_\d+$/.test(reference)) return reference;
+
+  try {
+    const parsed = JSON.parse(reference);
+    switch (parsed?.tipo) {
+      case 'pix': return 'signup_pix';
+      case 'pix_mensal': return 'pix_mensal';
+      case 'checkout_mensal': return 'checkout_mensal';
+    }
+  } catch {
+    // Referências desconhecidas ou inválidas não são copiadas para o log.
+  }
+  return null;
+}
+
 export async function logWebhook(
   ctx: WebhookLogContext,
   httpStatus: number,
@@ -73,13 +93,13 @@ export async function logWebhook(
         ctx.topic ?? null,
         ctx.resourceId ?? null,
         ctx.paymentStatus ?? null,
-        ctx.externalReference ? ctx.externalReference.slice(0, 1000) : null,
+        safeExternalReference(ctx.externalReference),
         httpStatus,
         JSON.stringify(resultado ?? null),
         ctx.error ? ctx.error.slice(0, 2000) : null,
       ]
     );
   } catch (error) {
-    console.warn('[webhook-logger] Falha ao registrar notificacao:', (error as Error)?.message);
+    console.warn('[webhook-logger] Falha ao registrar notificação');
   }
 }

@@ -226,23 +226,6 @@ export async function createEmpresa(data: {
       }
     }
 
-    // Mapear plano para codigo curto (limite de 4 caracteres no campo planos)
-    const planoMap: Record<string, string> = {
-      'parceria': 'pcr',
-      'start': 'sta',
-      'pro': 'pro',
-      'elite': 'eli',
-    };
-    const planoCodigo = planoMap[data.plano || 'start'] || 'sta';
-    
-    console.log('[v0] createEmpresa - todos os valores:', {
-      nome_fantasia: data.nome_fantasia || data.nome,
-      email: data.email,
-      telefone: data.telefone,
-      nome_admin: data.nome,
-      planos: planoCodigo,
-    });
-
     // Criar empresa - sem o campo planos para evitar erro varchar(4)
     const empresaResult = await db.query(`
       INSERT INTO empresas (nome_fantasia, email, telefone_loja, nome_admin, created_at, updated_at)
@@ -304,14 +287,14 @@ export async function createEmpresa(data: {
         const { sendWelcomeSignupMessage } = await import('@/lib/whatsapp');
         await sendWelcomeSignupMessage(data.telefone, data.nome, token);
         
-        console.log('[Admin] Link de ativacao enviado para:', data.telefone);
+        console.log('[Admin] Envio do link de ativação solicitado');
       }
     }
 
     revalidatePath('/admin/empresas');
     return { success: true, empresaId };
   } catch (error) {
-    console.error('Erro ao criar empresa:', error);
+    console.error('[Admin] Erro ao criar empresa');
     return { success: false, error: 'Erro ao criar empresa' };
   }
 }

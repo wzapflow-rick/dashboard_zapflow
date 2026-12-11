@@ -2,10 +2,10 @@ import { notifyNewOrder } from '@/lib/push';
 import { NextRequest, NextResponse } from 'next/server';
 import { customerPhoneIdentity } from '@/lib/customer-phone';
 import { saveCustomerByPhone } from '@/lib/customer-records';
+import { saveExternalDeliveryOrderOnce } from '@/lib/external-delivery-order-store';
 import { pg } from '@/lib/postgres';
 import { PEDIDOS_TABLE, EMPRESAS_TABLE } from '@/lib/tables';
 import { notifyCustom } from '@/lib/discord';
-import crypto from 'crypto';
 
 // Plataformas suportadas
 type DeliveryPlatform = 'ifood' | 'rappi' | '99food' | 'aiqfome' | 'ubereats' | 'manual' | 'outros';
@@ -58,11 +58,16 @@ interface ExternalOrderPayload {
   data_agendamento?: string;
 }
 
+function duplicateOrderResponse() {
+  return NextResponse.json({ success: true, message: 'Pedido já registrado', duplicado: true }, { status: 200 });
+}
+
 /**
  * POST /api/webhooks/delivery-apps
  * Recebe pedidos de plataformas externas (iFood, Rappi, etc.)
  */
 export async function POST(request: NextRequest) {
+  let etapa: 'leitura' | 'autenticacao' | 'gravacao' | 'notificacao' = 'leitura';
   try {
     const body: ExternalOrderPayload = await request.json();
     
@@ -93,6 +98,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    etapa = 'autenticacao';
     // Buscar empresa pelo token
     const empresaResult: any = await pg.query(
       `SELECT id, nome_fantasia, instancia_evolution FROM ${EMPRESAS_TABLE} WHERE webhook_token = $1 LIMIT 1`,
@@ -102,13 +108,14 @@ export async function POST(request: NextRequest) {
     const empresa = empresaResult.rows?.[0] || empresaResult?.[0];
     
     if (!empresa) {
-      console.warn('[Webhook Delivery] Token invalido recebido', { plataforma: body.plataforma });
+      console.warn('[Webhook Delivery] Token de empresa inválido.');
       return NextResponse.json(
         { error: 'Token de empresa inválido' },
         { status: 401 }
       );
     }
 
+    etapa = 'gravacao';
     // Verificar se pedido ja existe (evitar duplicatas)
     const pedidoExistente: any = await pg.query(
       `SELECT id FROM ${PEDIDOS_TABLE} WHERE empresa_id = $1 AND pedido_externo_id = $2 AND origem = $3 LIMIT 1`,
@@ -117,13 +124,10 @@ export async function POST(request: NextRequest) {
 
     if (pedidoExistente.rows?.length > 0 || pedidoExistente?.length > 0) {
       console.log('[Webhook Delivery] Pedido duplicado ignorado:', body.pedido_externo_id);
-      return NextResponse.json(
-        { success: true, message: 'Pedido já registrado', duplicado: true },
-        { status: 200 }
-      );
+      return duplicateOrderResponse();
     }
 
-    const cliente = await saveCustomerByPhone(empresa.id, body.cliente_telefone, {
+    await saveCustomerByPhone(empresa.id, body.cliente_telefone, {
       nome: body.cliente_nome,
       endereco: body.endereco,
       bairro: body.bairro,
@@ -134,7 +138,6 @@ export async function POST(request: NextRequest) {
       referencia: body.referencia,
       origem: body.plataforma,
     });
-    const clienteId = cliente?.id ?? null;
 
     // Formatar itens para o padrao do sistema
     const itensFormatados = body.itens.map(item => ({
@@ -146,7 +149,7 @@ export async function POST(request: NextRequest) {
     }));
 
     // Criar pedido
-    const novoPedido = await pg.create(PEDIDOS_TABLE, {
+    const pedidoId = await saveExternalDeliveryOrderOnce({
       empresa_id: empresa.id,
       telefone_cliente: customerPhoneIdentity(body.cliente_telefone)?.stored ?? null,
       cliente_nome: body.cliente_nome,
@@ -173,10 +176,13 @@ export async function POST(request: NextRequest) {
       pedido_externo_id: body.pedido_externo_id,
     });
 
-    console.log('[Webhook Delivery] Pedido criado:', novoPedido.id);
+    if (pedidoId === null) return duplicateOrderResponse();
+
+    etapa = 'notificacao';
+    console.log('[Webhook Delivery] Pedido criado:', pedidoId);
 
     notifyNewOrder(Number(empresa.id), {
-      id: (novoPedido as any).id,
+      id: pedidoId,
       clienteNome: body.cliente_nome,
       total: body.valor_total,
       origem: body.plataforma,
@@ -185,7 +191,7 @@ export async function POST(request: NextRequest) {
     // Notificar no Discord
     await notifyCustom(
       `Pedido ${body.plataforma.toUpperCase()}`,
-      `Novo pedido #${novoPedido.id} de **${body.cliente_nome}** via ${body.plataforma.toUpperCase()}\n` +
+      `Novo pedido #${pedidoId} de **${body.cliente_nome}** via ${body.plataforma.toUpperCase()}\n` +
       `Valor: R$ ${body.valor_total.toFixed(2)}\n` +
       `Empresa: ${empresa.nome_fantasia}`,
       'success'
@@ -194,15 +200,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       message: 'Pedido criado com sucesso',
-      pedido_id: novoPedido.id,
+      pedido_id: pedidoId,
       pedido_externo_id: body.pedido_externo_id,
     });
 
-  } catch (error: any) {
-    console.error('[Webhook Delivery] Erro:', error);
+  } catch {
+    console.error('[Webhook Delivery] Falha ao processar pedido.', { etapa });
     
     return NextResponse.json(
-      { error: 'Erro interno ao processar pedido', details: error.message },
+      { error: 'Erro interno ao processar pedido' },
       { status: 500 }
     );
   }

@@ -2,9 +2,10 @@
 
 import { revalidatePath } from 'next/cache';
 import { getMe } from '@/lib/session-server';
-import { LoyaltyConfigSchema, LoyaltyRedeemSchema, User } from '@/lib/validations';
+import { LoyaltyConfigSchema, LoyaltyRedeemSchema } from '@/lib/validations';
 import { logAction } from '@/lib/audit';
 import { pg } from '@/lib/postgres';
+import { hasCompanyLoyalty } from '@/lib/loyalty-access';
 import { LOYALTY_CONFIG_TABLE, LOYALTY_POINTS_TABLE } from '@/lib/tables';
 
 export interface LoyaltyConfig {
@@ -28,12 +29,15 @@ export interface ClientPoints {
     total_gasto?: number;
 }
 
+const UNAVAILABLE = 'O programa de fidelidade não está disponível neste plano.';
+
 // ==================== PONTOS DO CLIENTE ====================
 
 export async function getClientPoints(telefone: string): Promise<ClientPoints | null> {
     try {
         const user = await getMe();
         if (!user?.empresaId) return null;
+        if (!(await hasCompanyLoyalty(user.empresaId))) return null;
 
         const result = await pg.findOne(LOYALTY_POINTS_TABLE, {
             where: { cliente_telefone: telefone, empresa_id: user.empresaId },
@@ -51,23 +55,16 @@ export async function getClientPoints(telefone: string): Promise<ClientPoints | 
 
 // ==================== CONFIGURAÇÃO ====================
 
-export async function getLoyaltyConfig(empresaId?: number): Promise<LoyaltyConfig | null> {
+async function readLoyaltyConfig(empresaId: number): Promise<LoyaltyConfig | null> {
     try {
-        let targetEmpresaId = empresaId;
-        if (!targetEmpresaId) {
-            const user = await getMe();
-            targetEmpresaId = user?.empresaId;
-        }
-        if (!targetEmpresaId) return null;
-
         const result = await pg.findOne(LOYALTY_CONFIG_TABLE, {
-            where: { empresa_id: targetEmpresaId },
+            where: { empresa_id: empresaId },
         });
 
         if (result) return result as unknown as LoyaltyConfig;
 
         return {
-            empresa_id: targetEmpresaId,
+            empresa_id: empresaId,
             pontos_por_real: 1,
             valor_ponto: 0.10,
             pontos_para_desconto: 100,
@@ -81,10 +78,23 @@ export async function getLoyaltyConfig(empresaId?: number): Promise<LoyaltyConfi
     }
 }
 
+// O carrinho público consulta somente as regras do programa, nunca o saldo de clientes.
+export async function getLoyaltyConfig(empresaId?: number): Promise<LoyaltyConfig | null> {
+    try {
+        const target = empresaId ?? (await getMe())?.empresaId;
+        if (!target || !Number.isSafeInteger(target) || target <= 0 || !(await hasCompanyLoyalty(target))) return null;
+        return await readLoyaltyConfig(target);
+    } catch (error) {
+        console.error('getLoyaltyConfig error:', error);
+        return null;
+    }
+}
+
 export async function saveLoyaltyConfig(configData: Partial<LoyaltyConfig>) {
     try {
         const user = await getMe();
         if (!user?.empresaId) return { error: 'Não autorizado' };
+        if (!(await hasCompanyLoyalty(user.empresaId))) return { error: UNAVAILABLE };
 
         const validated = LoyaltyConfigSchema.safeParse(configData);
         if (!validated.success) {
@@ -118,8 +128,9 @@ export async function addPointsToClient(telefone: string, valorPedido: number, n
     try {
         const user = await getMe();
         if (!user?.empresaId) return { error: 'Nao autorizado' };
+        if (!(await hasCompanyLoyalty(user.empresaId))) return { success: true, pontos: 0, skipped: true };
 
-        const config = await getLoyaltyConfig(user.empresaId);
+        const config = await readLoyaltyConfig(user.empresaId);
         if (!config || !config.ativo) {
             return { success: true, pontos: 0, skipped: true };
         }
@@ -167,6 +178,7 @@ export async function redeemPoints(data: { cliente_telefone: string, pontos_resg
     try {
         const user = await getMe();
         if (!user?.empresaId) return { error: 'Não autorizado' };
+        if (!(await hasCompanyLoyalty(user.empresaId))) return { error: UNAVAILABLE };
 
         const validated = LoyaltyRedeemSchema.safeParse(data);
         if (!validated.success) return { error: 'Dados inválidos' };
@@ -200,8 +212,8 @@ export async function getLoyaltyStats() {
     try {
         const user = await getMe();
         if (!user?.empresaId) return null;
+        if (!(await hasCompanyLoyalty(user.empresaId))) return null;
 
-        const config = await getLoyaltyConfig(user.empresaId);
 
         const pointsData = await pg.list(LOYALTY_POINTS_TABLE, {
             where: { empresa_id: user.empresaId },
@@ -237,6 +249,7 @@ export async function getAllClientsPoints(): Promise<ClientPoints[]> {
     try {
         const user = await getMe();
         if (!user?.empresaId) return [];
+        if (!(await hasCompanyLoyalty(user.empresaId))) return [];
 
         const data = await pg.list(LOYALTY_POINTS_TABLE, {
             where: { empresa_id: user.empresaId },
@@ -254,8 +267,9 @@ export async function calculatePointsValue(points: number): Promise<number> {
     try {
         const user = await getMe();
         if (!user?.empresaId) return 0;
+        if (!(await hasCompanyLoyalty(user.empresaId))) return 0;
 
-        const config = await getLoyaltyConfig(user.empresaId);
+        const config = await readLoyaltyConfig(user.empresaId);
         if (!config) return 0;
 
         return points * (config.valor_ponto || 0);
@@ -275,6 +289,7 @@ export async function deductPointsForOrder(telefone: string, pontos: number) {
     try {
         const user = await getMe();
         if (!user?.empresaId) return { error: 'Não autorizado' };
+        if (!(await hasCompanyLoyalty(user.empresaId))) return { error: UNAVAILABLE };
 
         const existing = await pg.findOne(LOYALTY_POINTS_TABLE, {
             where: { cliente_telefone: telefone, empresa_id: user.empresaId },

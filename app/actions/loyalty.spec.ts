@@ -1,4 +1,5 @@
 const mockPg = {
+  query: jest.fn(),
   findOne: jest.fn(),
   list: jest.fn(),
   create: jest.fn(),
@@ -14,7 +15,7 @@ jest.mock('@/lib/validations', () => ({
 }));
 jest.mock('@/lib/audit', () => ({ logAction: jest.fn().mockResolvedValue(undefined) }));
 
-import { getLoyaltyConfig, getLoyaltyStats, LoyaltyConfig, saveLoyaltyConfig } from './loyalty';
+import { getLoyaltyConfig, getLoyaltyStats, LoyaltyConfig, redeemPoints, saveLoyaltyConfig } from './loyalty';
 import { getMe } from '@/lib/session-server';
 
 describe('Loyalty Actions', () => {
@@ -32,6 +33,7 @@ describe('Loyalty Actions', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (getMe as jest.Mock).mockResolvedValue(mockUser);
+    mockPg.query.mockResolvedValue({ rows: [{ planos: 'elite' }] });
   });
 
   it('returns the loyalty configuration when found', async () => {
@@ -71,6 +73,17 @@ describe('Loyalty Actions', () => {
   it('returns null statistics when the user is unauthenticated', async () => {
     (getMe as jest.Mock).mockResolvedValue(null);
     await expect(getLoyaltyStats()).resolves.toBeNull();
+  });
+
+  it.each(['start', 'sta', 'parceria', 'pcr'])('blocks direct management in %s without changing points', async plano => {
+    mockPg.query.mockResolvedValue({ rows: [{ planos: 'elite', assinatura_plano: plano, assinatura_status: 'authorized' }] });
+    await expect(getLoyaltyConfig()).resolves.toBeNull();
+    await expect(saveLoyaltyConfig(mockConfig)).resolves.toMatchObject({ error: expect.stringContaining('neste plano') });
+    await expect(redeemPoints({ cliente_telefone: '11900000000', pontos_resgatar: 100 }))
+      .resolves.toMatchObject({ error: expect.stringContaining('neste plano') });
+    expect(mockPg.findOne).not.toHaveBeenCalled();
+    expect(mockPg.create).not.toHaveBeenCalled();
+    expect(mockPg.update).not.toHaveBeenCalled();
   });
 
   it('creates the loyalty configuration', async () => {

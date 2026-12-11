@@ -60,6 +60,7 @@ export interface PedidoRow {
   endereco_entrega?: string | null;
   bairro_entrega?: string | null;
   tipo_entrega?: string | null;
+  numero_mesa?: number | null;
   origem?: string | null;
   forma_pagamento?: string | null;
   tipo_pagamento?: string | null;

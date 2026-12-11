@@ -517,36 +517,42 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                 </div>
             )}
 
-            {columnId === 'agendado' && podeLiberar && (
+            {columnId === 'agendado' && (
                 <div className="grid grid-cols-6 gap-2 pt-1">
+                    {!podeLiberar && (
+                        <p className="col-span-6 text-center py-2 text-violet-600 text-[10px] font-bold uppercase">
+                            {blockedMove === EARLY_SCHEDULE_MESSAGE && horarioAgendado
+                                ? `Aguardando até ${horarioAgendado}`
+                                : order.aguarda_confirmacao_pix && pixCopy ? 'Preparo bloqueado até confirmar o Pix'
+                                    : blockedMove || 'Horário não disponível'}
+                        </p>
+                    )}
                     <button
+                        type="button"
                         onClick={() => onOpenDetails?.(order)}
-                        className="col-span-1 h-11 flex items-center justify-center rounded bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors"
-                        title="Ver Detalhes"
+                        className={`${podeLiberar ? 'col-span-1' : 'col-span-6 gap-2'} h-11 flex items-center justify-center rounded bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors`}
+                        title="Ver detalhes"
+                        aria-label="Ver detalhes"
                     >
-                        <Eye className="size-5" />
+                        <Eye aria-hidden="true" className="size-5" />
+                        {!podeLiberar && <span className="text-sm font-semibold">Ver detalhes</span>}
                     </button>
-                    <button
-                        onClick={() => onOpenPrintModal(order)}
-                        className="col-span-1 h-11 flex items-center justify-center rounded bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors"
-                    >
-                        <Printer className="size-5" />
-                    </button>
-                    <button
-                        onClick={() => onMoveOrder(order.id, order.status)}
-                        className="col-span-4 h-11 bg-violet-500 text-white text-sm font-bold rounded uppercase tracking-wider hover:bg-violet-600 transition-all shadow-sm hover:shadow-violet-500/25 active:scale-95"
-                    >
-                        Liberar para preparo
-                    </button>
-                </div>
-            )}
-
-            {columnId === 'agendado' && !podeLiberar && (
-                <div className="flex items-center justify-center py-2 text-violet-600 text-[10px] font-bold uppercase">
-                    {blockedMove === EARLY_SCHEDULE_MESSAGE && horarioAgendado
-                        ? `Aguardando até ${horarioAgendado}`
-                        : order.aguarda_confirmacao_pix && pixCopy ? 'Preparo bloqueado até confirmar o Pix'
-                            : blockedMove || 'Horário não disponível'}
+                    {podeLiberar && (
+                        <>
+                            <button
+                                onClick={() => onOpenPrintModal(order)}
+                                className="col-span-1 h-11 flex items-center justify-center rounded bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors"
+                            >
+                                <Printer className="size-5" />
+                            </button>
+                            <button
+                                onClick={() => onMoveOrder(order.id, order.status)}
+                                className="col-span-4 h-11 bg-violet-500 text-white text-sm font-bold rounded uppercase tracking-wider hover:bg-violet-600 transition-all shadow-sm hover:shadow-violet-500/25 active:scale-95"
+                            >
+                                Liberar para preparo
+                            </button>
+                        </>
+                    )}
                 </div>
             )}
 
@@ -605,9 +611,24 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
             )}
 
             {columnId === 'finalizado' && (
-                <div className="flex items-center gap-1 text-green-600 text-[10px] font-bold uppercase pt-2">
-                    <CheckCircle2 className="size-3" />
-                    Concluído com Sucesso
+                <div className="space-y-2 pt-2">
+                    <p className="flex items-center gap-1 text-green-600 text-[10px] font-bold uppercase">
+                        <CheckCircle2 aria-hidden="true" className="size-3" />
+                        Concluído com Sucesso
+                    </p>
+                    {onOpenDetails && (
+                        <button
+                            type="button"
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                onOpenDetails(order);
+                            }}
+                            className="w-full h-11 flex items-center justify-center gap-2 rounded bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors"
+                        >
+                            <Eye aria-hidden="true" className="size-5" />
+                            <span className="text-sm font-semibold">Ver detalhes</span>
+                        </button>
+                    )}
                 </div>
             )}
 

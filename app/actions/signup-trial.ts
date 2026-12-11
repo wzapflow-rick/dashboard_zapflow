@@ -87,7 +87,7 @@ export async function createTrialAccount(data: TrialAccountData) {
       
       console.log('[TrialSignup] Assinatura trial criada com sucesso');
     } catch (subError: any) {
-      console.error('[TrialSignup] ERRO ao criar assinatura:', subError?.message || subError);
+      console.error('[TrialSignup] ERRO ao criar assinatura');
       console.log('[TrialSignup] Continuando sem assinatura - usuario pode assinar depois');
     }
     
@@ -120,7 +120,7 @@ export async function createTrialAccount(data: TrialAccountData) {
       const welcomeTask = import('@/lib/whatsapp')
         .then(({ sendTrialWelcomeMessage }) => sendTrialWelcomeMessage(telefone, nome, email))
         .catch((waError) => {
-          console.error('[TrialSignup] Erro ao enviar WhatsApp de boas-vindas:', waError);
+          console.error('[TrialSignup] Erro ao enviar WhatsApp de boas-vindas');
         });
 
       const discordTask = notifyNewCompany({
@@ -130,7 +130,7 @@ export async function createTrialAccount(data: TrialAccountData) {
         telefone,
         plano: 'Trial - Parceria',
       }).catch((discordError) => {
-        console.error('[TrialSignup] Erro ao notificar Discord:', discordError);
+        console.error('[TrialSignup] Erro ao notificar Discord');
       });
 
       await Promise.all([welcomeTask, discordTask]);
@@ -145,14 +145,13 @@ export async function createTrialAccount(data: TrialAccountData) {
     };
     
   } catch (error: any) {
-    console.error('[TrialSignup] Erro:', error);
+    console.error('[TrialSignup] Erro');
     
     // Notificar erro no Discord
     await notifyError({
       titulo: 'Erro ao Criar Conta Trial',
-      erro: error.message || String(error),
+      erro: 'Falha ao criar conta trial',
       local: 'createTrialAccount (signup-trial.ts)',
-      detalhes: `Email: ${data.email}`,
     });
     
     return { success: false, error: 'Erro ao criar conta' };

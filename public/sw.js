@@ -1,8 +1,8 @@
 // ZapFlash Service Worker - Offline First Strategy
 // IMPORTANTE: sempre incremente a versao ao mudar o comportamento de cache/impressao.
 // Isso forca o SW a limpar caches antigos e os aparelhos a rodarem o codigo novo.
-const CACHE_NAME = 'zapflow-v6';
-const OFFLINE_CACHE = 'zapflow-offline-v6';
+const CACHE_NAME = 'zapflow-v7';
+const OFFLINE_CACHE = 'zapflow-offline-v7';
 
 // Recursos estaticos para cache inicial
 const STATIC_ASSETS = [

@@ -35,7 +35,7 @@ export async function getAssinaturaByEmpresaId(
     );
     return result.rows[0] || null;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao buscar por empresa_id:', error);
+    console.error('[Assinaturas] Erro ao buscar por empresa_id');
     if (failOnError) throw new Error('Não foi possível confirmar o preço da assinatura. Tente novamente.');
     return null;
   }
@@ -52,7 +52,7 @@ export async function getAssinaturaByMpSubscriptionId(mpSubscriptionId: string):
     );
     return result.rows[0] || null;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao buscar por mp_subscription_id:', error);
+    console.error('[Assinaturas] Erro ao buscar por mp_subscription_id');
     return null;
   }
 }
@@ -68,7 +68,7 @@ export async function getAssinaturaById(id: number): Promise<Assinatura | null> 
     );
     return result.rows[0] || null;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao buscar por id:', error);
+    console.error('[Assinaturas] Erro ao buscar por id');
     return null;
   }
 }
@@ -114,7 +114,7 @@ export async function createAssinatura(data: {
     console.log('[Assinaturas] Criada:', result.rows[0]?.id);
     return result.rows[0] || null;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao criar:', error);
+    console.error('[Assinaturas] Erro ao criar');
     throw error;
   }
 }
@@ -155,7 +155,7 @@ export async function updateAssinaturaById(
     console.log('[Assinaturas] Atualizada:', id);
     return result.rows[0] || null;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao atualizar por id:', error);
+    console.error('[Assinaturas] Erro ao atualizar por id');
     throw error;
   }
 }
@@ -195,7 +195,7 @@ export async function updateAssinaturaByMpSubscriptionId(
     console.log('[Assinaturas] Atualizada por mp_subscription_id:', mpSubscriptionId);
     return result.rows[0] || null;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao atualizar por mp_subscription_id:', error);
+    console.error('[Assinaturas] Erro ao atualizar por mp_subscription_id');
     throw error;
   }
 }
@@ -217,7 +217,7 @@ export async function updateAssinaturaByEmpresaId(
 
     return await updateAssinaturaById(assinatura.id, data);
   } catch (error) {
-    console.error('[Assinaturas] Erro ao atualizar por empresa_id:', error);
+    console.error('[Assinaturas] Erro ao atualizar por empresa_id');
     throw error;
   }
 }
@@ -232,7 +232,7 @@ export async function listAssinaturasAtivas(): Promise<Assinatura[]> {
     );
     return result.rows;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao listar ativas:', error);
+    console.error('[Assinaturas] Erro ao listar ativas');
     return [];
   }
 }
@@ -250,7 +250,7 @@ export async function listAssinaturasParaCobranca(): Promise<Assinatura[]> {
     );
     return result.rows;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao listar para cobranca:', error);
+    console.error('[Assinaturas] Erro ao listar para cobranca');
     return [];
   }
 }
@@ -269,7 +269,7 @@ export async function cancelarAssinatura(empresaId: number): Promise<boolean> {
     console.log('[Assinaturas] Cancelada para empresa:', empresaId);
     return (result.rowCount ?? 0) > 0;
   } catch (error) {
-    console.error('[Assinaturas] Erro ao cancelar:', error);
+    console.error('[Assinaturas] Erro ao cancelar');
     return false;
   }
 }

@@ -49,6 +49,6 @@ export async function registrarLeadDoCadastro(data: {
       updated_at: agora,
     });
   } catch (error) {
-    console.error('[Funil] Erro ao registrar lead do cadastro:', error);
+    console.error('[Funil] Erro ao registrar lead do cadastro');
   }
 }

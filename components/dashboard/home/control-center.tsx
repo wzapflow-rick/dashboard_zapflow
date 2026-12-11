@@ -28,16 +28,21 @@ export function ControlCenter() {
   const botActive = botConfig?.bot_ativo ?? false;
 
   const handleBotToggle = async (checked: boolean) => {
+    if (!botConfig || saving) return;
     setSaving(true);
-    mutate(botConfig ? { ...botConfig, bot_ativo: checked } : botConfig, { revalidate: false });
-    const result = await saveBotConfig({ bot_ativo: checked });
-    setSaving(false);
-    if (!result.success) {
-      toast.error(result.error || 'Não foi possível alterar o bot.');
-      mutate();
-      return;
+    try {
+      const result = await saveBotConfig({ bot_ativo: checked });
+      if (!result.success) {
+        toast.error(result.error || 'Não foi possível alterar o bot.');
+        return;
+      }
+      await mutate({ ...botConfig, id: result.id, bot_ativo: checked }, { revalidate: false });
+      toast.success(checked ? 'Bot de saudação ativado' : 'Bot de saudação pausado');
+    } catch {
+      toast.error('Não foi possível alterar o bot.');
+    } finally {
+      setSaving(false);
     }
-    toast.success(checked ? 'Bot de saudação ativado' : 'Bot de saudação pausado');
   };
 
   return (
@@ -103,7 +108,7 @@ export function ControlCenter() {
         <div>
           <h3 className="text-sm font-semibold text-zinc-900 dark:text-white">Bot de saudação</h3>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            {botActive ? 'Respondendo novos contatos com o cardápio.' : 'Pausado. Novos contatos não recebem resposta automática.'}
+            {!botConfig ? 'Status do bot indisponível.' : !botConfig.id ? 'Ainda não configurado. Ative para usar a saudação padrão.' : botActive ? 'Saudação automática ativada.' : 'Pausado. Novos contatos não recebem resposta automática.'}
           </p>
         </div>
         <Link

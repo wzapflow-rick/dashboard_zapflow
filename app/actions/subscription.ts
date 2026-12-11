@@ -3,7 +3,7 @@
 import { pg } from '@/lib/postgres';
 import { getPlatformMpAccessToken } from '@/lib/mercadopago-token';
 import { unblockCompany } from '@/lib/billing-admin';
-import { hasRecurringPreapproval, isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
+import { canUpdateSubscriptionCard, hasRecurringPreapproval, isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 import { 
   SUBSCRIPTION_PLANS,
   isTrialPlan,
@@ -14,6 +14,8 @@ import {
   createAssinatura,
   updateAssinaturaByEmpresaId,
 } from '@/lib/assinaturas';
+
+import { getVerifiedSubscriptionCard } from '@/lib/subscription-card-metadata';
 
 const MP_ACCESS_TOKEN = getPlatformMpAccessToken();
 const MP_PUBLIC_KEY = process.env.MP_PUBLIC_KEY || '';
@@ -93,7 +95,7 @@ export async function getSubscription(): Promise<Subscription | null> {
       cartao_bandeira: subscription.cartao_bandeira || null,
     };
   } catch (error) {
-    console.error('[Subscription] Erro ao buscar assinatura:', error);
+    console.error('[Subscription] Erro ao buscar assinatura');
     return null;
   }
 }
@@ -171,7 +173,7 @@ export async function createSubscription(planId: SubscriptionPlanId, cardToken?:
     const mpData = await mpResponse.json();
 
     if (!mpResponse.ok) {
-      console.error('[Subscription] Erro MP:', mpData);
+      console.error('[Subscription] Erro MP:', mpResponse.status);
       return { 
         success: false, 
         error: mpData.message || 'Erro ao criar assinatura no Mercado Pago' 
@@ -222,7 +224,7 @@ export async function createSubscription(planId: SubscriptionPlanId, cardToken?:
       initPoint: mpData.init_point,
     };
   } catch (error: any) {
-    console.error('[Subscription] Erro ao criar assinatura:', error);
+    console.error('[Subscription] Erro ao criar assinatura');
     return { success: false, error: error.message || 'Erro interno' };
   }
 }
@@ -268,8 +270,7 @@ export async function changePlan(newPlanId: SubscriptionPlanId): Promise<{
     });
 
     if (!mpResponse.ok) {
-      const error = await mpResponse.json();
-      console.error('[Subscription] Erro ao alterar plano:', error);
+      console.error('[Subscription] Erro ao alterar plano:', mpResponse.status);
       return { success: false, error: 'Erro ao alterar plano no Mercado Pago' };
     }
 
@@ -284,7 +285,7 @@ export async function changePlan(newPlanId: SubscriptionPlanId): Promise<{
 
     return { success: true };
   } catch (error: any) {
-    console.error('[Subscription] Erro ao trocar plano:', error);
+    console.error('[Subscription] Erro ao trocar plano');
     return { success: false, error: error.message || 'Erro interno' };
   }
 }
@@ -318,8 +319,7 @@ export async function cancelSubscription(): Promise<{
     });
 
     if (!mpResponse.ok) {
-      const error = await mpResponse.json();
-      console.error('[Subscription] Erro ao cancelar:', error);
+      console.error('[Subscription] Erro ao cancelar:', mpResponse.status);
       return { success: false, error: 'Erro ao cancelar assinatura' };
     }
 
@@ -333,7 +333,7 @@ export async function cancelSubscription(): Promise<{
 
     return { success: true };
   } catch (error: any) {
-    console.error('[Subscription] Erro ao cancelar:', error);
+    console.error('[Subscription] Erro ao cancelar');
     return { success: false, error: error.message || 'Erro interno' };
   }
 }
@@ -345,43 +345,52 @@ export async function cancelSubscription(): Promise<{
 export async function updatePaymentCard(cardToken: string): Promise<{
   success: boolean;
   error?: string;
+  warning?: string;
 }> {
-  const me = await getCurrentUser();
-
   try {
-    const subscription = await getSubscription();
-    
-    if (!subscription || !subscription.mp_subscription_id) {
-      return { success: false, error: 'Nenhuma assinatura ativa encontrada' };
+    const me = await getCurrentUser();
+    if (me.role !== 'admin') return { success: false, error: 'Só um administrador pode alterar o cartão.' };
+    if (typeof cardToken !== 'string' || !/^[a-zA-Z0-9_-]{24,128}$/.test(cardToken)) {
+      return { success: false, error: 'Não foi possível validar o cartão. Confira os dados e tente novamente.' };
     }
 
-    const mpResponse = await fetch(`https://api.mercadopago.com/preapproval/${subscription.mp_subscription_id}`, {
+    const subscription = await getAssinaturaByEmpresaId(me.empresaId, { failOnError: true });
+    if (!subscription?.mp_subscription_id || !canUpdateSubscriptionCard(subscription)) {
+      return { success: false, error: 'Não há uma assinatura recorrente ativa para alterar o cartão.' };
+    }
+    const preapprovalId = subscription.mp_subscription_id.trim();
+    const mpResponse = await fetch(`https://api.mercadopago.com/preapproval/${encodeURIComponent(preapprovalId)}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${MP_ACCESS_TOKEN}`,
       },
-      body: JSON.stringify({
-        card_token_id: cardToken,
-      }),
+      body: JSON.stringify({ card_token_id: cardToken }),
     });
-
-    const mpData = await mpResponse.json();
 
     if (!mpResponse.ok) {
-      console.error('[Subscription] Erro ao atualizar cartao:', mpData);
-      return { success: false, error: 'Erro ao atualizar cartao' };
+      console.error('[Subscription] Erro ao atualizar cartão:', mpResponse.status);
+      return { success: false, error: 'O Mercado Pago não aceitou a atualização. Confira os dados ou tente outro cartão.' };
     }
 
-    await updateAssinaturaByEmpresaId(me.empresaId, {
-      cartao_ultimos_digitos: mpData.last_four_digits || null,
-      cartao_bandeira: mpData.payment_method_id || null,
-    });
-
-    return { success: true };
-  } catch (error: any) {
-    console.error('[Subscription] Erro ao atualizar cartao:', error);
-    return { success: false, error: error.message || 'Erro interno' };
+    const body = await mpResponse.json().catch(() => null);
+    const card = body ? getVerifiedSubscriptionCard(body) : null;
+    try {
+      const saved = await pg.query(
+        `UPDATE assinaturas
+            SET cartao_ultimos_digitos = $1, cartao_bandeira = $2, updated_at = NOW()
+          WHERE id = $3 AND empresa_id = $4 AND mp_subscription_id = $5
+          RETURNING id`,
+        [card?.lastFour ?? null, card?.brand ?? null, subscription.id, me.empresaId, subscription.mp_subscription_id],
+      );
+      if (saved.rows.length) return { success: true };
+    } catch {
+      console.warn('[Subscription] Cartão atualizado, mas painel não sincronizado');
+    }
+    return { success: true, warning: 'O Mercado Pago confirmou a troca, mas o painel ainda não atualizou os dados do cartão.' };
+  } catch {
+    console.error('[Subscription] Não foi possível confirmar a troca do cartão');
+    return { success: false, error: 'Não foi possível confirmar a troca. Verifique sua assinatura antes de tentar novamente.' };
   }
 }
 
@@ -442,7 +451,7 @@ export async function generatePixPayment(planId: SubscriptionPlanId): Promise<{
     const mpData = await mpResponse.json();
 
     if (!mpResponse.ok) {
-      console.error('[Subscription] Erro ao gerar PIX:', mpData);
+      console.error('[Subscription] Erro ao gerar PIX:', mpResponse.status);
       return { success: false, error: 'Erro ao gerar QR Code PIX' };
     }
 
@@ -457,7 +466,7 @@ export async function generatePixPayment(planId: SubscriptionPlanId): Promise<{
       valor: valorCobranca,
     };
   } catch (error: any) {
-    console.error('[Subscription] Erro ao gerar PIX:', error);
+    console.error('[Subscription] Erro ao gerar PIX');
     return { success: false, error: error.message || 'Erro interno' };
   }
 }

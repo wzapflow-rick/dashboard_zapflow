@@ -2,12 +2,14 @@
 
 import { pg } from '@/lib/postgres';
 import { getMe } from '@/lib/session-server';
+import { getStorePaymentCredentials, storeOnlinePaymentOptions } from '@/lib/store-payment-credentials';
+import { getPaymentSetupStatus, type PaymentSetupStatus } from '@/lib/payment-setup-status';
 
 export interface OnboardingStatus {
   hasCompanyData: boolean;
   hasProducts: boolean;
   hasHours: boolean;
-  hasMercadoPago: boolean;
+  paymentSetup: PaymentSetupStatus;
   hasWhatsApp: boolean;
   whatsAppStatus: 'connected' | 'disconnected' | 'not_configured';
   completedSteps: number;
@@ -31,7 +33,8 @@ export async function getOnboardingStatus(): Promise<OnboardingStatus | null> {
         endereco, 
         telefone_loja,
         instancia_evolution,
-        pagamento_integrado
+        pagamento_integrado,
+        aceita_dinheiro
       FROM empresas WHERE id = $1`,
       [empresaId]
     );
@@ -49,15 +52,20 @@ export async function getOnboardingStatus(): Promise<OnboardingStatus | null> {
     );
 
     // Produtos e config de pagamento são independentes: rodam em paralelo.
-    const [produtosResult, mpResult, horariosResult] = await Promise.all([
+    const integrated = empresa.pagamento_integrado !== false;
+    const acceptsCash = empresa.aceita_dinheiro !== false;
+    const onlineOptions = integrated
+      ? getStorePaymentCredentials(empresaId)
+          .then(storeOnlinePaymentOptions)
+          .catch(() => null) // Uma falha de leitura não impede as outras etapas.
+      : Promise.resolve(null);
+
+    const [produtosResult, online, horariosResult] = await Promise.all([
       pg.query(
         'SELECT COUNT(*) as count FROM produtos WHERE empresa_id = $1 AND disponivel = true',
         [empresaId]
       ) as Promise<any>,
-      pg.query(
-        'SELECT mp_access_token FROM pagamentos_config WHERE empresa_id = $1',
-        [empresaId]
-      ) as Promise<any>,
+      onlineOptions,
       pg.query(
         'SELECT COUNT(*) as count FROM horarios WHERE empresa_id = $1 AND COALESCE(fechado_o_dia_todo, false) = false',
         [empresaId]
@@ -69,11 +77,7 @@ export async function getOnboardingStatus(): Promise<OnboardingStatus | null> {
     const horariosCount = parseInt(horariosResult?.rows?.[0]?.count || horariosResult?.[0]?.count || '0');
     const hasHours = horariosCount > 0;
 
-    const mpConfig = mpResult?.rows?.[0] || mpResult?.[0];
-    // Se o pagamento integrado estiver desativado, a etapa do Mercado Pago e
-    // considerada concluida automaticamente (a loja nao recebe pagamentos online).
-    const pagamentoIntegrado = empresa.pagamento_integrado !== false;
-    const hasMercadoPago = !pagamentoIntegrado || !!(mpConfig?.mp_access_token);
+    const paymentSetup = getPaymentSetupStatus(integrated, acceptsCash, online);
 
     // Verificar WhatsApp (instancia Evolution)
     let hasWhatsApp = false;
@@ -121,7 +125,7 @@ export async function getOnboardingStatus(): Promise<OnboardingStatus | null> {
 
     // WhatsApp continua opcional no checklist, como no onboarding.
     // O progresso principal cobre apenas o essencial para publicar a loja.
-    const steps = [hasCompanyData, hasProducts, hasHours, hasMercadoPago];
+    const steps = [hasCompanyData, hasProducts, hasHours, paymentSetup.completed];
     const completedSteps = steps.filter(Boolean).length;
     const totalSteps = steps.length;
 
@@ -129,7 +133,7 @@ export async function getOnboardingStatus(): Promise<OnboardingStatus | null> {
       hasCompanyData,
       hasProducts,
       hasHours,
-      hasMercadoPago,
+      paymentSetup,
       hasWhatsApp,
       whatsAppStatus,
       completedSteps,

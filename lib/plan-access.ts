@@ -2,6 +2,8 @@ import { normalizePlanName, type SubscriptionPlanId } from '@/lib/constants';
 
 export interface PlanFeatureAccess {
   deliveryMaps: boolean;
+  whatsappGreeting: boolean;
+  // Automações adicionais (avisos de pedidos e atalhos de campanha).
   whatsappAutomation: boolean;
   coupons: boolean;
   campaigns: boolean;
@@ -19,6 +21,7 @@ export interface PlanAccess {
 
 const NO_PREMIUM_FEATURES: PlanFeatureAccess = {
   deliveryMaps: false,
+  whatsappGreeting: false,
   whatsappAutomation: false,
   coupons: false,
   campaigns: false,
@@ -30,21 +33,22 @@ const NO_PREMIUM_FEATURES: PlanFeatureAccess = {
 
 const PLAN_FEATURES: Record<SubscriptionPlanId, PlanFeatureAccess> = {
   iniciante: NO_PREMIUM_FEATURES,
-  // O Trial Parceria libera os recursos do produto durante os sete dias.
-  // O cálculo pelo Google Maps é a exceção definida para o ZapFlash.
+  // O Trial Parceria mantém os demais benefícios, sem fidelidade por pontos nem Google Maps.
   parceria: {
     deliveryMaps: false,
+    whatsappGreeting: true,
     whatsappAutomation: true,
     coupons: true,
     campaigns: true,
     drivers: true,
-    loyalty: true,
+    loyalty: false,
     performanceReports: true,
     menuCustomization: true,
   },
-  start: { ...NO_PREMIUM_FEATURES, coupons: true },
+  start: { ...NO_PREMIUM_FEATURES, coupons: true, whatsappGreeting: true },
   pro: {
     deliveryMaps: true,
+    whatsappGreeting: true,
     whatsappAutomation: true,
     coupons: true,
     campaigns: true,
@@ -55,6 +59,7 @@ const PLAN_FEATURES: Record<SubscriptionPlanId, PlanFeatureAccess> = {
   },
   elite: {
     deliveryMaps: true,
+    whatsappGreeting: true,
     whatsappAutomation: true,
     coupons: true,
     campaigns: true,

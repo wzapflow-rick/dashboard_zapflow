@@ -15,7 +15,10 @@ import { getExpeditionPixStatus, isIntegratedPix, PIX_AWAITING_PROVIDER } from '
 import { classifyCheckoutPix, canReplaceCheckoutPix, type PixCheckoutStatus } from '@/lib/pix-checkout-state';
 import { isPixCheckoutKey } from '@/lib/pix-checkout-session';
 import { confirmPublicOrderPayment } from '@/lib/order-payment-confirmation';
-import { requireRole } from '@/lib/session-server';
+import { requireAdmin, requireRole } from '@/lib/session-server';
+import { revalidatePath } from 'next/cache';
+import { getStorePaymentCredentials, readStorePaymentRecord, storeOnlinePaymentOptions, storePaymentCredentials, STORE_PAYMENT_UNAVAILABLE } from '@/lib/store-payment-credentials';
+import type { StoreOnlinePaymentOptions } from '@/lib/menu-payment-options';
 
 const EXPEDITION_PIX_CHECK_COOLDOWN_MS = 20_000;
 const EXPEDITION_PIX_CHECK_MAX_KEYS = 2048;
@@ -32,7 +35,6 @@ function claimExpeditionPixCheck(key: string) {
 }
 
 const MP_ACCESS_TOKEN_FALLBACK = getPlatformMpAccessToken();
-const MP_PUBLIC_KEY_FALLBACK = process.env.MP_PUBLIC_KEY || '';
 
 interface PedidoData {
     id: number;
@@ -86,10 +88,7 @@ async function getCompanyMPCredentials(empresaId: number) {
             }
 
             console.log(`[MercadoPago] Usando credenciais próprias da empresa #${empresaId}`);
-            return {
-                accessToken: config.mp_access_token,
-                publicKey: config.mp_public_key || MP_PUBLIC_KEY_FALLBACK
-            };
+            return { accessToken: config.mp_access_token };
         }
     } catch (error) {
         console.error(`[MercadoPago] Erro ao buscar config para empresa #${empresaId}:`, error);
@@ -97,112 +96,12 @@ async function getCompanyMPCredentials(empresaId: number) {
     }
 
     console.log(`[MercadoPago] Usando credenciais de fallback para empresa #${empresaId}`);
-    return {
-        accessToken: MP_ACCESS_TOKEN_FALLBACK,
-        publicKey: MP_PUBLIC_KEY_FALLBACK
-    };
-}
-
-/**
- * Verifica, em tempo real, se a conta do Mercado Pago do lojista logado
- * consegue gerar cobrancas PIX (QR Code).
- *
- * Faz isso criando um pagamento PIX de teste de valor minimo e cancelando-o
- * em seguida. Se o MP retornar o erro 13253 / "Collector user without key
- * enabled for QR render", significa que a conta nao tem uma chave PIX
- * habilitada e o PIX nao funcionara no cardapio.
- */
-export async function checkPixAvailability(): Promise<{ available: boolean; reason?: string }> {
-    const { getMe } = await import('./auth');
-    const me = await getMe();
-
-    if (!me || !me.empresaId) {
-        return { available: false, reason: 'Nao autorizado' };
-    }
-
-    let accessToken: string;
-    try {
-        ({ accessToken } = await getCompanyMPCredentials(me.empresaId));
-    } catch (error) {
-        console.error('[MercadoPago] Nao foi possivel confirmar credenciais para verificacao PIX:', error);
-        return {
-            available: false,
-            reason: 'Não foi possível confirmar a conexão com o Mercado Pago. Tente novamente.'
-        };
-    }
-
-    if (!accessToken) {
-        return { available: false, reason: 'Conta do Mercado Pago nao conectada' };
-    }
-
-    try {
-        const mpResponse = await fetch('https://api.mercadopago.com/v1/payments', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${accessToken}`,
-                'X-Idempotency-Key': `pix-check-${me.empresaId}-${Date.now()}`
-            },
-            body: JSON.stringify({
-                transaction_amount: 1,
-                description: 'Verificacao de chave PIX (ZapFlash)',
-                payment_method_id: 'pix',
-                payer: { email: 'verificacao-pix@zapflow.com.br' }
-            })
-        });
-
-        const data = await mpResponse.json();
-
-        if (mpResponse.ok) {
-            // Cancela imediatamente o pagamento de teste para nao deixar pendencia.
-            if (data?.id) {
-                try {
-                    await fetch(`https://api.mercadopago.com/v1/payments/${data.id}`, {
-                        method: 'PUT',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'Authorization': `Bearer ${accessToken}`
-                        },
-                        body: JSON.stringify({ status: 'cancelled' })
-                    });
-                } catch (cancelErr) {
-                    console.error('[MercadoPago] Falha ao cancelar pagamento de teste PIX:', cancelErr);
-                }
-            }
-            return { available: true };
-        }
-
-        const rawMessage = `${data.message || ''} ${data.error || ''}`.toLowerCase();
-        const causes = Array.isArray(data.cause) ? data.cause : [];
-        const isPixKeyError =
-            causes.some((c: any) => Number(c?.code) === 13253) ||
-            rawMessage.includes('key enabled for qr') ||
-            rawMessage.includes('financial identity');
-
-        if (isPixKeyError) {
-            return {
-                available: false,
-                reason: 'A conta do Mercado Pago nao tem uma chave PIX habilitada para gerar QR Code.'
-            };
-        }
-
-        console.error('[MercadoPago] checkPixAvailability erro inesperado:', JSON.stringify(data));
-        return {
-            available: false,
-            reason: data.message || 'Nao foi possivel verificar o PIX agora. Tente novamente.'
-        };
-    } catch (error: any) {
-        console.error('[MercadoPago] checkPixAvailability falhou:', error);
-        return { available: false, reason: 'Erro de conexao ao verificar o PIX.' };
-    }
+    return { accessToken: MP_ACCESS_TOKEN_FALLBACK };
 }
 
 export async function getMPPublicKey(empresaId?: number): Promise<string> {
-    if (empresaId) {
-        const creds = await getCompanyMPCredentials(empresaId);
-        return creds.publicKey;
-    }
-    return MP_PUBLIC_KEY_FALLBACK;
+    if (!empresaId) return '';
+    return (await getStorePaymentCredentials(empresaId))?.publicKey ?? '';
 }
 
 export async function getOrderPaymentId(orderId: number): Promise<string | null> {
@@ -464,9 +363,6 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
         if (isPix && pedido.status === 'cancelado') return { success: true, pix: { state: 'order_cancelled' } };
         if (isPix && pedido.status_pagamento === 'aprovado') return { success: true, pix: { state: 'approved' }, status: 'approved' };
 
-        // Busca credenciais dinâmicas da empresa
-        const { accessToken } = await getCompanyMPCredentials(pedido.empresa_id);
-
         let previousPixState: PixCheckoutStatus | undefined = isPix ? { state: 'not_started' } : undefined;
 
         // Se uma tentativa anterior chegou ao Mercado Pago, consulte-a antes
@@ -474,6 +370,8 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
         if (pedido.payment_id) {
             let existingPayment: MPPaymentResponse;
             try {
+                // A compatibilidade legada só se aplica à leitura da cobrança anterior.
+                const { accessToken } = await getCompanyMPCredentials(pedido.empresa_id);
                 existingPayment = await fetchOrderPayment(pedido.payment_id, accessToken);
             } catch (error) {
                 console.error('[MercadoPago] Falha ao consultar pagamento existente:', error);
@@ -614,6 +512,24 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
         const previousPaymentId = pedido.payment_id || 'initial';
         const idempotencyKey = `zapflow-${pedidoId}-${paymentMethodId}-${previousPaymentId}`;
 
+        // A pausa não impede a consulta de uma cobrança que já existe. Só barra
+        // uma nova emissão, inclusive quando o cliente ainda está numa tela antiga.
+        const company = await pg.findById<{ pagamento_integrado?: boolean | null }>('empresas', pedido.empresa_id);
+        if (!company || company.pagamento_integrado === false) {
+            if (isPix && pixSubmissionPending(pedido)) {
+                return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+            }
+            return { success: false, pix: previousPixState, error: 'A loja pausou os pagamentos online. Atualize o cardápio ou fale com a loja.' };
+        }
+
+        const own = await getStorePaymentCredentials(pedido.empresa_id);
+        if (!own || (!isPix && !own.publicKey)) {
+            if (isPix && pixSubmissionPending(pedido)) {
+                return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+            }
+            return { success: false, pix: previousPixState, error: STORE_PAYMENT_UNAVAILABLE };
+        }
+
         const reservedReplacement = isPix && Boolean(pedido.payment_id) &&
             (pedido.estoque_reservado != null || pedido.cupom_checkout_id != null);
         if (pedido.origem === 'cardapio_publico') {
@@ -645,7 +561,7 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${accessToken}`,
+                'Authorization': `Bearer ${own.accessToken}`,
                 'X-Idempotency-Key': idempotencyKey,
                 ...(deviceId && { 'X-meli-session-id': deviceId }),
             },
@@ -789,13 +705,8 @@ export async function getPaymentStatus(paymentId: number): Promise<{
  * Gera a URL de autorização do Mercado Pago para o lojista
  */
 export async function getMPAuthorizationUrl() {
-    const { getMe } = await import('./auth');
     const { cookies } = await import('next/headers');
-    const me = await getMe();
-    
-    if (!me || !me.empresaId) {
-        throw new Error('Não autorizado');
-    }
+    const { empresaId } = await requireAdmin();
 
     const clientId = process.env.MP_CLIENT_ID;
     if (!clientId) {
@@ -806,71 +717,58 @@ export async function getMPAuthorizationUrl() {
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://cardapio.wzapflow.com.br';
     const redirectUri = encodeURIComponent(`${baseUrl}/api/auth/mercadopago/callback`);
     
-    // O 'state' pode ser usado para passar o empresaId e validar no retorno
-    const state = me.empresaId;
-
-    // Cookie dedicado ao fluxo OAuth: guarda o empresaId de forma INDEPENDENTE do
-    // cookie de sessao principal. Motivo: no retorno do Mercado Pago (site externo),
-    // o cookie de sessao pode nao ser enviado (cookies antigos ficaram SameSite=Strict),
-    // deixando o callback sem saber a empresa e jogando o lojista para o /login.
-    // Este cookie e SameSite=Lax (enviado no retorno via GET de nivel superior) e
-    // de curta duracao (10 min), usado so para concluir a conexao.
-    const isProduction = process.env.NODE_ENV === 'production';
-    (await cookies()).set('mp_oauth_empresa', String(me.empresaId), {
+    const { createMercadoPagoOAuthContext, MP_OAUTH_COOKIE, MP_OAUTH_SECONDS } = await import('@/lib/mercadopago-oauth');
+    const { state, signed } = await createMercadoPagoOAuthContext(empresaId);
+    (await cookies()).set(MP_OAUTH_COOKIE, signed, {
         httpOnly: true,
-        secure: isProduction,
+        secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
-        path: '/',
-        maxAge: 600,
+        path: '/api/auth/mercadopago/callback',
+        maxAge: MP_OAUTH_SECONDS,
     });
 
     return `https://auth.mercadopago.com/authorization?client_id=${clientId}&response_type=code&platform_id=mp&state=${state}&redirect_uri=${redirectUri}`;
 }
 
 /**
- * Verifica se a empresa atual tem o Mercado Pago conectado
+ * Informa o que está salvo para a loja. Não valida o Pix nem chama o provedor.
  */
-export async function getMPConnectionStatus(): Promise<{ connected: boolean; userId: string | null; publicKey: string | null }> {
-    const { getMe } = await import('./auth');
-    const me = await getMe();
-    
-    if (!me || !me.empresaId) return { connected: false, userId: null, publicKey: null };
-
+export async function getMPConnectionStatus(): Promise<{
+    state: 'configured' | 'incomplete' | 'not_configured' | 'unavailable';
+    userId: string | null;
+    onlineOptions: StoreOnlinePaymentOptions | null;
+}> {
     try {
-        const config = await pg.findOne('pagamentos_config', {
-            where: { empresa_id: me.empresaId },
-        }) as any;
+        const { getMe } = await import('./auth');
+        const me = await getMe();
+        if (!me?.empresaId) return { state: 'unavailable', userId: null, onlineOptions: null };
 
-        return { 
-            connected: !!config,
+        const config = await readStorePaymentRecord(me.empresaId);
+        const credentials = storePaymentCredentials(config);
+        return {
+            state: !config ? 'not_configured' : credentials ? 'configured' : 'incomplete',
             userId: config?.mp_user_id ? String(config.mp_user_id) : null,
-            publicKey: config?.mp_public_key ? String(config.mp_public_key) : null
+            onlineOptions: storeOnlinePaymentOptions(credentials),
         };
-    } catch (error) {
-        return { connected: false, userId: null, publicKey: null };
+    } catch {
+        return { state: 'unavailable', userId: null, onlineOptions: null };
     }
 }
 
 /**
- * Remove a conexão do Mercado Pago da empresa
+ * Interrompe novas cobranças sem apagar as credenciais que permitem
+ * acompanhar pagamentos já emitidos. Não revoga a autorização do Mercado Pago.
  */
-export async function disconnectMP() {
-    const { getMe } = await import('./auth');
-    const me = await getMe();
-    
-    if (!me || !me.empresaId) throw new Error('Não autorizado');
-
-    try {
-        const config = await pg.findOne('pagamentos_config', {
-            where: { empresa_id: me.empresaId },
-        }) as any;
-
-        if (config) {
-            await pg.delete('pagamentos_config', config.id);
-        }
-
-        return { success: true };
-    } catch (error) {
-        throw new Error('Erro ao desconectar Mercado Pago');
+export async function pauseMPPayments() {
+    const { empresaId } = await requireAdmin();
+    const updated = await pg.update<{ pagamento_integrado: boolean }>(
+        'empresas', empresaId, { pagamento_integrado: false },
+    );
+    if (updated?.pagamento_integrado !== false) {
+        throw new Error('Não foi possível confirmar a pausa dos pagamentos.');
     }
+
+    revalidatePath('/dashboard/settings');
+    revalidatePath('/menu/[slug]', 'page');
+    return { success: true };
 }

@@ -1,15 +1,9 @@
 import { notifyNewOrder } from '@/lib/push';
 import { NextResponse } from 'next/server';
-import { saveCustomerByPhone } from '@/lib/customer-records';
+import { syncConfiguredIFoodOrders } from '@/lib/ifood-sync-runner';
 import { pg } from '@/lib/postgres';
-import { EMPRESAS_TABLE, PEDIDOS_TABLE } from '@/lib/tables';
-import { 
-  getIFoodAccessToken,
-  pollIFoodOrders, 
-  acknowledgeIFoodEvents,
-  getIFoodOrderDetails,
-  convertIFoodOrderToZapFlow
-} from '@/lib/ifood';
+import { EMPRESAS_TABLE } from '@/lib/tables';
+import { IFoodPollingError } from '@/lib/ifood';
 
 /**
  * Endpoint para sincronizar pedidos do iFood de todas as empresas ativas
@@ -32,131 +26,59 @@ export async function GET(request: Request) {
     }
 
     // Buscar todas as empresas com iFood ativo
-    const empresasResult: any = await pg.query(
-      `SELECT id, ifood_client_id, ifood_client_secret, ifood_access_token, 
-              ifood_refresh_token, ifood_token_expires_at, ifood_merchant_id
-       FROM ${EMPRESAS_TABLE} 
-       WHERE ifood_ativo = true AND ifood_client_id IS NOT NULL`
+    const { rows: empresas } = await pg.query<{ id: number | string }>(
+      `SELECT id FROM ${EMPRESAS_TABLE} WHERE ifood_ativo = true AND ifood_client_id IS NOT NULL`,
     );
-
-    const empresas = empresasResult.rows || empresasResult || [];
 
     if (empresas.length === 0) {
       return NextResponse.json({ message: 'Nenhuma empresa com iFood ativo', processed: 0 });
     }
 
     let totalNewOrders = 0;
-    const results: any[] = [];
+    let totalPendingEvents = 0;
+    let partialCompanies = 0;
+    const results: Array<{
+      empresaId: number | string;
+      status: 'complete' | 'partial' | 'failed';
+      newOrders?: number;
+      eventsProcessed?: number;
+      pendingEvents?: number;
+      error?: string;
+      providerStatus?: number;
+    }> = [];
 
     for (const empresa of empresas) {
       try {
-        // Verificar se token precisa ser renovado
-        let accessToken = empresa.ifood_access_token;
-        const expiresAt = new Date(empresa.ifood_token_expires_at);
-        const now = new Date();
-
-        if (expiresAt <= new Date(now.getTime() + 5 * 60 * 1000)) {
-          // Renovar token
-          const tokenResult = await getIFoodAccessToken({
-            clientId: empresa.ifood_client_id,
-            clientSecret: empresa.ifood_client_secret,
-          });
-
-          if (tokenResult) {
-            accessToken = tokenResult.accessToken;
-            const newExpiresAt = new Date(Date.now() + tokenResult.expiresIn * 1000);
-            
-            await pg.query(
-              `UPDATE ${EMPRESAS_TABLE} SET 
-                ifood_access_token = $1,
-                ifood_token_expires_at = $2
-               WHERE id = $3`,
-              [accessToken, newExpiresAt, empresa.id]
-            );
-          } else {
-            results.push({ empresaId: empresa.id, error: 'Falha ao renovar token' });
-            continue;
-          }
-        }
-
-        // Buscar eventos
-        const events = await pollIFoodOrders(accessToken);
-        
-        if (events.length === 0) {
-          results.push({ empresaId: empresa.id, newOrders: 0 });
+        const sync = await syncConfiguredIFoodOrders(empresa.id, (order) =>
+          notifyNewOrder(Number(empresa.id), { ...order, origem: 'iFood' }),
+        );
+        if (!sync.ok) {
+          results.push({ empresaId: empresa.id, status: 'failed', error: sync.error });
           continue;
         }
-
-        let newOrders = 0;
-        const eventIds: string[] = [];
-
-        for (const event of events) {
-          eventIds.push(event.id);
-
-          if (event.code === 'PLC') {
-            const orderDetails = await getIFoodOrderDetails(accessToken, event.orderId);
-            
-            if (orderDetails) {
-              const zapflowOrder = convertIFoodOrderToZapFlow(orderDetails, empresa.id);
-
-              // Verificar duplicata
-              const existingResult: any = await pg.query(
-                `SELECT id FROM ${PEDIDOS_TABLE} 
-                 WHERE empresa_id = $1 AND pedido_externo_id = $2 AND origem = 'ifood'`,
-                [empresa.id, orderDetails.id]
-              );
-
-              if (!(existingResult.rows?.[0] || existingResult?.[0])) {
-                // Criar cliente se necessario
-                const cliente = await saveCustomerByPhone(empresa.id, zapflowOrder.cliente_telefone, {
-                  nome: zapflowOrder.cliente_nome,
-                });
-                const clienteId = cliente?.id ?? null;
-
-                // Criar pedido
-                const novoPedido: any = await pg.create(PEDIDOS_TABLE, {
-                  empresa_id: empresa.id,
-                  cliente_id: clienteId,
-                  origem: 'ifood',
-                  pedido_externo_id: orderDetails.id,
-                  itens: JSON.stringify(zapflowOrder.itens),
-                  valor_total: zapflowOrder.valor_total,
-                  taxa_entrega: zapflowOrder.taxa_entrega,
-                  tipo_pedido: zapflowOrder.tipo_pedido,
-                  endereco_entrega: zapflowOrder.endereco ? JSON.stringify(zapflowOrder.endereco) : null,
-                  forma_pagamento: zapflowOrder.pagamento,
-                  status: 'pendente',
-                });
-
-                notifyNewOrder(Number(empresa.id), {
-                  id: novoPedido.id,
-                  clienteNome: zapflowOrder.cliente_nome,
-                  total: zapflowOrder.valor_total,
-                  origem: 'iFood',
-                });
-
-                newOrders++;
-              }
-            }
-          }
-        }
-
-        // Confirmar eventos
-        if (eventIds.length > 0) {
-          await acknowledgeIFoodEvents(accessToken, eventIds);
-        }
-
-        totalNewOrders += newOrders;
-        results.push({ empresaId: empresa.id, newOrders, eventsProcessed: eventIds.length });
+        const { result } = sync;
+        totalNewOrders += result.newOrders;
+        totalPendingEvents += result.pendingEvents;
+        const partial = result.pendingEvents > 0;
+        if (partial) partialCompanies++;
+        results.push({ empresaId: empresa.id, status: partial ? 'partial' : 'complete', ...result });
 
       } catch (error) {
+        if (error instanceof IFoodPollingError) {
+          results.push({ empresaId: empresa.id, status: 'failed', error: error.message, providerStatus: error.status });
+          continue;
+        }
         console.error(`[iFood Cron] Erro na empresa ${empresa.id}:`, error);
-        results.push({ empresaId: empresa.id, error: 'Erro no processamento' });
+        results.push({ empresaId: empresa.id, status: 'failed', error: 'Erro no processamento' });
       }
     }
 
+    const failedCompanies = results.filter(result => result.status === 'failed').length;
     return NextResponse.json({
-      success: true,
+      success: failedCompanies === 0 && partialCompanies === 0,
+      failedCompanies,
+      partialCompanies,
+      totalPendingEvents,
       totalNewOrders,
       empresasProcessadas: empresas.length,
       results,

@@ -39,7 +39,8 @@ const quote = { subtotal: 40, desconto: 0, taxaEntrega: 8, total: 48, taxaEntreg
 beforeEach(() => {
   jest.clearAllMocks();
   find.mockResolvedValue(company);
-  (pg.findOne as jest.Mock).mockResolvedValue(null);
+  (pg.findOne as jest.Mock).mockReset().mockImplementation(async (table: string) =>
+    table === 'pagamentos_config' ? { mp_access_token: 'token-ficticio-qa' } : null);
   (pg.listAll as jest.Mock).mockResolvedValue([]);
   create.mockResolvedValue({ id: 17 });
   (pg.list as jest.Mock).mockResolvedValue({ list: [] });
@@ -156,7 +157,8 @@ describe('horários do checkout público', () => {
   });
 
   test('fechamento manual sem reabertura impede mesmo se alguém cadastrar horários depois', async () => {
-    (pg.findOne as jest.Mock).mockResolvedValue({ fechado_manual_ate: '2999-12-31T00:00:00' });
+    (pg.findOne as jest.Mock).mockImplementation(async (table: string) =>
+      table === 'pagamentos_config' ? { mp_access_token: 'token-ficticio-qa' } : { fechado_manual_ate: '2999-12-31T00:00:00' });
     (pg.listAll as jest.Mock).mockResolvedValue(friday);
     expect(await createPublicOrder({ ...pickup, dataAgendamento: opening })).toMatchObject({
       success: false, availability: { aberto: false, proximaAbertura: null },

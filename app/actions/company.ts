@@ -6,6 +6,7 @@ import { encrypt, decrypt } from '@/lib/session';
 import { getMe, requireAdmin } from '@/lib/session-server';
 import { CompanyUpdateSchema } from '@/lib/validations';
 import { pg } from '@/lib/postgres';
+import { updateStorePaymentSettings } from '@/lib/store-payment-settings';
 import { EMPRESAS_TABLE, CONFIGURACOES_LOJA_TABLE } from '@/lib/tables';
 
 /**
@@ -70,6 +71,21 @@ export async function getOnboardingCompany() {
 export async function updateCompany(data: any) {
     try {
         const user = await requireAdmin();
+
+        const fields = Object.keys(data);
+        const paymentFields = ['pagamento_integrado', 'aceita_dinheiro'];
+        if (fields.some(field => paymentFields.includes(field))) {
+            if (fields.some(field => !paymentFields.includes(field) || typeof data[field] !== 'boolean')) {
+                return { success: false, error: 'Altere as opções de pagamento separadamente e selecione valores válidos.' };
+            }
+
+            const saved = await updateStorePaymentSettings(user.empresaId, data);
+            if (saved.success) {
+                revalidatePath('/dashboard/settings');
+                revalidatePath('/menu/[slug]', 'page');
+            }
+            return saved;
+        }
 
         // 1. Separar dados da logo e banner para a nova tabela
         const { logo, banner, ...companyData } = data;

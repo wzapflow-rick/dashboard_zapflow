@@ -1,8 +1,7 @@
 import { pg } from '@/lib/postgres';
 
 /**
- * Saude das instancias Evolution, usada pelo watchdog para detectar sessoes
- * "zumbis" (conectadas, mas sem entregar eventos ao webhook).
+ * Histórico de eventos, estados observados e tentativas de reparo das instâncias.
  *
  * Tabela (criar manualmente no pgAdmin):
  *   CREATE TABLE IF NOT EXISTS evolution_instance_health (
@@ -63,26 +62,46 @@ export async function getInstanceHealthMap(): Promise<Map<string, InstanceHealth
 }
 
 /**
- * Salva o estado visto pelo watchdog. Na primeira vez, usa "agora" como base
- * de ultimo_evento para nao reiniciar instancias recem-monitoradas.
+ * Reserva uma tentativa de reparo antes da chamada externa. O UPSERT
+ * concorrente decide pelo relógio do banco, sem manter conexão ou transação
+ * presa durante a operação na Evolution.
  */
-export async function saveInstanceState(
-    instancia: string,
-    estado: string,
-    opts: { restarted?: boolean } = {}
-): Promise<void> {
+export async function claimInstanceRestart(instancia: string, cooldownMinutes: number) {
+    try {
+        const rows = await pg.raw<{ restarts_seguidos: number }>(
+            `INSERT INTO evolution_instance_health
+               (instancia, ultimo_evento, ultimo_restart, restarts_seguidos, atualizado_em)
+             VALUES ($1, now(), now(), 1, now())
+             ON CONFLICT (instancia) DO UPDATE
+               SET ultimo_restart = now(),
+                   restarts_seguidos = evolution_instance_health.restarts_seguidos + 1,
+                   atualizado_em = now()
+               WHERE evolution_instance_health.ultimo_restart IS NULL
+                  OR evolution_instance_health.ultimo_restart <= now() - ($2::int * interval '1 minute')
+             RETURNING restarts_seguidos`,
+            [instancia, cooldownMinutes],
+        );
+        if (rows.length === 0) return { outcome: 'cooldown' } as const;
+        return { outcome: 'claimed', attempts: rows[0].restarts_seguidos } as const;
+    } catch {
+        console.warn('[evolution-health] Não foi possível reservar a tentativa de reparo');
+        return { outcome: 'unavailable' } as const;
+    }
+}
+
+/**
+ * Salva apenas o estado observado, sem mudar a reserva de reparo.
+ * Na primeira observação, usa "agora" como base de ultimo_evento.
+ */
+export async function saveInstanceState(instancia: string, estado: string): Promise<void> {
     try {
         await pg.raw(
-            `INSERT INTO evolution_instance_health
-               (instancia, ultimo_evento, ultimo_estado, ultimo_restart, restarts_seguidos, atualizado_em)
-             VALUES ($1, now(), $2, CASE WHEN $3::boolean THEN now() END, CASE WHEN $3::boolean THEN 1 ELSE 0 END, now())
+            `INSERT INTO evolution_instance_health (instancia, ultimo_evento, ultimo_estado, atualizado_em)
+             VALUES ($1, now(), $2, now())
              ON CONFLICT (instancia) DO UPDATE
                SET ultimo_estado = EXCLUDED.ultimo_estado,
-                   ultimo_restart = CASE WHEN $3::boolean THEN now() ELSE evolution_instance_health.ultimo_restart END,
-                   restarts_seguidos = CASE WHEN $3::boolean THEN evolution_instance_health.restarts_seguidos + 1
-                                            ELSE evolution_instance_health.restarts_seguidos END,
                    atualizado_em = now()`,
-            [instancia, estado, Boolean(opts.restarted)]
+            [instancia, estado],
         );
     } catch (error: any) {
         console.warn(`[evolution-health] Falha ao salvar estado de ${instancia}: ${error?.message}`);

@@ -13,12 +13,12 @@ import {
   changePlan,
   cancelSubscription,
   generatePixPayment,
-  getMPPublicKeyForSubscription,
   type Subscription,
   type Invoice
 } from '@/app/actions/subscription';
 import { SUBSCRIPTION_PLANS, type SubscriptionPlanId, normalizePlanName } from '@/lib/constants';
-import { hasRecurringPreapproval, isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
+import { ChangeCardDialog } from './change-card-dialog';
+import { canUpdateSubscriptionCard, hasRecurringPreapproval, isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 
 // ============================================================
 // COMPONENTE PRINCIPAL
@@ -174,7 +174,15 @@ export default function SubscriptionPage() {
   );
   const currentPlan = normalizePlanName(subscription?.plano);
   const isFromTrial = isPartnershipTrial(subscription);
-  const hasCard = /^\d{4}$/.test(subscription?.cartao_ultimos_digitos || '');
+  const canChangeCard = canUpdateSubscriptionCard(subscription);
+  const paymentBrand = subscription?.cartao_bandeira?.toLowerCase();
+  const hasCard = !isFromTrial && !['pix', 'tria', 'trial'].includes(paymentBrand || '')
+    && /^\d{4}$/.test(subscription?.cartao_ultimos_digitos || '');
+  const paymentSummary = hasCard
+    ? `Cartão final ${subscription?.cartao_ultimos_digitos}`
+    : subscription?.status === 'authorized' && hasRecurringPreapproval(subscription)
+      ? 'Recorrência ativa no Mercado Pago'
+      : 'Nenhum cartão cadastrado';
 
   function getDisplayPrice(plan: { id: string; price: number }): number {
     return resolveSubscriptionPrice(plan.id, subscription) ?? plan.price;
@@ -215,7 +223,7 @@ export default function SubscriptionPage() {
                 </h2>
                 <p className="text-white/70 font-medium">
                   Valor: {formatCurrency(subscription.valor)}
-                  {hasCard ? ` • Cartão final ${subscription.cartao_ultimos_digitos}` : ' • Nenhum cartão cadastrado'}
+                  {` • ${paymentSummary}`}
                 </p>
               </div>
               {!isFromTrial && <div className="flex gap-3 shrink-0">
@@ -343,7 +351,7 @@ export default function SubscriptionPage() {
           </p>
 
           {/* Payment Methods */}
-          {subscription && hasCard && (
+          {subscription && canChangeCard && (
             <section className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800/60 shadow-sm overflow-hidden">
               <div className="p-6 border-b border-slate-100 dark:border-zinc-800/60 flex justify-between items-center">
                 <h4 className="font-bold text-slate-800 dark:text-white">Métodos de Pagamento</h4>
@@ -362,9 +370,11 @@ export default function SubscriptionPage() {
                     </div>
                     <div>
                       <p className="font-bold text-slate-900 dark:text-white">
-                        {subscription.cartao_bandeira?.toUpperCase() || 'Cartão'} final {subscription.cartao_ultimos_digitos}
+                        {hasCard
+                          ? `${subscription.cartao_bandeira?.toUpperCase() || 'Cartão'} final ${subscription.cartao_ultimos_digitos}`
+                          : 'Recorrência no Mercado Pago'}
                       </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">Cartão principal</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">{hasCard ? 'Cartão principal' : 'Final do cartão não informado'}</p>
                     </div>
                   </div>
                   <span className="text-xs font-bold text-emerald-600 bg-emerald-50 dark:bg-emerald-900/40 px-2 py-1 rounded uppercase">Principal</span>
@@ -454,6 +464,15 @@ export default function SubscriptionPage() {
               </div>
             </div>
           </div>
+        )}
+
+        {showCardModal && canChangeCard && (
+          <ChangeCardDialog onClose={() => setShowCardModal(false)} onSaved={warning => {
+            setShowCardModal(false);
+            if (warning) toast.warning(warning);
+            else toast.success('Cartão atualizado com sucesso!');
+            void loadData();
+          }} />
         )}
 
         {/* Modal: Cancelar Assinatura */}

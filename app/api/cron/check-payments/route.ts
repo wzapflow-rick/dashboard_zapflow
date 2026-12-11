@@ -3,6 +3,7 @@ import { pg } from '@/lib/postgres';
 import { blockCompany, updatePaymentStatus } from '@/lib/billing-admin';
 import { sendPaymentReminder, sendTrialExpiredMessage } from '@/lib/whatsapp';
 import { logCronRun } from '@/lib/cron-logger';
+import { readCronOrigin } from '@/lib/cron-origin';
 
 // Protege o endpoint com uma chave secreta
 const CRON_SECRET = process.env.CRON_SECRET;
@@ -212,6 +213,7 @@ async function handleCheckPayments(request: NextRequest) {
 
     await logCronRun({
       jobName: 'check-payments',
+      origin: readCronOrigin(request.headers),
       status: 'success',
       summary,
       durationMs: Date.now() - startedAt,
@@ -226,6 +228,7 @@ async function handleCheckPayments(request: NextRequest) {
     console.error('[Cron] Erro:', error);
     await logCronRun({
       jobName: 'check-payments',
+      origin: readCronOrigin(request.headers),
       status: 'error',
       summary: { error: error?.message ?? 'erro desconhecido' },
     });

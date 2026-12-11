@@ -18,7 +18,14 @@
 //
 // Referência: documentação do esquema rawbt: (a402d / RawBT).
 
+import { formatExpeditionOrderCreatedAt } from '@/lib/expedition-order-time';
+import type { getOrderFulfillment } from '@/lib/order-fulfillment';
 import type { LarguraPapel } from '@/lib/thermal-print';
+
+export const CANCELLED_TICKET_TITLE = 'PEDIDO CANCELADO';
+export const CANCELLED_TICKET_NOTE = 'Não preparar este pedido';
+export const SAVED_TICKET_TITLE = 'CÓPIA DE DADOS SALVOS';
+export const SAVED_TICKET_NOTE = 'Confira o status antes de preparar.';
 
 export const RAWBT_PACKAGE = 'ru.a402d.rawbtprinter';
 
@@ -85,13 +92,20 @@ export interface ReciboItem {
   qtd: number;
   preco: number;
   subtotal?: number;
+  componentes?: string[];
   observacao?: string;
 }
 
 export interface ReciboDados {
   empresaNome?: string;
   pedidoId?: string | number;
-  isDelivery?: boolean;
+  cancelado?: boolean;
+  dadosSalvos?: boolean;
+  criadoEm?: string | Date | null;
+  agendamentoLabel?: string;
+  fulfillment?: ReturnType<typeof getOrderFulfillment>;
+  mesaNumero?: number;
+  isDelivery?: boolean; // Compatibilidade com recibos que só distinguem entrega e retirada.
   clienteNome?: string;
   clienteTelefone?: string;
   endereco?: string;
@@ -107,30 +121,75 @@ export interface ReciboDados {
   troco?: number;
 }
 
+export function describeReceiptFulfillment(dados: Pick<ReciboDados, 'fulfillment' | 'isDelivery' | 'mesaNumero'>) {
+  const fulfillment = dados.fulfillment ?? (dados.isDelivery ? 'delivery' : 'retirada');
+  switch (fulfillment) {
+    case 'mesa':
+      return {
+        isDelivery: false,
+        badge: 'MESA',
+        location: dados.mesaNumero != null ? `Mesa ${dados.mesaNumero}: consumo no local` : 'Consumo no local',
+      };
+    case 'delivery':
+      return { isDelivery: true, badge: 'DELIVERY', location: null };
+    case 'retirada':
+      return { isDelivery: false, badge: 'RETIRADA', location: 'Retirada no balcão' };
+  }
+}
+
+export function formatReceiptOrderTime(value: ReciboDados['criadoEm']): string {
+  const time = formatExpeditionOrderCreatedAt(value);
+  return time ? `Pedido: ${time}` : 'Horário do pedido indisponível';
+}
+
+export function formatReceiptPaymentStatus(dados: Pick<ReciboDados, 'dadosSalvos' | 'statusPagamento'>): string | undefined {
+  if (!dados.statusPagamento) return undefined;
+  return dados.dadosSalvos ? `Último registro: ${dados.statusPagamento}` : dados.statusPagamento;
+}
+
 // Monta o cupom em texto puro, formatado por colunas para a largura do papel.
 export function buildReceiptText(dados: ReciboDados, largura: LarguraPapel): string {
+  const atendimento = describeReceiptFulfillment(dados);
   const W = colunas(largura);
   const out: string[] = [];
 
   // Cabeçalho
-  out.push(centro((dados.empresaNome || 'PEDIDO').toUpperCase(), W));
-  out.push(centro(new Date().toLocaleString('pt-BR'), W));
+  // Nomes de loja longos não devem ser cortados no papel de 58 mm.
+  const storeName = (dados.empresaNome?.trim() || 'PEDIDO').toUpperCase();
+  const storeLines = quebra(storeName, W).split('\n');
+  for (const line of storeLines) {
+    for (let start = 0; start < line.length; start += W) out.push(centro(line.slice(start, start + W), W));
+  }
+  out.push(centro(formatReceiptOrderTime(dados.criadoEm), W));
+  if (dados.agendamentoLabel) {
+    out.push(...quebra(dados.agendamentoLabel, W).split('\n').map(line => centro(line, W)));
+  }
   out.push('');
-  out.push(centro(dados.isDelivery ? '* DELIVERY *' : '* RETIRADA *', W));
+  out.push(centro(`* ${atendimento.badge} *`, W));
   out.push('');
   out.push(centro('PEDIDO', W));
   out.push(centro(`#${dados.pedidoId ?? ''}`, W));
+  if (dados.dadosSalvos) {
+    out.push(linha(W, '='));
+    out.push(centro(SAVED_TICKET_TITLE, W));
+    out.push(...quebra(SAVED_TICKET_NOTE, W).split('\n').map(line => centro(line, W)));
+  }
+  if (dados.cancelado) {
+    out.push(linha(W, '='));
+    out.push(centro(CANCELLED_TICKET_TITLE, W));
+    out.push(centro(CANCELLED_TICKET_NOTE, W));
+  }
   out.push(linha(W));
 
   // Cliente
   out.push(centro('CLIENTE', W));
   out.push(quebra(`Nome: ${dados.clienteNome || 'Cliente'}`, W));
   out.push(quebra(`Tel: ${dados.clienteTelefone || '-'}`, W));
-  if (dados.isDelivery) {
+  if (atendimento.isDelivery) {
     const end = `${dados.endereco || ''}${dados.bairro ? ` - ${dados.bairro}` : ''}`;
     out.push(quebra(`End: ${end}`, W));
-  } else {
-    out.push('Retirada no balcao');
+  } else if (atendimento.location) {
+    out.push(quebra(atendimento.location, W));
   }
   out.push(linha(W));
 
@@ -146,6 +205,9 @@ export function buildReceiptText(dados: ReciboDados, largura: LarguraPapel): str
     // coloca o preço à direita da primeira linha
     linhasNome[0] = duasColunas(linhasNome[0], preco, W);
     out.push(linhasNome.join('\n'));
+    for (const componente of item.componentes ?? []) {
+      out.push(quebra(`+ ${componente}`, W, '  '));
+    }
     if (item.observacao) {
       out.push(quebra(`  > ${item.observacao}`, W, '  '));
     }
@@ -168,12 +230,13 @@ export function buildReceiptText(dados: ReciboDados, largura: LarguraPapel): str
     out.push(duasColunas('Desconto', `-${money(dados.desconto)}`, W));
   }
   out.push(linha(W, '='));
-  out.push(duasColunas('TOTAL', money(dados.total ?? 0), W));
+  out.push(duasColunas('TOTAL', dados.total == null ? 'Nao disponivel' : money(dados.total), W));
   out.push(linha(W, '='));
 
   // Pagamento
   out.push(quebra(`Pagamento: ${dados.formaPagamento || 'Nao informado'}`, W));
-  if (dados.statusPagamento) out.push(quebra(dados.statusPagamento, W));
+  const paymentStatus = formatReceiptPaymentStatus(dados);
+  if (paymentStatus) out.push(quebra(paymentStatus, W));
   if (dados.formaPagamento?.toLowerCase() === 'dinheiro' && dados.troco) {
     out.push(quebra(`Troco para: ${money(dados.troco)}`, W));
   }
@@ -262,6 +325,9 @@ export function buildTableReceiptText(dados: ReciboMesa, largura: LarguraPapel):
         const linhasNome = quebra(`${item.qtd}x ${item.nome}`, nomeLargura).split('\n');
         linhasNome[0] = duasColunas(linhasNome[0], preco, W);
         out.push(linhasNome.join('\n'));
+        for (const componente of item.componentes ?? []) {
+          out.push(quebra(`+ ${componente}`, W, '  '));
+        }
         if (item.observacao) {
           out.push(quebra(`  > ${item.observacao}`, W, '  '));
         }

@@ -21,7 +21,14 @@ export function isPartnershipTrial(subscription: SubscriptionPriceContext | null
 export function hasRecurringPreapproval(subscription: SubscriptionPriceContext | null | undefined): boolean {
   const id = subscription?.mp_subscription_id?.trim();
   // O Pix mensal grava o ID numérico do pagamento na mesma coluna da recorrência.
-  return !!id && !id.startsWith('trial_') && !/^\d+$/.test(id) && !isPartnershipTrial(subscription);
+  return !!id && !id.startsWith('trial_') && !id.startsWith('pix_') && !/^\d+$/.test(id) && !isPartnershipTrial(subscription);
+}
+
+export function canUpdateSubscriptionCard(
+  subscription: (SubscriptionPriceContext & { status?: string | null }) | null | undefined,
+): boolean {
+  return (subscription?.status === 'authorized' || subscription?.status === 'active')
+    && hasRecurringPreapproval(subscription);
 }
 
 export function resolveSubscriptionPrice(planId: string, subscription?: SubscriptionPriceContext | null): number | null {

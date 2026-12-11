@@ -54,7 +54,9 @@ async function loadPublicMenu(slug: string) {
             pg.listAll(PRODUTOS_TABLE, { where: { empresa_id: empresaId } }).catch(() => []),
             pg.listAll(GRUPOS_COMPLEMENTOS_TABLE, { where: { empresa_id: empresaId } }).catch(() => []),
             pg.listAll(COMPLEMENTOS_TABLE, { where: { empresa_id: empresaId } }).catch(() => []),
-            pg.findOne(LOYALTY_CONFIG_TABLE, { where: { empresa_id: empresaId } }).catch(() => null),
+            getPlanAccess(planoAtivo).features.loyalty
+                ? pg.findOne(LOYALTY_CONFIG_TABLE, { where: { empresa_id: empresaId } }).catch(() => null)
+                : Promise.resolve(null),
             // Antes carregava os metadados de TODAS as empresas a cada acesso.
             pg.raw<any>(
                 `SELECT * FROM "${PRODUTOS_METADADOS_TABLE}"

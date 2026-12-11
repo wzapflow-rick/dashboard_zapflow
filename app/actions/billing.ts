@@ -87,7 +87,7 @@ export async function getBillingStatus(empresaId: number): Promise<BillingStatus
       cartao_ultimos_digitos: row.assinatura_cartao_ultimos_digitos || null,
     };
   } catch (error) {
-    console.error('[Billing] Erro ao buscar status:', error);
+    console.error('[Billing] Erro ao buscar status');
     return null;
   }
 }
@@ -162,8 +162,7 @@ export async function generatePixPayment(empresaId: number, plano: SubscriptionP
     });
 
     if (!response.ok) {
-      const errorData = await response.json();
-      console.error('[Billing] Erro MP PIX:', errorData);
+      console.error('[Billing] Erro MP PIX:', response.status);
       return { success: false, error: 'Erro ao gerar PIX' };
     }
 
@@ -176,7 +175,7 @@ export async function generatePixPayment(empresaId: number, plano: SubscriptionP
       valor: valorCobranca,
     };
   } catch (error: any) {
-    console.error('[Billing] Erro ao gerar PIX:', error);
+    console.error('[Billing] Erro ao gerar PIX');
     return { success: false, error: error.message };
   }
 }
@@ -248,8 +247,7 @@ export async function generateCheckoutLink(empresaId: number) {
     });
 
     if (!response.ok) {
-      const errorData = await response.json();
-      console.error('[Billing] Erro MP checkout:', errorData);
+      console.error('[Billing] Erro MP checkout:', response.status);
       return { success: false, error: 'Erro ao gerar checkout' };
     }
 
@@ -262,7 +260,7 @@ export async function generateCheckoutLink(empresaId: number) {
       valor: valorCobranca,
     };
   } catch (error: any) {
-    console.error('[Billing] Erro ao gerar checkout:', error);
+    console.error('[Billing] Erro ao gerar checkout');
     return { success: false, error: error.message };
   }
 }

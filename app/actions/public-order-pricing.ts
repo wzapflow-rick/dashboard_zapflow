@@ -1,6 +1,7 @@
 import type { ComplementoPedido } from '@/lib/types/domain';
 import { getCouponForSubtotal } from '@/lib/checkout-coupon';
 import { pg } from '@/lib/postgres';
+import { CheckoutLoyaltyUnavailable, hasCompanyLoyalty } from '@/lib/loyalty-access';
 import { calculateDeliveryFee, geocodeAddress } from './delivery';
 import {
   COMPLEMENTOS_TABLE,
@@ -62,9 +63,10 @@ export async function calculatePublicOrderPricing(input: {
   itens: InputItem[];
   cupomCodigo?: string;
   pontosUsados?: number;
+  includeLoyalty?: boolean;
 }) {
   const empresaId = Number(input.empresaId);
-  const [products, groups, options, links, metadata, loyaltyConfig, points, baseItems] = await Promise.all([
+  const [products, groups, options, links, metadata, savedLoyaltyConfig, baseItems] = await Promise.all([
     pg.listAll(PRODUTOS_TABLE, { where: { empresa_id: empresaId } }),
     pg.listAll(GRUPOS_COMPLEMENTOS_TABLE, { where: { empresa_id: empresaId } }).catch(() => []),
     pg.listAll(COMPLEMENTOS_TABLE, { where: { empresa_id: empresaId } }).catch(() => []),
@@ -73,12 +75,9 @@ export async function calculatePublicOrderPricing(input: {
       `SELECT * FROM "${PRODUTOS_METADADOS_TABLE}" WHERE produto_id::text IN (SELECT id::text FROM "${PRODUTOS_TABLE}" WHERE empresa_id = $1)`,
       [empresaId]
     ).catch(() => []),
-    pg.findOne(LOYALTY_CONFIG_TABLE, { where: { empresa_id: empresaId } }).catch(() => null),
-    Number(input.pontosUsados || 0) > 0
-      ? pg.findOne(LOYALTY_POINTS_TABLE, {
-          where: { cliente_telefone: String(input.telefone).replace(/\D/g, ''), empresa_id: empresaId },
-        })
-      : Promise.resolve(null),
+    input.includeLoyalty === false
+      ? Promise.resolve(null)
+      : pg.findOne(LOYALTY_CONFIG_TABLE, { where: { empresa_id: empresaId } }).catch(() => null),
     input.itens.some(item => Array.isArray(item.sabores) && item.sabores.length > 0)
       ? pg.listAll(ITENS_BASE_TABLE, { where: { empresa_id: empresaId } }).catch(() => [])
       : Promise.resolve([]),
@@ -243,11 +242,18 @@ export async function calculatePublicOrderPricing(input: {
     : null;
   const couponDiscount = coupon?.desconto ?? 0;
 
+  const loyaltyConfig = savedLoyaltyConfig?.ativo === true && await hasCompanyLoyalty(empresaId)
+    ? savedLoyaltyConfig
+    : null;
   const requestedPoints = Math.floor(Number(input.pontosUsados || 0));
   let pointsUsed = 0;
   let pointsDiscount = 0;
   if (requestedPoints > 0) {
+    if (!loyaltyConfig) throw new CheckoutLoyaltyUnavailable();
     const config = loyaltyConfig as any;
+    const points = await pg.findOne(LOYALTY_POINTS_TABLE, {
+      where: { cliente_telefone: String(input.telefone).replace(/\D/g, ''), empresa_id: empresaId },
+    });
     const accumulated = asNumber((points as any)?.pontos_acumulados);
     const spent = asNumber((points as any)?.pontos_gastos);
     const available = Math.max(0, accumulated - spent);

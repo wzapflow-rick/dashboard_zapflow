@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
+import { usePlanAccess } from '@/components/dashboard-layout';
 import {
   X,
   ChevronRight,
@@ -23,13 +24,17 @@ import {
   Sparkles
 } from 'lucide-react';
 
+type TutorialFeature = 'coupons' | 'loyalty';
+type TutorialDetail = string | { text: string; requires: TutorialFeature };
+
 interface TutorialStep {
   id: string;
   title: string;
   description: string;
   icon: React.ElementType;
   color: string;
-  details: string[];
+  details: TutorialDetail[];
+  requires?: TutorialFeature;
   tip?: string;
 }
 
@@ -44,7 +49,8 @@ const tutorialSteps: TutorialStep[] = [
       'Cardápio digital com carrinho de compras',
       'Kanban de pedidos em tempo real',
       'Sistema de entregadores',
-      'Cupons e programa de fidelidade',
+      { text: 'Cupons de desconto', requires: 'coupons' },
+      { text: 'Programa de fidelidade por pontos', requires: 'loyalty' },
       'Notificações automáticas via WhatsApp'
     ],
     tip: 'Este tutorial explica cada parte do painel. Você pode acessá-lo novamente em Configurações > Ajuda.'
@@ -117,13 +123,15 @@ const tutorialSteps: TutorialStep[] = [
       '🌐 Acessível via link único (seudominio.com/menu/seu-slug)',
       '🛒 Carrinho de compras integrado',
       '💳 Checkout direto sem WhatsApp',
-      '🎫 Aplicação de cupons e pontos',
+      { text: '🎫 Aplicação de cupons', requires: 'coupons' },
+      { text: '⭐ Resgate de pontos de fidelidade', requires: 'loyalty' },
       '🛵 Opção de delivery ou retirada'
     ],
     tip: 'Seu link do cardápio aparece na tela inicial do Dashboard.'
   },
   {
     id: 'coupons',
+    requires: 'coupons',
     title: 'Cupons de Desconto',
     description: 'Crie promoções para atrair clientes.',
     icon: Ticket,
@@ -139,6 +147,7 @@ const tutorialSteps: TutorialStep[] = [
   },
   {
     id: 'loyalty',
+    requires: 'loyalty',
     title: 'Programa de Fidelidade',
     description: 'Premie clientes recorrentes com pontos.',
     icon: Award,
@@ -160,7 +169,7 @@ const tutorialSteps: TutorialStep[] = [
     details: [
       '📋 Lista completa de clientes',
       '📱 Telefone, endereço e histórico',
-      '⭐ Pontos de fidelidade acumulados',
+      { text: '⭐ Pontos de fidelidade acumulados', requires: 'loyalty' },
       '🏷️ Identificação de clientes recorrentes',
       '🔔 Notificações de aniversário'
     ],
@@ -176,7 +185,8 @@ const tutorialSteps: TutorialStep[] = [
       '🏪 Dados da loja e horário de funcionamento',
       '🛵 Configurações de entrega e taxa',
       '👨‍🍳 Entregadores e comissões',
-      '🎫 Cupons e fidelidade',
+      { text: '🎫 Cupons de desconto', requires: 'coupons' },
+      { text: '⭐ Configuração do programa de fidelidade', requires: 'loyalty' },
       '🔔 Notificações WhatsApp',
       '🔒 Segurança e senha'
     ],
@@ -187,6 +197,8 @@ const tutorialSteps: TutorialStep[] = [
 const SEEN_KEY = 'zapflow_onboarding_seen';
 
 export default function OnboardingTutorial() {
+  const { features: access } = usePlanAccess();
+  const steps = tutorialSteps.filter(step => !step.requires || access[step.requires]);
   const [show, setShow] = useState(false);
   const [currentStep, setCurrentStep] = useState(0);
   const [hasSeenTutorial, setHasSeenTutorial] = useState(false);
@@ -236,10 +248,14 @@ export default function OnboardingTutorial() {
     );
   }
 
-  const step = tutorialSteps[currentStep];
+  const stepIndex = Math.min(currentStep, steps.length - 1);
+  const step = steps[stepIndex];
+  const details = step.details.flatMap(detail =>
+    typeof detail === 'string' ? [detail] : access[detail.requires] ? [detail.text] : []
+  );
   const Icon = step.icon;
-  const isLastStep = currentStep === tutorialSteps.length - 1;
-  const isFirstStep = currentStep === 0;
+  const isLastStep = stepIndex === steps.length - 1;
+  const isFirstStep = stepIndex === 0;
 
   return (
     <AnimatePresence>
@@ -300,7 +316,7 @@ export default function OnboardingTutorial() {
                 animate={{ opacity: 1, x: 0 }}
                 className="space-y-3"
               >
-                {step.details.map((detail, index) => (
+                {details.map((detail, index) => (
                   <motion.div
                     key={index}
                     initial={{ opacity: 0, x: 20 }}
@@ -329,12 +345,12 @@ export default function OnboardingTutorial() {
 
               {/* Progress indicator */}
               <div className="flex items-center justify-center gap-1 mt-6">
-                {tutorialSteps.map((_, index) => (
+                {steps.map((_, index) => (
                   <div
                     key={index}
-                    className={`h-2 rounded-full transition-all ${index === currentStep
+                    className={`h-2 rounded-full transition-all ${index === stepIndex
                         ? 'w-8 bg-purple-500'
-                        : index < currentStep
+                        : index < stepIndex
                           ? 'w-2 bg-purple-300'
                           : 'w-2 bg-slate-200'
                       }`}
@@ -353,7 +369,7 @@ export default function OnboardingTutorial() {
                   </button>
                 ) : (
                   <button
-                    onClick={() => setCurrentStep(prev => prev - 1)}
+                    onClick={() => setCurrentStep(stepIndex - 1)}
                     className="flex items-center gap-1 text-slate-600 hover:text-slate-900 font-medium"
                   >
                     <ChevronLeft className="size-4" />
@@ -371,7 +387,7 @@ export default function OnboardingTutorial() {
                   </button>
                 ) : (
                   <button
-                    onClick={() => setCurrentStep(prev => prev + 1)}
+                    onClick={() => setCurrentStep(stepIndex + 1)}
                     className="flex items-center gap-1 px-4 py-2 bg-purple-500 text-white rounded-xl font-medium hover:bg-purple-600 transition-colors"
                   >
                     Próximo
