@@ -90,6 +90,30 @@ describe('Validation Schemas', () => {
   });
 
   describe('CouponSchema', () => {
+    const base = { codigo: 'PROMO', tipo: 'valor_fixo', valor: 20 } as const;
+
+    it.each([{}, { data_inicio: null, data_fim: '', limite_uso: '   ' }])(
+      'normaliza datas opcionais e não impõe limite quando omitido ou em branco (%j)',
+      optionalFields => {
+        const data = CouponSchema.parse({ ...base, ...optionalFields });
+        expect(data).toMatchObject({ data_inicio: null, data_fim: null });
+        expect(data.limite_uso).toBeUndefined();
+      },
+    );
+
+    it('preserva datas válidas e converte um limite inteiro informado', () => {
+      const data = CouponSchema.parse({
+        ...base, data_inicio: ' 2026-12-12 ', data_fim: '2026-12-13', limite_uso: '3',
+      });
+      expect(data).toMatchObject({ data_inicio: '2026-12-12', data_fim: '2026-12-13', limite_uso: 3 });
+    });
+
+    it.each([0, -1, 1.5, 'inválido'])('continua recusando limite inválido (%j)', limite_uso => {
+      const result = CouponSchema.safeParse({ ...base, limite_uso });
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error.issues[0]?.path).toEqual(['limite_uso']);
+    });
+
     it('should validate valid coupon', () => {
       const result = CouponSchema.safeParse({
         codigo: 'PROMO20',

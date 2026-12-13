@@ -244,6 +244,21 @@ suite('saudação automática: modo humano e horários em PostgreSQL', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  test('a saudação marca a ficha da loja da conversa sem atualizar outra loja com o mesmo telefone', async () => {
+    const telefone = '5511900000141';
+    await pg.query(`INSERT INTO clientes (empresa_id, telefone, modo_robo) VALUES
+      (11, $1, true), (22, $1, true)`, [telefone]);
+    expect(await (await incoming('qa_b', telefone + '@s.whatsapp.net')).json())
+      .toMatchObject({ messages_sent: 1 });
+    const fichas = await pg.raw(
+      'SELECT empresa_id, ultimo_contato_bot FROM clientes WHERE telefone = $1 ORDER BY empresa_id', [telefone],
+    );
+    expect(fichas).toEqual([
+      { empresa_id: 11, ultimo_contato_bot: null },
+      { empresa_id: 22, ultimo_contato_bot: expect.any(Date) },
+    ]);
+  });
+
   test('um LID sem telefone alternativo não é confundido com telefone, mas um LID salvo exatamente é respeitado', async () => {
     await pg.query(`INSERT INTO clientes (empresa_id, telefone, modo_robo) VALUES
       (22, '11900000102', false), (22, '988001001@lid', false)`);

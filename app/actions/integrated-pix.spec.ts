@@ -144,10 +144,10 @@ test('o cliente não recebe confirmação pelo status do Kanban; depois da aprov
         }
         return { rows: [current] };
     });
-    expect(await hasPixPaymentConfirmation(7)).toBe(false);
-    expect(await confirmPublicOrderPayment(7)).toBe(true);
-    expect(await confirmPublicOrderPayment(7)).toBe(false);
-    expect(await hasPixPaymentConfirmation(7)).toBe(true);
+    expect(await hasPixPaymentConfirmation(7, '95df2ec8-85eb-4773-8e6f-ecb6ee5d3a20')).toBe(false);
+    expect(await confirmPublicOrderPayment(7, 1)).toBe(true);
+    expect(await confirmPublicOrderPayment(7, 1)).toBe(false);
+    expect(await hasPixPaymentConfirmation(7, '95df2ec8-85eb-4773-8e6f-ecb6ee5d3a20')).toBe(true);
     await updateOrderStatus(7, 'preparando');
     expect(query).toHaveBeenCalledWith(expect.stringContaining('UPDATE pedidos SET status'), [7, 1, 'preparando', 'pendente', expect.any(String)]);
 });

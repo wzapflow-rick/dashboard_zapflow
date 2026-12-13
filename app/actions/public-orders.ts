@@ -15,6 +15,7 @@ import { moveReleasedScheduledOrder, needsScheduleGuard } from '@/lib/scheduled-
 import { findSubmittedOrder, insertSubmittedOrder, orderAttempt } from '@/lib/order-retry';
 import { getMe } from '@/lib/session-server';
 import { assertCanMoveOrderWithPix, isPixPaymentApproved } from '@/lib/integrated-pix';
+import { isPixCheckoutKey } from '@/lib/pix-checkout-session';
 import { PIX_NOT_SUBMITTED } from '@/lib/pix-reservation-state';
 import { formatarHorarioPedido } from '@/lib/horarios';
 import { checkPublicOrderHours } from './public-order-hours';
@@ -489,52 +490,25 @@ async function notifyOwnerNewOrder(
     }
 }
 
-export async function checkOrderStatus(orderId: number) {
-    try {
-        const order = await pg.findById('pedidos', orderId) as any;
-        if (!order) return null;
-
-        return {
-            id: order.id,
-            status: order.status,
-            valor_total: order.valor_total,
-            criado_em: order.criado_em,
-        };
-    } catch (error) {
-        console.error('Erro ao verificar status:', error);
-        return null;
-    }
-}
-
-export async function getOrderStatus(orderId: number) {
-    try {
-        const order = await pg.findById('pedidos', orderId) as any;
-        return order?.status || null;
-    } catch (error) {
-        console.error('Erro ao buscar status do pedido:', error);
-        return null;
-    }
-}
-
-async function hasPublicPaymentConfirmation(orderId: number, method: 'pix' | 'cartao'): Promise<boolean> {
-    if (!Number.isInteger(orderId) || orderId <= 0) return false;
-    const result = await pg.query(
-        `SELECT status_pagamento
+async function readCheckoutPaymentState(orderId: number, checkoutKey: string, method: 'pix' | 'cartao') {
+    if (!Number.isSafeInteger(orderId) || orderId <= 0 || !isPixCheckoutKey(checkoutKey)) return null;
+    const result = await pg.query<{ status: string; status_pagamento: string | null }>(
+        `SELECT status, status_pagamento
            FROM pedidos
-          WHERE id = $1 AND origem = 'cardapio_publico'
-            AND COALESCE(NULLIF(forma_pagamento, ''), tipo_pagamento) = $2`,
-        [orderId, method],
+          WHERE id = $1 AND origem = 'cardapio_publico' AND chave_reenvio = $2
+            AND COALESCE(NULLIF(forma_pagamento, ''), tipo_pagamento) = $3`,
+        [orderId, checkoutKey, method],
     );
     const order = result.rows[0];
-    return !!order && isPixPaymentApproved(order);
+    return order ? { status: order.status, approved: isPixPaymentApproved(order) } : null;
 }
 
-export async function hasPixPaymentConfirmation(orderId: number): Promise<boolean> {
-    return hasPublicPaymentConfirmation(orderId, 'pix');
+export async function hasPixPaymentConfirmation(orderId: number, checkoutKey: string): Promise<boolean> {
+    return (await readCheckoutPaymentState(orderId, checkoutKey, 'pix'))?.approved ?? false;
 }
 
-export async function hasCardPaymentConfirmation(orderId: number): Promise<boolean> {
-    return hasPublicPaymentConfirmation(orderId, 'cartao');
+export async function getCheckoutCardOrderState(orderId: number, checkoutKey: string) {
+    return readCheckoutPaymentState(orderId, checkoutKey, 'cartao');
 }
 
 export async function updateOrderStatusPublic(orderId: number, status: string) {

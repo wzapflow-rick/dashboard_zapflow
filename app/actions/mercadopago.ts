@@ -104,16 +104,6 @@ export async function getMPPublicKey(empresaId?: number): Promise<string> {
     return (await getStorePaymentCredentials(empresaId))?.publicKey ?? '';
 }
 
-export async function getOrderPaymentId(orderId: number): Promise<string | null> {
-    try {
-        const order = await pg.findById('pedidos', orderId) as any;
-        return order?.payment_id ? String(order.payment_id) : null;
-    } catch (error) {
-        console.error('[MercadoPago] Erro ao buscar payment_id do pedido:', error);
-        return null;
-    }
-}
-
 export interface CreatePaymentInput {
     pedidoId: number;
     paymentMethodId: string;
@@ -141,6 +131,12 @@ export interface CreatePaymentResult {
 function ownsCheckoutPix(order: PedidoData, key: unknown): boolean {
     return order.origem === 'cardapio_publico' &&
         (order.forma_pagamento || order.tipo_pagamento) === 'pix' && isIntegratedPix(order) &&
+        isPixCheckoutKey(key) && order.chave_reenvio === key;
+}
+
+function ownsCheckoutCard(order: PedidoData, key: unknown): boolean {
+    return order.origem === 'cardapio_publico' &&
+        (order.forma_pagamento || order.tipo_pagamento) === 'cartao' &&
         isPixCheckoutKey(key) && order.chave_reenvio === key;
 }
 
@@ -221,7 +217,7 @@ async function readExistingCheckoutPix(order: PedidoData, includeQr = false): Pr
         }
         const pix = classifyCheckoutPix(payment);
         if (pix.state === 'approved') {
-            await confirmPublicOrderPayment(order.id, String(payment.id));
+            await confirmPublicOrderPayment(Number(order.id), Number(order.empresa_id), String(payment.id));
         } else if (canReplaceCheckoutPix(pix)) {
             await releaseVerifiedPixReservation(order, String(payment.id));
         }
@@ -348,17 +344,13 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
     try {
         const { pedidoId, paymentMethodId, token, issuerId, installationTerms, payerDocNumber, deviceId } = input;
 
-        const pedido = await pg.findById('pedidos', pedidoId) as PedidoData;
-
-        if (!pedido) {
-            return { success: false, error: paymentMethodId === 'pix'
-                ? 'Não foi possível confirmar esta tentativa de checkout.' : 'Pedido não encontrado' };
-        }
-
         const isPix = paymentMethodId === 'pix';
-        if ((isPix && !ownsCheckoutPix(pedido, input.checkoutKey)) ||
-            (!isPix && pedido.origem === 'cardapio_publico' && (pedido.forma_pagamento || pedido.tipo_pagamento) === 'pix')) {
-            return { success: false, error: 'Não foi possível confirmar esta tentativa de checkout.' };
+        const denied = { success: false, error: 'Não foi possível confirmar esta tentativa de checkout.' };
+        if (!Number.isSafeInteger(pedidoId) || pedidoId <= 0 || !isPixCheckoutKey(input.checkoutKey)) return denied;
+
+        const pedido = await pg.findById<PedidoData>('pedidos', pedidoId);
+        if (!pedido || !(isPix ? ownsCheckoutPix(pedido, input.checkoutKey) : ownsCheckoutCard(pedido, input.checkoutKey))) {
+            return denied;
         }
         if (isPix && pedido.status === 'cancelado') return { success: true, pix: { state: 'order_cancelled' } };
         if (isPix && pedido.status_pagamento === 'aprovado') return { success: true, pix: { state: 'approved' }, status: 'approved' };
@@ -392,7 +384,7 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
                 }
                 if (!canReplaceCheckoutPix(pix) || input.replacePixId !== pedido.payment_id) {
                     if (pix.state === 'approved') {
-                        await confirmPublicOrderPayment(pedidoId, pix.attemptId);
+                        await confirmPublicOrderPayment(pedidoId, Number(pedido.empresa_id), pix.attemptId);
                         return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
                     }
                     const current = await pg.findById<PedidoData>('pedidos', pedidoId);
@@ -417,7 +409,7 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
                 }
 
                 if (existingPayment.status === 'approved') {
-                    await confirmPublicOrderPayment(pedidoId);
+                    await confirmPublicOrderPayment(pedidoId, Number(pedido.empresa_id), String(existingPayment.id));
                 }
 
                 return {
@@ -610,19 +602,19 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
 
             const { rows } = await pg.query(
                 `UPDATE pedidos SET payment_id = $2, status_pagamento = $3
-                  WHERE id = $1 AND payment_id::text IS NOT DISTINCT FROM $4::text
+                  WHERE id = $1 AND empresa_id = $7 AND payment_id::text IS NOT DISTINCT FROM $4::text
                     AND status IS DISTINCT FROM 'cancelado' AND status_pagamento IS DISTINCT FROM 'aprovado'
                     AND ($5::boolean IS FALSE OR status_pagamento = $6)
                   RETURNING id`,
                 [pedidoId, String(mpPayment.id), PIX_AWAITING_PROVIDER, pedido.payment_id ?? null,
-                    reservedReplacement, PIX_RESERVATION_RENEWING],
+                    reservedReplacement, PIX_RESERVATION_RENEWING, pedido.empresa_id],
             );
             if (!rows.length) {
                 return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
             }
             const pix = classifyCheckoutPix(mpPayment);
             if (pix.state === 'approved') {
-                await confirmPublicOrderPayment(pedidoId, pix.attemptId);
+                await confirmPublicOrderPayment(pedidoId, Number(pedido.empresa_id), pix.attemptId);
                 return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
             }
             if (canReplaceCheckoutPix(pix)) await releaseVerifiedPixReservation(pedido, String(mpPayment.id));
@@ -635,11 +627,11 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
                     WHEN $3 OR status_pagamento = 'aprovado' THEN status_pagamento
                     ELSE 'pendente'
                 END
-              WHERE id = $1`,
-            [pedidoId, String(mpPayment.id), mpPayment.status === 'approved' || paymentMethodId === 'pix'],
+              WHERE id = $1 AND empresa_id = $4`,
+            [pedidoId, String(mpPayment.id), mpPayment.status === 'approved' || paymentMethodId === 'pix', pedido.empresa_id],
         );
         if (mpPayment.status === 'approved') {
-            await confirmPublicOrderPayment(pedidoId);
+            await confirmPublicOrderPayment(pedidoId, Number(pedido.empresa_id), String(mpPayment.id));
         }
 
         return {
@@ -657,47 +649,39 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
     }
 }
 
-export async function getPaymentStatus(paymentId: number): Promise<{
+export async function getCheckoutCardPaymentStatus(orderId: number, checkoutKey: string, paymentId: number): Promise<{
     success: boolean;
     status?: string;
     statusDetail?: string;
     error?: string;
 }> {
+    const unavailable = { success: false, error: 'Não foi possível consultar esta tentativa de pagamento.' };
     try {
-        // Para o status, precisamos saber de qual empresa é o pagamento para usar o token correto
-        // Buscamos o pedido pelo payment_id
-        const order = await pg.findOne('pedidos', {
-            where: { payment_id: String(paymentId) }
-        }) as any;
+        if (!Number.isSafeInteger(orderId) || orderId <= 0 || !isPixCheckoutKey(checkoutKey) ||
+            !Number.isSafeInteger(paymentId) || paymentId <= 0) return unavailable;
 
-        let accessToken = MP_ACCESS_TOKEN_FALLBACK;
-        if (order?.empresa_id) {
-            const creds = await getCompanyMPCredentials(order.empresa_id);
-            accessToken = creds.accessToken;
+        // A autorização vem da chave do checkout. Nunca procure uma cobrança solta
+        // nem use a credencial da plataforma para uma cobrança sem pedido.
+        const where = { id: orderId, chave_reenvio: checkoutKey, origem: 'cardapio_publico', payment_id: String(paymentId) };
+        const order = await pg.findOne<PedidoData>('pedidos', { where });
+        if (!order || !ownsCheckoutCard(order, checkoutKey) ||
+            String(order.payment_id) !== String(paymentId) || order.status === 'cancelado') return unavailable;
+
+        const { accessToken } = await getCompanyMPCredentials(order.empresa_id);
+        const payment = await fetchOrderPayment(String(order.payment_id), accessToken);
+        if (String(payment.id) !== String(order.payment_id) || payment.external_reference !== String(order.id) ||
+            !payment.payment_method_id || payment.payment_method_id === 'pix') return unavailable;
+
+        if (payment.status === 'approved') {
+            await confirmPublicOrderPayment(orderId, Number(order.empresa_id), String(payment.id));
         }
+        const current = await pg.findOne<PedidoData>('pedidos', { where: { ...where, empresa_id: order.empresa_id } });
+        if (!current || current.status === 'cancelado' ||
+            (payment.status === 'approved' && current.status_pagamento !== 'aprovado')) return unavailable;
 
-        const mpResponse = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
-            headers: {
-                'Authorization': `Bearer ${accessToken}`,
-            },
-        });
-
-        if (!mpResponse.ok) {
-            return { success: false, error: 'Erro ao buscar pagamento' };
-        }
-
-        const payment = await mpResponse.json() as MPPaymentResponse;
-        if (payment.status === 'approved' && order?.id && payment.payment_method_id !== 'pix') {
-            await confirmPublicOrderPayment(Number(order.id), String(payment.id));
-        }
-
-        return {
-            success: true,
-            status: payment.status,
-            statusDetail: payment.status_detail,
-        };
-    } catch (error: any) {
-        return { success: false, error: error.message };
+        return { success: true, status: payment.status, statusDetail: payment.status_detail };
+    } catch {
+        return unavailable;
     }
 }
 

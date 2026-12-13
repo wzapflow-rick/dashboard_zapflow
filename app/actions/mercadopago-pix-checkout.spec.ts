@@ -58,7 +58,7 @@ beforeEach(() => {
         order.status_pagamento = args[2];
         return { rows: [{ id: order.id }] };
     });
-    (confirmPublicOrderPayment as jest.Mock).mockImplementation(async (_id, expected) => {
+    (confirmPublicOrderPayment as jest.Mock).mockImplementation(async (_id, _empresaId, expected) => {
         if (order.payment_id !== expected) return false;
         order.status_pagamento = 'aprovado';
         return true;
@@ -103,7 +103,7 @@ test('data vencida não permite reemitir enquanto o provedor ainda retorna pendi
 test('pagamento aprovado na checagem ganha do clique de reemitir', async () => {
     fakeFetch.mockResolvedValue(ok(payment(101, 'approved')));
     expect(await createPayment({ ...input, replacePixId: '101' })).toMatchObject({ pix: { state: 'approved' } });
-    expect(confirmPublicOrderPayment).toHaveBeenCalledWith(17, '101');
+    expect(confirmPublicOrderPayment).toHaveBeenCalledWith(17, 1, '101');
     expect(callsToCreate()).toHaveLength(0);
 });
 

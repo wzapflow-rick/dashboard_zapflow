@@ -265,16 +265,15 @@ async function markAsContacted(empresaId: number, phone: string): Promise<void> 
   
   // 2. Tenta atualizar na tabela de clientes
   try {
-    const cliente = await pg.findOne('clientes', {
-      where: { telefone: phone, empresa_id: empresaId }
-    }) as any;
-    
+    const cliente = await pg.findOne<{ id: number }>('clientes', {
+      where: { telefone: phone, empresa_id: empresaId },
+    });
     if (cliente?.id) {
-      await pg.update('clientes', {
-        id: cliente.id,
-        ultimo_contato_bot: new Date().toISOString()
-      });
-      console.log(`[BOT] Cliente ${maskPhoneForLog(phone)} marcado no banco (ID: ${cliente.id})`);
+      const { rows } = await pg.query(
+        'UPDATE clientes SET ultimo_contato_bot = $4 WHERE id = $1 AND empresa_id = $2 AND telefone = $3 RETURNING id',
+        [cliente.id, empresaId, phone, new Date(now).toISOString()],
+      );
+      if (rows.length) console.log(`[BOT] Cliente ${maskPhoneForLog(phone)} marcado no banco`);
     }
   } catch (clienteError) {
     console.warn('[BOT] Erro ao atualizar cliente:', clienteError);

@@ -22,6 +22,14 @@ export interface Coupon {
     empresa_id: number | string;
 }
 
+function requireCouponId(value: number | string) {
+    const id = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+    if (typeof id !== 'number' || !Number.isInteger(id) || id < 1 || id > 2147483647) {
+        throw new Error('Cupom inválido');
+    }
+    return id;
+}
+
 export async function getCoupons(): Promise<Coupon[]> {
     try {
         const user = await getMe();
@@ -52,29 +60,37 @@ export async function upsertCoupon(couponData: any) {
             throw new Error(`Dados inválidos: ${errorMsg}`);
         }
 
-        const existingCoupon = await pg.findOne(CUPONS_TABLE, {
-            where: { empresa_id: user.empresaId, codigo: validated.data.codigo },
-        }) as any;
+        const { id: requestedId, codigo, tipo, valor, valor_minimo_pedido, limite_uso,
+            data_inicio, data_fim, ativo } = validated.data;
+        const id = requestedId === undefined ? undefined : requireCouponId(requestedId);
 
-        if (existingCoupon && existingCoupon.id !== couponData.id) {
+        const existingCoupon = await pg.findOne<Coupon>(CUPONS_TABLE, {
+            where: { empresa_id: user.empresaId, codigo },
+        });
+
+        if (existingCoupon && (id === undefined || requireCouponId(existingCoupon.id) !== id)) {
             throw new Error('Já existe um cupom com este código');
         }
 
-        const payload = {
-            ...validated.data,
-            empresa_id: user.empresaId,
-            limite_uso: validated.data.limite_uso ?? null,
-        };
-
         let result;
-        if (couponData.id || existingCoupon?.id) {
-            const id = couponData.id || existingCoupon.id;
-            result = await pg.update(CUPONS_TABLE, { ...payload, id });
-            await logAction('UPDATE_CUPOM', `Cupom atualizado: ${validated.data.codigo}`);
+        if (id !== undefined) {
+            // Aplica o escopo da sessão na própria mutação e preserva o contador de resgates.
+            [result] = await pg.raw<Coupon>(
+                `UPDATE "${CUPONS_TABLE}"
+                    SET codigo = $1, tipo = $2, valor = $3, valor_minimo_pedido = $4,
+                        limite_uso = $5, data_inicio = $6, data_fim = $7, ativo = $8
+                  WHERE id = $9 AND empresa_id = $10
+                  RETURNING *`,
+                [codigo, tipo, valor, valor_minimo_pedido, limite_uso ?? null, data_inicio, data_fim, ativo, id, user.empresaId],
+            );
+            if (!result) throw new Error('Cupom não encontrado');
+            await logAction('UPDATE_CUPOM', `Cupom atualizado: ${codigo}`);
         } else {
-            payload.usos_atuais = 0;
-            result = await pg.create(CUPONS_TABLE, payload);
-            await logAction('CREATE_CUPOM', `Novo cupom criado: ${validated.data.codigo}`);
+            result = await pg.create(CUPONS_TABLE, {
+                codigo, tipo, valor, valor_minimo_pedido, limite_uso: limite_uso ?? null,
+                data_inicio, data_fim, ativo, empresa_id: user.empresaId, usos_atuais: 0,
+            });
+            await logAction('CREATE_CUPOM', `Novo cupom criado: ${codigo}`);
         }
 
         revalidatePath('/dashboard/settings');
@@ -89,11 +105,16 @@ export async function upsertCoupon(couponData: any) {
 
 export async function deleteCoupon(id: number | string) {
     try {
-        await requireAdmin();
+        const user = await requireAdmin();
+        const couponId = requireCouponId(id);
 
-        await pg.delete(CUPONS_TABLE, id);
+        const [deleted] = await pg.raw<{ id: number }>(
+            `DELETE FROM "${CUPONS_TABLE}" WHERE id = $1 AND empresa_id = $2 RETURNING id`,
+            [couponId, user.empresaId],
+        );
+        if (!deleted) throw new Error('Cupom não encontrado');
 
-        await logAction('DELETE_CUPOM', `Cupom ID ${id} deletado`);
+        await logAction('DELETE_CUPOM', `Cupom ID ${deleted.id} deletado`);
         revalidatePath('/dashboard/settings');
         return { success: true };
     } catch (error: any) {

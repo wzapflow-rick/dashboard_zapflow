@@ -36,7 +36,7 @@ import { confirmPublicOrderPayment } from '@/lib/order-payment-confirmation';
 import { notifyNewOrder } from '@/lib/push';
 import { sendOrderCreatedMessage, sendOrderStatusMessage, sendWhatsAppMessageWithInstance } from '@/lib/whatsapp';
 import { checkExpeditionPix, createPayment, getMPPublicKey, pauseMPPayments, getCheckoutPixStatus, resumeCheckoutPix } from './mercadopago';
-import { checkCustomerByPhone, createPublicOrder, hasCardPaymentConfirmation, hasPixPaymentConfirmation, previewPublicCheckoutCoupon, updateOrderStatusPublic } from './public-orders';
+import { checkCustomerByPhone, createPublicOrder, getCheckoutCardOrderState, hasPixPaymentConfirmation, previewPublicCheckoutCoupon, updateOrderStatusPublic } from './public-orders';
 import { cancelarPedidoDeMesa, createComanda, createTableOrder, fecharMesa, getMesasComDetalhes, updateComanda } from './tables';
 
 jest.unmock('@/lib/validations');
@@ -1519,7 +1519,7 @@ suite('totais de pedidos em PostgreSQL', () => {
     await releaseVerifiedPixReservation({ id, empresa_id: 1 }, '102');
     expect(await pg.findById('pedidos', id)).toMatchObject({ cupom_checkout_estado: 'reservado' });
 
-    expect((await Promise.all([confirmPublicOrderPayment(id, '101'), confirmPublicOrderPayment(id, '101')])).sort())
+    expect((await Promise.all([confirmPublicOrderPayment(id, 1, '101'), confirmPublicOrderPayment(id, 1, '101')])).sort())
       .toEqual([false, true]);
     await releaseVerifiedPixReservation({ id, empresa_id: 1 }, '101');
     expect(await pg.findById('pedidos', id)).toMatchObject({ status_pagamento: 'aprovado', cupom_checkout_estado: 'consumido' });
@@ -1994,7 +1994,7 @@ suite('totais de pedidos em PostgreSQL', () => {
       await expect(updateOrderStatusPublic(id, 'cancelado')).rejects.toThrow(PIX_CANCEL_ACTIVE_MESSAGE);
       expect(await createPublicOrder(pedidoComEstoque())).toMatchObject({ reason: 'stock_insufficient' });
       expect(sendOrderStatusMessage).not.toHaveBeenCalled();
-      expect(await confirmPublicOrderPayment(id, '101')).toBe(true);
+      expect(await confirmPublicOrderPayment(id, 1, '101')).toBe(true);
       (sendOrderStatusMessage as jest.Mock).mockClear();
       expect(await cancelOrderFromExpedition(id, 'Pedido duplicado')).toEqual({
         ok: false, message: PIX_CANCEL_PAID_MESSAGE,
@@ -2080,7 +2080,7 @@ suite('totais de pedidos em PostgreSQL', () => {
       expect(await createPayment({ pedidoId: id, paymentMethodId: 'pix', checkoutKey, replacePixId: '101' }))
         .toMatchObject({ success: false, error: expect.stringContaining('sem estoque'), pix: { state: 'expired' } });
       expect(fakeFetch.mock.calls.some(([, options]) => options.method === 'POST')).toBe(false);
-      expect(await confirmPublicOrderPayment(id, '101')).toBe(false);
+      expect(await confirmPublicOrderPayment(id, 1, '101')).toBe(false);
     } finally { fakeFetch.mockReset(); }
   });
 
@@ -2104,12 +2104,12 @@ suite('totais de pedidos em PostgreSQL', () => {
       await pg.query('UPDATE pedidos SET status_pagamento = $2 WHERE id = $1', [id, PIX_CREATION_PENDING]);
       await releaseVerifiedPixReservation({ id, empresa_id: 1 }, '101');
       await status('verificando');
-      expect(await confirmPublicOrderPayment(id, '101')).toBe(false);
+      expect(await confirmPublicOrderPayment(id, 1, '101')).toBe(false);
 
       await pg.query("UPDATE pedidos SET payment_id = '102', status_pagamento = 'aguardando_pix' WHERE id = $1", [id]);
       await releaseVerifiedPixReservation({ id, empresa_id: 1 }, '101');
       await status('aguardando');
-      expect(await confirmPublicOrderPayment(id, '102')).toBe(true);
+      expect(await confirmPublicOrderPayment(id, 1, '102')).toBe(true);
       await releaseVerifiedPixReservation({ id, empresa_id: 1 }, '102');
       await status('confirmado', false);
     } finally { fakeFetch.mockReset(); }
@@ -2135,7 +2135,7 @@ suite('totais de pedidos em PostgreSQL', () => {
       await Promise.race([postStarted, renewing.then(() => { throw new Error('O POST não foi iniciado'); })]);
       expect(await pg.findById('pedidos', id)).toMatchObject({ payment_id: '101', status_pagamento: PIX_RESERVATION_RENEWING });
       await releaseVerifiedPixReservation({ id, empresa_id: 1, estoque_reservado: { '101': 3.5 } }, '101');
-      expect(await confirmPublicOrderPayment(id, '101')).toBe(false);
+      expect(await confirmPublicOrderPayment(id, 1, '101')).toBe(false);
       expect(await createPublicOrder(pedidoComEstoque())).toMatchObject({ reason: 'stock_insufficient' });
     } finally {
       finishPost?.();
@@ -2145,7 +2145,7 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await renewing).toMatchObject({ success: true, pix: { state: 'waiting', attemptId: '102' }, qrCode: 'QR LOCAL NOVO' });
     await releaseVerifiedPixReservation({ id, empresa_id: 1, estoque_reservado: { '101': 3.5 } }, '101');
     expect(await pg.findById('pedidos', id)).toMatchObject({ payment_id: '102', status_pagamento: 'aguardando_pix' });
-    expect(await confirmPublicOrderPayment(id, '102')).toBe(true);
+    expect(await confirmPublicOrderPayment(id, 1, '102')).toBe(true);
     await releaseVerifiedPixReservation({ id, empresa_id: 1, estoque_reservado: { '101': 3.5 } }, '102');
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'pendente', status_pagamento: 'aprovado' });
   });
@@ -2264,11 +2264,26 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await getPendingOrderIds()).toEqual([87, 86, 83, 81]);
   });
 
+  test('confirma pagamentos separadamente por loja', async () => {
+    const pedidoA = await criarAgendado();
+    const pedidoB = await criarAgendado();
+    await pg.query('UPDATE pedidos SET empresa_id = 2, payment_id = $2 WHERE id = $1', [pedidoB, '902']);
+    await pg.query('UPDATE pedidos SET payment_id = $2 WHERE id = $1', [pedidoA, '901']);
+
+    const antes = await pg.findById('pedidos', pedidoB);
+    expect(await confirmPublicOrderPayment(pedidoA, 1, '901')).toBe(true);
+    expect(await pg.findById('pedidos', pedidoB)).toEqual(antes);
+    expect(await confirmPublicOrderPayment(pedidoB, 2, '902')).toBe(true);
+    expect((await pg.findById('pedidos', pedidoB))?.status_pagamento).toBe('aprovado');
+  });
+
   test('Pix antecipado é confirmado uma vez, mas não permite preparar nem notifica como venda imediata', async () => {
     const id = await criarAgendado();
-    const results = await Promise.all([confirmPublicOrderPayment(id), confirmPublicOrderPayment(id)]);
+    const results = await Promise.all([confirmPublicOrderPayment(id, 1), confirmPublicOrderPayment(id, 1)]);
     expect(results.sort()).toEqual([false, true]);
-    expect(await hasPixPaymentConfirmation(id)).toBe(true);
+    const key = randomUUID();
+    await pg.query('UPDATE pedidos SET chave_reenvio = $2 WHERE id = $1', [id, key]);
+    expect(await hasPixPaymentConfirmation(id, key)).toBe(true);
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'agendado', status_pagamento: 'aprovado' });
     expect(notifyNewOrder).not.toHaveBeenCalled();
     expect(sendOrderStatusMessage).toHaveBeenCalledTimes(1);
@@ -2282,7 +2297,7 @@ suite('totais de pedidos em PostgreSQL', () => {
 
   test('ao chegar o horário, o operador pode liberar um agendamento pago sem voltar ao pagamento', async () => {
     const id = await criarAgendado();
-    await confirmPublicOrderPayment(id);
+    await confirmPublicOrderPayment(id, 1);
     await pg.query("UPDATE pedidos SET data_agendamento = TIMEZONE('America/Sao_Paulo', NOW()) - INTERVAL '1 second' WHERE id = $1", [id]);
     expect((await getOrders()).find(p => p.id === id)).toMatchObject({ status: 'agendado', agendamento_liberado: true });
     await updateOrderStatus(id, 'pendente');
@@ -2294,7 +2309,7 @@ suite('totais de pedidos em PostgreSQL', () => {
   test('depois do horário ainda bloqueia Pix não confirmado e libera quando o provedor aprovar', async () => {
     const id = await criarAgendado({ futuro: false });
     await expect(updateOrderStatus(id, 'preparando')).rejects.toThrow('Aguardando confirmação do Pix');
-    expect(await confirmPublicOrderPayment(id)).toBe(true);
+    expect(await confirmPublicOrderPayment(id, 1)).toBe(true);
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'pendente', status_pagamento: 'aprovado' });
     expect(notifyNewOrder).toHaveBeenCalledTimes(1);
   });
@@ -2311,15 +2326,18 @@ suite('totais de pedidos em PostgreSQL', () => {
     const early = await criarAgendado({ method: 'cartao' });
     const late = await criarAgendado({ method: 'cartao', futuro: false });
     await expect(updateOrderStatus(late, 'pendente')).rejects.toThrow('confirmação do pagamento online');
-    await confirmPublicOrderPayment(early);
-    expect(await hasCardPaymentConfirmation(early)).toBe(true);
-    expect(await hasPixPaymentConfirmation(early)).toBe(false);
+    await confirmPublicOrderPayment(early, 1);
+    const key = randomUUID();
+    await pg.query('UPDATE pedidos SET chave_reenvio = $2 WHERE id = $1', [early, key]);
+    expect(await getCheckoutCardOrderState(early, key)).toEqual({ approved: true, status: 'agendado' });
+    expect(await getCheckoutCardOrderState(early, randomUUID())).toBeNull();
+    expect(await hasPixPaymentConfirmation(early, key)).toBe(false);
     expect(await pg.findById('pedidos', early)).toMatchObject({ status: 'agendado', status_pagamento: 'aprovado' });
   });
 
   test('não vincula entregador nem dispara entrega antes da liberação', async () => {
     const id = await criarAgendado();
-    await confirmPublicOrderPayment(id);
+    await confirmPublicOrderPayment(id, 1);
     const { assignDriverToOrder } = jest.requireActual<typeof import('./drivers')>('./drivers');
     await expect(assignDriverToOrder(id, 9)).rejects.toThrow('Erro ao atribuir entregador');
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'agendado', entregador_id: null });
@@ -2328,17 +2346,17 @@ suite('totais de pedidos em PostgreSQL', () => {
   test('aprovação vinculada a um Pix anterior não muda o estado do pedido', async () => {
     const id = await criarAgendado();
     await pg.query("UPDATE pedidos SET payment_id = 'novo' WHERE id = $1", [id]);
-    expect(await confirmPublicOrderPayment(id, 'anterior')).toBe(false);
+    expect(await confirmPublicOrderPayment(id, 1, 'anterior')).toBe(false);
     expect(await pg.findById('pedidos', id)).toMatchObject({
       payment_id: 'novo', status: 'pagamento_pendente', status_pagamento: 'aguardando_pix',
     });
-    expect(await confirmPublicOrderPayment(id, 'novo')).toBe(true);
+    expect(await confirmPublicOrderPayment(id, 1, 'novo')).toBe(true);
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'agendado', status_pagamento: 'aprovado' });
   });
 
   test('confirmação tardia de Pix não reabre um agendamento cancelado', async () => {
     const id = await criarAgendado({ status: 'cancelado' });
-    await confirmPublicOrderPayment(id);
+    await confirmPublicOrderPayment(id, 1);
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'cancelado', status_pagamento: 'aprovado' });
     expect(sendOrderStatusMessage).not.toHaveBeenCalled();
     expect(notifyNewOrder).not.toHaveBeenCalled();

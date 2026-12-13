@@ -591,10 +591,11 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
 async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext, orderHint?: number): Promise<NextResponse> {
   if (!/^\d{1,18}$/.test(paymentId)) return NextResponse.json({ received: true, ignored: 'invalid_payment_id' });
   let accessToken = MP_ACCESS_TOKEN_FALLBACK;
+  let orderSearch: OrderData | null = null;
 
   // Buscar pedido pelo payment_id para descobrir a empresa e usar o token dela
   try {
-    let orderSearch = await pg.findOne<OrderData>('pedidos', { where: { payment_id: paymentId } });
+    orderSearch = (await pg.findOne<OrderData>('pedidos', { where: { payment_id: paymentId } })) ?? null;
     if (!orderSearch && orderHint) {
       // A dica na URL serve apenas para escolher as credenciais. O vínculo
       // só é aceito depois de conferir a cobrança real, inclusive o marcador.
@@ -655,6 +656,12 @@ async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext, ord
     return NextResponse.json({ received: true, ignored: 'order_not_found' });
   }
 
+  const confirmedPaymentId = String(paymentData.id);
+  if (confirmedPaymentId !== paymentId || !orderSearch ||
+      Number(orderSearch.id) !== orderId || Number(orderSearch.empresa_id) !== Number(order.empresa_id)) {
+    return NextResponse.json({ received: true, ignored: 'order_payment_not_linked' });
+  }
+
   const isCheckoutPix = order.origem === 'cardapio_publico'
     && (order.forma_pagamento || order.tipo_pagamento) === 'pix';
   if (isCheckoutPix) {
@@ -664,7 +671,8 @@ async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext, ord
     if (String(order.payment_id) !== String(paymentData.id)) {
       await linkRecoveredPix(order, paymentData);
       order = await pg.findById<OrderData>('pedidos', orderId);
-      if (!order || String(order.payment_id) !== String(paymentData.id)) {
+      if (!order || Number(order.empresa_id) !== Number(orderSearch.empresa_id) ||
+          String(order.payment_id) !== confirmedPaymentId) {
         return NextResponse.json({ received: true, ignored: 'not_current_checkout_pix' });
       }
     }
@@ -674,11 +682,13 @@ async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext, ord
       await releaseVerifiedPixReservation(order, String(paymentData.id));
       return NextResponse.json({ received: true, processed: 'pix_attempt_closed' });
     }
+  } else if (String(order.payment_id) !== confirmedPaymentId) {
+    return NextResponse.json({ received: true, ignored: 'order_payment_not_linked' });
   }
 
   if (paymentData.status === 'approved') {
     const { confirmPublicOrderPayment } = await import('@/lib/order-payment-confirmation');
-    const applied = await confirmPublicOrderPayment(orderId, isCheckoutPix ? String(paymentData.id) : undefined);
+    const applied = await confirmPublicOrderPayment(orderId, Number(order.empresa_id), confirmedPaymentId);
     if (applied) {
       console.log(`[MercadoPago Webhook] Pagamento aprovado registrado para pedido ${orderId}`);
     } else {
@@ -686,11 +696,16 @@ async function handleOrderPayment(paymentId: string, ctx: WebhookLogContext, ord
     }
     return NextResponse.json({ received: true, processed: applied ? 'order_approved' : 'order_duplicate' });
   } else if (paymentData.status === 'rejected' || paymentData.status === 'cancelled') {
-    await pg.update('pedidos', {
-      id: orderId,
-      status_pagamento: 'rejeitado',
-      status: 'cancelado'
-    });
+    const result = await pg.query(
+      `UPDATE pedidos SET status_pagamento = 'rejeitado', status = 'cancelado'
+        WHERE id = $1 AND empresa_id = $2 AND payment_id::text = $3
+          AND status_pagamento IS DISTINCT FROM 'aprovado'
+        RETURNING id`,
+      [orderId, Number(order.empresa_id), confirmedPaymentId],
+    );
+    if (!result.rows.length) {
+      return NextResponse.json({ received: true, ignored: 'order_payment_unchanged' });
+    }
     console.log(`[MercadoPago Webhook] Pagamento rejeitado/cancelado para pedido ${orderId}`);
   }
 

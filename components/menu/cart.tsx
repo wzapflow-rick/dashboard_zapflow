@@ -533,9 +533,12 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     let active = true;
     const checkCardPayment = async () => {
       try {
-        const { getOrderStatus, hasCardPaymentConfirmation } = await import('@/app/actions/public-orders');
-        const [status, approved] = await Promise.all([getOrderStatus(orderId), hasCardPaymentConfirmation(orderId)]);
-        if (!active) return;
+        const checkoutKey = checkoutAttempt.current;
+        if (!checkoutKey) return;
+        const { getCheckoutCardOrderState } = await import('@/app/actions/public-orders');
+        const payment = await getCheckoutCardOrderState(orderId, checkoutKey);
+        if (!active || !payment || checkoutAttempt.current !== checkoutKey) return;
+        const { status, approved } = payment;
 
         if (approved && status !== 'cancelado') {
           setCardPaymentPending(false);
@@ -1234,9 +1237,10 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                           </button>
                         )}
                       </div>
-                    ) : showCardForm && orderId ? (
+                    ) : showCardForm && orderId && checkoutAttempt.current ? (
                       <PaymentForm
                         pedidoId={orderId}
+                        checkoutKey={checkoutAttempt.current}
                         total={savedOrderTotal ?? totalFinal}
                         empresaId={empresaId}
                         onSuccess={() => {

@@ -8,8 +8,8 @@ import { sendOrderStatusMessage, sendOwnerNewOrderMessage } from '@/lib/whatsapp
  * Confirma o pagamento sem adiantar um preparo agendado.
  * A atualização condicional torna webhook, retorno do pagamento e polling idempotentes.
  */
-export async function confirmPublicOrderPayment(orderId: number, expectedPaymentId?: string): Promise<boolean> {
-  if (!Number.isInteger(orderId) || orderId <= 0) return false;
+export async function confirmPublicOrderPayment(orderId: number, scopedEmpresaId: number, expectedPaymentId?: string): Promise<boolean> {
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || !Number.isSafeInteger(scopedEmpresaId) || scopedEmpresaId <= 0) return false;
 
   const result = await pg.query(
     `UPDATE pedidos
@@ -22,13 +22,13 @@ export async function confirmPublicOrderPayment(orderId: number, expectedPayment
               WHEN status IN ('agendado', 'pagamento_pendente', 'aguardando_pagamento') THEN 'pendente'
               ELSE status
             END
-      WHERE id = $1 AND status_pagamento IS DISTINCT FROM 'aprovado'
+      WHERE id = $1 AND empresa_id = $6 AND status_pagamento IS DISTINCT FROM 'aprovado'
         AND ($2::text IS NULL OR payment_id::text = $2)
         AND status_pagamento IS DISTINCT FROM $3
         AND status_pagamento IS DISTINCT FROM $4
         AND status_pagamento IS DISTINCT FROM $5
       RETURNING *, data_agendamento::text AS horario_agendado`,
-    [orderId, expectedPaymentId ?? null, PIX_RESERVATION_RELEASED, PIX_RESERVATION_RENEWING, PIX_CREATION_PENDING],
+    [orderId, expectedPaymentId ?? null, PIX_RESERVATION_RELEASED, PIX_RESERVATION_RENEWING, PIX_CREATION_PENDING, scopedEmpresaId],
   );
   const order = result.rows?.[0] as Record<string, any> | undefined;
   if (!order) return false;

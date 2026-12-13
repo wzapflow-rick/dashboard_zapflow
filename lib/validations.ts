@@ -205,7 +205,7 @@ export const CustomerUpsertSchema = z.object({
 const optionalCouponDate = z.preprocess(
     value => typeof value === 'string' ? value.trim() || null : value,
     z.string().refine(isReportDate, 'Informe uma data válida.').nullish(),
-).transform(value => value ?? null);
+).optional().transform(value => value ?? null);
 
 export const CouponSchema = z.object({
     id: z.number().optional().or(z.string().optional()),
@@ -214,9 +214,9 @@ export const CouponSchema = z.object({
     valor: z.coerce.number().positive('Valor deve ser positivo'),
     valor_minimo_pedido: z.coerce.number().min(0).default(0),
     limite_uso: z.preprocess(
-        value => value === '' || value === null ? undefined : value,
+        value => value === null || (typeof value === 'string' && !value.trim()) ? undefined : value,
         z.coerce.number().int().min(1).optional(),
-    ),
+    ).optional(),
     usos_atuais: z.coerce.number().int().min(0).default(0),
     data_inicio: optionalCouponDate,
     data_fim: optionalCouponDate,

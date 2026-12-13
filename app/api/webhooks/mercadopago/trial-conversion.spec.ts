@@ -135,7 +135,7 @@ describe('webhook para uma tentativa Pix do checkout', () => {
         await expect(pixEvent(103, 'approved', extra, '?zf_order=17')).resolves.toMatchObject({ processed: 'order_approved' });
         expect(global.fetch).toHaveBeenLastCalledWith('https://api.mercadopago.com/v1/payments/103',
             { headers: { Authorization: 'Bearer token-da-loja-teste' } });
-        expect(confirmPublicOrderPayment).toHaveBeenCalledWith(17, '103');
+        expect(confirmPublicOrderPayment).toHaveBeenCalledWith(17, 1, '103');
     });
 
     test('aprova somente a tentativa atual com valor esperado', async () => {
@@ -143,6 +143,37 @@ describe('webhook para uma tentativa Pix do checkout', () => {
             .resolves.toMatchObject({ ignored: 'not_current_checkout_pix' });
         expect(confirmPublicOrderPayment).not.toHaveBeenCalled();
         await expect(pixEvent(102, 'approved')).resolves.toMatchObject({ processed: 'order_approved' });
-        expect(confirmPublicOrderPayment).toHaveBeenCalledWith(17, '102');
+        expect(confirmPublicOrderPayment).toHaveBeenCalledWith(17, 1, '102');
+    });
+
+    test('cartão com cobrança vinculada confirma pela loja e pela tentativa registrada', async () => {
+        const card = { ...order, forma_pagamento: 'cartao' };
+        (pg.findById as jest.Mock).mockResolvedValue(card);
+        (pg.findOne as jest.Mock).mockImplementation(async table => table === 'pedidos' ? card : {});
+        await expect(pixEvent(102, 'approved', { payment_method_id: 'visa' }))
+            .resolves.toMatchObject({ processed: 'order_approved' });
+        expect(confirmPublicOrderPayment).toHaveBeenCalledWith(17, 1, '102');
+    });
+
+    test('o cancelamento de cartão usa loja e cobrança no UPDATE e preserva uma aprovação já gravada', async () => {
+        const card = { ...order, forma_pagamento: 'cartao', status_pagamento: 'aprovado' };
+        (pg.findById as jest.Mock).mockResolvedValue(card);
+        (pg.findOne as jest.Mock).mockImplementation(async table => table === 'pedidos' ? card : {});
+        (pg.query as jest.Mock).mockResolvedValue({ rows: [] });
+        await expect(pixEvent(102, 'cancelled', { payment_method_id: 'visa' }))
+            .resolves.toMatchObject({ ignored: 'order_payment_unchanged' });
+        expect(pg.query).toHaveBeenCalledWith(
+            expect.stringMatching(/empresa_id = \$2 AND payment_id::text = \$3[\s\S]*IS DISTINCT FROM 'aprovado'/),
+            [17, 1, '102'],
+        );
+    });
+
+    test('sem vínculo registrado o aviso não altera o estado financeiro', async () => {
+        (pg.findOne as jest.Mock).mockResolvedValue(null);
+        (pg.findById as jest.Mock).mockResolvedValue({ ...order, payment_id: null, forma_pagamento: 'cartao' });
+        await expect(pixEvent(102, 'approved', { payment_method_id: 'visa' }))
+            .resolves.toMatchObject({ ignored: 'order_payment_not_linked' });
+        expect(confirmPublicOrderPayment).not.toHaveBeenCalled();
+        expect(pg.query).not.toHaveBeenCalled();
     });
 });

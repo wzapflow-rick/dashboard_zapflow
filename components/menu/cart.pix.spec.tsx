@@ -1,7 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import Cart from './cart';
-import { createPublicOrder, getOrderStatus, previewPublicCheckoutCoupon } from '@/app/actions/public-orders';
+import { createPublicOrder, getCheckoutCardOrderState, previewPublicCheckoutCoupon } from '@/app/actions/public-orders';
 import { createPayment, getCheckoutPixStatus, resumeCheckoutPix } from '@/app/actions/mercadopago';
 import { toast } from 'sonner';
 import { pixCheckoutSessionKey } from '@/lib/pix-checkout-session';
@@ -13,11 +13,13 @@ jest.mock('motion/react', () => ({
             React.createElement('div', props),
     },
 }));
-jest.mock('next/dynamic', () => () => () => null);
+jest.mock('next/dynamic', () => () => ({ checkoutKey, onPendingChange }: {
+    checkoutKey: string; onPendingChange: (pending: boolean) => void;
+}) => React.createElement('button', { 'data-testid': 'card-qa', 'data-key': checkoutKey, onClick: () => onPendingChange(true) }, 'Simular cartão pendente'));
 jest.mock('@/components/ui/morphing-infinity', () => ({ MorphingInfinity: () => null }));
 jest.mock('@/app/actions/coupons', () => ({ validateCoupon: jest.fn() }));
 jest.mock('@/app/actions/public-orders', () => ({
-    createPublicOrder: jest.fn(), getOrderStatus: jest.fn(), previewPublicCheckoutCoupon: jest.fn(),
+    createPublicOrder: jest.fn(), getCheckoutCardOrderState: jest.fn(), previewPublicCheckoutCoupon: jest.fn(),
 }));
 jest.mock('@/app/actions/loyalty', () => ({
     getLoyaltyConfig: jest.fn(async () => null), getClientPoints: jest.fn(async () => null),
@@ -48,7 +50,7 @@ test('o botão Já Paguei e a consulta automática não confundem status do pedi
     try {
         (createPublicOrder as jest.Mock).mockResolvedValue({ orderId: 7 });
         (createPayment as jest.Mock).mockResolvedValue({ success: true, pix: { state: 'waiting', attemptId: '101' }, qrCode: 'PIX-QA' });
-        (getOrderStatus as jest.Mock).mockResolvedValue('pendente');
+        (getCheckoutCardOrderState as jest.Mock).mockResolvedValue({status: 'pendente', approved: false});
         (getCheckoutPixStatus as jest.Mock).mockResolvedValue({ state: 'waiting', attemptId: '101' });
         await act(async () => { render(<Cart empresaId={1} empresaNome="Loja QA" whatsappNumber="" aceitaDelivery={false} />); });
         const click = async (label: string) => act(async () => { fireEvent.click(screen.getByText(label)); });
@@ -63,7 +65,7 @@ test('o botão Já Paguei e a consulta automática não confundem status do pedi
         await act(async () => { await jest.advanceTimersByTimeAsync(10000); });
         expect(screen.queryByText('Pedido Recebido!')).not.toBeInTheDocument();
         expect(mockCart.clearCart).not.toHaveBeenCalled();
-        expect(getOrderStatus).not.toHaveBeenCalled();
+        expect(getCheckoutCardOrderState).not.toHaveBeenCalled();
 
         (getCheckoutPixStatus as jest.Mock).mockResolvedValue({ state: 'approved' });
         await act(async () => { await jest.advanceTimersByTimeAsync(10000); });
@@ -527,4 +529,25 @@ test('quando a loja não tem conta pronta, confirma só depois de escolher dinhe
     await click('CONFIRMAR R$ 25,00');
     expect(createPublicOrder).toHaveBeenCalledWith(expect.objectContaining({ formaPagamento: 'dinheiro' }));
     expect(createPayment).not.toHaveBeenCalled();
+});
+
+
+test('o cartão usa a mesma chave do pedido para o formulário e para confirmar pelo carrinho', async () => {
+    jest.clearAllMocks();
+    (createPublicOrder as jest.Mock).mockResolvedValue({ success: true, orderId: 88 });
+    (getCheckoutCardOrderState as jest.Mock).mockResolvedValue({ status: 'pendente', approved: true });
+    await act(async () => { render(<Cart empresaId={1} empresaNome="Loja QA" whatsappNumber="" aceitaDelivery={false} />); });
+    const click = async (label: string) => act(async () => { fireEvent.click(screen.getByText(label)); });
+    await click('Ver meu pedido');
+    await click('CONTINUAR');
+    fireEvent.change(screen.getByPlaceholderText('Seu nome'), { target: { value: 'Cliente QA' } });
+    fireEvent.change(screen.getByPlaceholderText('WhatsApp (com DDD)'), { target: { value: '11900000000' } });
+    await click('IR PARA PAGAMENTO');
+    await click('cartao');
+    await click('CONFIRMAR R$ 25,00');
+    const checkoutKey = (createPublicOrder as jest.Mock).mock.calls[0][0].chaveReenvio;
+    expect(screen.getByTestId('card-qa')).toHaveAttribute('data-key', checkoutKey);
+    await click('Simular cartão pendente');
+    expect(getCheckoutCardOrderState).toHaveBeenCalledWith(88, checkoutKey);
+    expect(screen.getByText('Pedido Recebido!')).toBeInTheDocument();
 });

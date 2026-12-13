@@ -3,12 +3,13 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { useState, useEffect, useRef } from 'react';
-import { getMPPublicKey, createPayment, getPaymentStatus } from '@/app/actions/mercadopago';
+import { getMPPublicKey, createPayment, getCheckoutCardPaymentStatus } from '@/app/actions/mercadopago';
 import { CreditCard, Lock, CheckCircle, XCircle } from 'lucide-react';
 import { toast } from 'sonner';
 
 interface PaymentFormProps {
   pedidoId: number;
+  checkoutKey: string;
   total: number;
   empresaId?: number; // Novo campo
   onSuccess: () => void;
@@ -35,7 +36,7 @@ declare global {
   }
 }
 
-export default function PaymentForm({ pedidoId, total, empresaId, onSuccess, onError, onPendingChange }: PaymentFormProps) {
+export default function PaymentForm({ pedidoId, checkoutKey, total, empresaId, onSuccess, onError, onPendingChange }: PaymentFormProps) {
   const [loading, setLoading] = useState(false);
   const [paymentState, setPaymentState] = useState<PaymentState>('idle');
   const [statusMessage, setStatusMessage] = useState('');
@@ -63,7 +64,7 @@ export default function PaymentForm({ pedidoId, total, empresaId, onSuccess, onE
     while (attempts < maxAttempts) {
       await new Promise(resolve => setTimeout(resolve, 2000)); // Espera 2 segundos
       
-      const statusResult = await getPaymentStatus(paymentId);
+      const statusResult = await getCheckoutCardPaymentStatus(pedidoId, checkoutKey, paymentId);
       
       if (statusResult.success && statusResult.status) {
         console.log(`[PaymentForm] Status do pagamento (tentativa ${attempts + 1}):`, statusResult.status);
@@ -260,6 +261,7 @@ export default function PaymentForm({ pedidoId, total, empresaId, onSuccess, onE
 
       const result = await createPayment({
         pedidoId,
+        checkoutKey,
         paymentMethodId: method.id,
         issuerId: method.issuerId,
         token,
