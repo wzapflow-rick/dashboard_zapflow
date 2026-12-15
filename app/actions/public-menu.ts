@@ -155,7 +155,7 @@ async function loadPublicMenu(slug: string) {
                                 items: itensByGrupo.get(Number(gid)) ?? []
                             };
                             if (grupo.tipo === 'sabor') saborGroups.push(compGroup);
-                            else additionalGroups.push(compGroup);
+                            else additionalGroups.push({ ...compGroup, maximo: grupo.maximo ?? grupo.max_opcoes });
                         }
                     });
 
