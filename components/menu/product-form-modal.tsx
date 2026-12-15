@@ -13,7 +13,7 @@ import { MobileDrawer } from '@/components/ui/mobile-drawer';
 import { toast } from 'sonner';
 import { parseCurrency } from '@/lib/utils';
 import useSWR from 'swr';
-import { getGruposComplementos, getGruposDoProduto, upsertGrupoComplemento, upsertItemComplemento } from '@/app/actions/complements';
+import { getGruposComplementos, getGruposDoProduto, createQuickComplementGroup } from '@/app/actions/complements';
 import { getCompanyDetails } from '@/app/actions/company';
 
 interface SizeOption {
@@ -130,38 +130,19 @@ export default function ProductFormModal({
 
         try {
             setSavingQuickGroup(true);
-            const savedGroup = await upsertGrupoComplemento({
-                nome: quickGroupName.trim(),
-                obrigatorio: false,
-                minimo: 0,
-                maximo: Math.max(1, quickGroupMax),
-                tipo_calculo: 'soma',
-                cobrar_mais_caro: false,
-                total_slots: Math.max(1, quickGroupMax),
-                produto_composto: false,
-                descricao: '',
-                imagem: '',
-            });
-            const groupId = Number(savedGroup?.id);
-            if (!Number.isInteger(groupId) || groupId <= 0) throw new Error('Não foi possível identificar o grupo criado.');
-
-            for (const option of options) {
-                await upsertItemComplemento({
-                    grupo_id: groupId,
-                    nome: option.nome,
-                    preco: option.preco,
-                    descricao: '',
-                    status: true,
-                    fator_proporcao: 1,
-                });
+            const result = await createQuickComplementGroup(quickGroupName, quickGroupMax, options);
+            if ('error' in result) {
+                toast.error(result.error);
+                return;
             }
+            const groupId = result.id;
 
             setSelectedGrupos([...new Set([...gruposMarcados, groupId])]);
             await refreshGrupos();
             setShowQuickGroupForm(false);
             setQuickGroupName('');
             setQuickOptions([{ nome: '', preco: '0' }]);
-            toast.success('Grupo criado e vinculado a este produto.');
+            toast.success('Grupo criado. Salve o produto para vincular.');
         } catch (error) {
             console.error('Erro ao criar grupo rápido de adicionais:', error);
             await refreshGrupos();
@@ -704,7 +685,7 @@ export default function ProductFormModal({
                                     <div className="flex justify-end gap-2 border-t border-slate-200 pt-3 dark:border-zinc-700">
                                         <button type="button" onClick={() => setShowQuickGroupForm(false)} disabled={savingQuickGroup} className="rounded-lg px-3 py-2 text-xs font-semibold text-slate-500">Cancelar</button>
                                         <button type="button" onClick={handleCreateQuickGroup} disabled={savingQuickGroup || !quickGroupName.trim() || !quickOptions.some((option) => option.nome.trim())}
-                                            className="rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white disabled:opacity-50">{savingQuickGroup ? 'Salvando…' : 'Criar e vincular'}</button>
+                                            className="rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white disabled:opacity-50">{savingQuickGroup ? 'Salvando…' : 'Criar grupo'}</button>
                                     </div>
                                 </div>
                             )}
