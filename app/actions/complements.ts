@@ -69,6 +69,58 @@ export async function deleteGrupoComplemento(id: number) {
     }
 }
 
+// Criação rápida no editor do produto: o grupo e as opções são gravados juntos.
+export async function createQuickComplementGroup(
+    name: string,
+    maxOptions: number,
+    options: { nome: string; preco: number }[],
+): Promise<{ id: number } | { error: string }> {
+    const user = await getMe();
+    if (!user?.empresaId) return { error: 'Não autorizado.' };
+
+    const groupName = typeof name === 'string' ? name.trim() : '';
+    if (!groupName || !Array.isArray(options) || options.length === 0) {
+        return { error: 'Informe o nome do grupo e pelo menos uma opção.' };
+    }
+    if (![1, 2, 3, 5, 10, 20].includes(maxOptions)) {
+        return { error: 'Escolha uma quantidade máxima válida.' };
+    }
+    if (options.some((option) => !option || typeof option.nome !== 'string' ||
+        !option.nome.trim() || !Number.isFinite(option.preco) || option.preco < 0)) {
+        return { error: 'Informe um nome e um preço válido para cada opção.' };
+    }
+
+    try {
+        const client = await pg.getClient();
+        try {
+            const { rows } = await client.query<{ grupo_id: number }>(
+                `WITH novo_grupo AS (
+                    INSERT INTO "${GRUPOS_COMPLEMENTOS_TABLE}"
+                        (empresa_id, nome, tipo, max_opcoes, obrigatorio, produto_composto)
+                    VALUES ($1, $2, 'multipla', $3, false, false)
+                    RETURNING id, empresa_id
+                )
+                INSERT INTO "${COMPLEMENTOS_TABLE}"
+                    (empresa_id, grupo_id, nome, preco, disponivel)
+                SELECT g.empresa_id, g.id, opcao.nome, opcao.preco, true
+                FROM novo_grupo g
+                CROSS JOIN jsonb_to_recordset($4::jsonb) AS opcao(nome text, preco numeric)
+                RETURNING grupo_id`,
+                [user.empresaId, groupName, maxOptions, JSON.stringify(options.map(
+                    ({ nome, preco }) => ({ nome: nome.trim(), preco }),
+                ))],
+            );
+            if (!rows[0]?.grupo_id) return { error: 'Não foi possível criar o grupo.' };
+            return { id: rows[0].grupo_id };
+        } finally {
+            client.release();
+        }
+    } catch (error) {
+        console.error('Erro ao criar grupo rápido de adicionais:', error);
+        return { error: 'Não foi possível criar o grupo de adicionais.' };
+    }
+}
+
 // --- ITENS DE COMPLEMENTOS ---
 
 export async function getItensDoGrupo(grupoId: number) {
