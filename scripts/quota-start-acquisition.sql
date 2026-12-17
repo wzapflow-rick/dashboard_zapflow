@@ -26,4 +26,11 @@ CREATE TABLE IF NOT EXISTS public.zapflash_quota_start_signups (
 CREATE UNIQUE INDEX IF NOT EXISTS zapflash_quota_start_one_open_email
   ON public.zapflash_quota_start_signups(email)
   WHERE outcome IS NULL OR outcome = 'review';
+-- Preserve a terminal outcome independently of later reconciliation.
+ALTER TABLE public.zapflash_quota_start_signups
+  ADD COLUMN IF NOT EXISTS late_approved_at timestamptz,
+  ADD COLUMN IF NOT EXISTS late_reconciled_at timestamptz;
+CREATE INDEX IF NOT EXISTS zapflash_quota_start_late_review_email
+  ON public.zapflash_quota_start_signups(email)
+  WHERE late_approved_at IS NOT NULL AND late_reconciled_at IS NULL;
 COMMIT;

@@ -91,11 +91,12 @@ export async function getQuotaStartSignupStatus(secret: string): Promise<StartRe
   try {
     const intent = await findQuotaStartIntent(secret);
     if (!intent) return {success:false,error:'Nenhum Pix encontrado neste cadastro.'};
-    if (intent.outcome) return {success:true,stage:intent.outcome};
-    if (!intent.payment_id) return {success:true,stage:'pending'};
+    // A cancelled checkout may be revisited before the late webhook arrives.
+    if (intent.outcome && intent.outcome !== 'cancelled') return {success:true,stage:intent.outcome};
+    if (!intent.payment_id) return {success:true,stage:intent.outcome ?? 'pending'};
     const payment = await fetchPlatformPayment(intent.payment_id);
     if (!payment || quotaStartProviderId(payment.id) !== intent.payment_id
-      || payment.external_reference !== quotaStartPaymentReference(intent.id)) return {success:true,stage:'pending'};
+      || payment.external_reference !== quotaStartPaymentReference(intent.id)) return {success:true,stage:intent.outcome ?? 'pending'};
     const settled = await applyApprovedQuotaStartPayment(payment);
     if (settled === 'duplicate' || settled === 'completed') return {success:true,stage:'completed'};
     if (settled !== 'pending') return {success:true,stage:settled};
