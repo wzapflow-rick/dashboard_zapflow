@@ -39,7 +39,7 @@ export async function startQuotaPixRenewal(cycleId: string, plan: QuotaPlan): Pr
       !Number.isSafeInteger(owner.empresaId) || owner.empresaId <= 0) {
     return { ok: false, message: 'Só o titular da loja pode gerar o Pix da assinatura.' };
   }
-  if (process.env.ZAPFLASH_QUOTA_PIX_ENABLED !== 'true') {
+  if (process.env.VERCEL_ENV !== 'production' || process.env.ZAPFLASH_QUOTA_PIX_ENABLED !== 'true') {
     return { ok: false, message: 'A renovação por Pix ainda não está disponível.' };
   }
   if (typeof cycleId !== 'string' || !PAYMENT_ID.test(cycleId) || !PLANS.has(plan)) {

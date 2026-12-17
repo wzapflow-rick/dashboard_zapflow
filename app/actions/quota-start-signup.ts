@@ -3,6 +3,7 @@
 import bcrypt from 'bcryptjs';
 import { getPlatformMpAccessToken, fetchPlatformPayment } from '@/lib/mercadopago-token';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import { exactQuotaPaymentAmount } from '@/lib/quota-cycle-billing';
 import {
   applyApprovedQuotaStartPayment, bindQuotaStartPayment, findQuotaStartIntent,
   isQuotaDirectStartEnabled, quotaStartPaymentReference, quotaStartProviderId, reserveQuotaStartIntent,
@@ -27,7 +28,7 @@ function publicPixData(payment: any): StartState {
 export async function beginQuotaStartSignup(raw: {
   secret: string; email: string; nome: string; telefone: string; password: string;
 }): Promise<StartResult> {
-  if (!isQuotaDirectStartEnabled()) return { success: false, error: 'Cadastro Start indisponível neste momento.' };
+  if (process.env.VERCEL_ENV !== 'production' || !isQuotaDirectStartEnabled()) return { success: false, error: 'Cadastro Start indisponível neste momento.' };
   const mpAccessToken = getPlatformMpAccessToken();
   if (!mpAccessToken) return { success: false, error: 'O Pix está temporariamente indisponível.' };
 
@@ -72,7 +73,9 @@ export async function beginQuotaStartSignup(raw: {
     });
     const payment = await response.json().catch(() => null);
     const id = quotaStartProviderId(payment?.id);
-    if (!response.ok || !id || payment?.external_reference !== externalReference || !(await bindQuotaStartPayment(intent.id,id))) {
+    if (!response.ok || !id || payment?.external_reference !== externalReference
+      || payment.currency_id !== 'BRL' || payment.payment_method_id !== 'pix'
+      || !exactQuotaPaymentAmount(payment.transaction_amount,7990) || !(await bindQuotaStartPayment(intent.id,id))) {
       // Leave the same UUID open for a safe retry, even if the response was lost.
       return {success:false,error:'O Pix não pôde ser verificado. Tente de novo neste mesmo cadastro.'};
     }
@@ -84,7 +87,7 @@ export async function beginQuotaStartSignup(raw: {
 }
 
 export async function getQuotaStartSignupStatus(secret: string): Promise<StartResult> {
-  if (!isQuotaDirectStartEnabled()) return {success:false,error:'Consulta indisponível neste momento.'};
+  if (process.env.VERCEL_ENV !== 'production' || !isQuotaDirectStartEnabled()) return {success:false,error:'Consulta indisponível neste momento.'};
   try {
     const intent = await findQuotaStartIntent(secret);
     if (!intent) return {success:false,error:'Nenhum Pix encontrado neste cadastro.'};
