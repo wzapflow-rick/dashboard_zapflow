@@ -1,3 +1,4 @@
+import { legacyBillingOnlySql } from '@/lib/order-quota-enrollment';
 import { NextRequest, NextResponse } from 'next/server';
 import { pg } from '@/lib/postgres';
 import { blockCompany, updatePaymentStatus } from '@/lib/billing-admin';
@@ -82,6 +83,7 @@ async function handleCheckPayments(request: NextRequest) {
         -- evitando excluir silenciosamente quem tem plano nao preenchido.
         AND COALESCE(a.plano, e.planos) IS DISTINCT FROM 'iniciante'
         AND e.bloqueado = false
+        ${legacyBillingOnlySql()}
         AND COALESCE(a.data_proxima_cobranca::date, e.data_vencimento::date) <= $1
       LIMIT 500
     `, [todayStr]);

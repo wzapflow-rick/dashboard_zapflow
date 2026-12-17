@@ -1,6 +1,7 @@
 'use server';
 
 import { pg } from '@/lib/postgres';
+import { getQuotaMembership } from '@/lib/order-quota-enrollment';
 import { getPlatformMpAccessToken } from '@/lib/mercadopago-token';
 import { unblockCompany } from '@/lib/billing-admin';
 import { canUpdateSubscriptionCard, hasRecurringPreapproval, isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
@@ -128,6 +129,7 @@ export async function createSubscription(planId: SubscriptionPlanId, cardToken?:
   }
 
   try {
+    if (await getQuotaMembership(me.empresaId)) return { success: false, error: 'Gerencie o ciclo no painel de pedidos.' };
     // Busca dados da empresa
     const empresa = await pg.findById('empresas', me.empresaId) as any;
     
@@ -246,6 +248,7 @@ export async function changePlan(newPlanId: SubscriptionPlanId): Promise<{
   }
 
   try {
+    if (await getQuotaMembership(me.empresaId)) return { success: false, error: 'Gerencie o ciclo no painel de pedidos.' };
     const subscription = await getAssinaturaByEmpresaId(me.empresaId, { failOnError: true });
     
     if (!hasRecurringPreapproval(subscription)) {
@@ -301,6 +304,7 @@ export async function cancelSubscription(): Promise<{
   const me = await getCurrentUser();
 
   try {
+    if (await getQuotaMembership(me.empresaId)) return { success: false, error: 'Gerencie o ciclo no painel de pedidos.' };
     const subscription = await getSubscription();
     
     if (!subscription || !subscription.mp_subscription_id) {
@@ -348,6 +352,7 @@ export async function updatePaymentCard(cardToken: string): Promise<{
   warning?: string;
 }> {
   try {
+    if (await getQuotaMembership(me.empresaId)) return { success: false, error: 'Gerencie o ciclo no painel de pedidos.' };
     const me = await getCurrentUser();
     if (me.role !== 'admin') return { success: false, error: 'Só um administrador pode alterar o cartão.' };
     if (typeof cardToken !== 'string' || !/^[a-zA-Z0-9_-]{24,128}$/.test(cardToken)) {
@@ -415,6 +420,7 @@ export async function generatePixPayment(planId: SubscriptionPlanId): Promise<{
   }
 
   try {
+    if (await getQuotaMembership(me.empresaId)) return { success: false, error: 'Gerencie o ciclo no painel de pedidos.' };
     const empresa = await pg.findById('empresas', me.empresaId) as any;
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://cardapio.wzapflow.com.br';
 

@@ -440,9 +440,20 @@ Boas vendas!
 export async function sendTrialWelcomeMessage(
     phone: string,
     nome: string,
-    email: string
+    email: string,
+    quotaTrial = false,
 ): Promise<boolean> {
-    const message = `🎉 Bem-vindo ao ZapFlash, ${nome}!
+    const message = quotaTrial ? `🎉 Bem-vindo ao ZapFlash, ${nome}!
+
+Seu plano Parceria começa com 50 pedidos confirmados ou 30 dias grátis, o que vier primeiro.
+
+🔗 Acesse seu painel:
+${BASE_URL}
+
+Aos 40 pedidos, o painel avisa sobre a renovação opcional. Por R$ 29,90 você libera outro ciclo de até 50 pedidos ou 30 dias, sem cobrança automática.
+
+Boas vendas!
+— Equipe ZapFlash` : `🎉 Bem-vindo ao ZapFlash, ${nome}!
 
 Sua conta TRIAL foi criada com sucesso — você tem 7 dias GRÁTIS para testar tudo! 🚀
 
