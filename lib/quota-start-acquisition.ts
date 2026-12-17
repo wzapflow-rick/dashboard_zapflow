@@ -14,6 +14,7 @@ type Outcome = 'completed' | 'cancelled' | 'review';
 type Intent = {
   id: string; email: string; name: string; phone: string; password_hash: string | null;
   expires_at: Date; created_at: Date; payment_id: string | null; outcome: Outcome | null;
+  late_approved_at: Date | null; late_reconciled_at: Date | null;
 };
 
 type FoundPayment = {
@@ -45,10 +46,17 @@ function secretHash(secret: string) {
 }
 
 export async function findQuotaStartIntent(secret: string): Promise<Intent | null> {
-  const { rows } = await pg.query<Intent>(
-    'SELECT * FROM public.zapflash_quota_start_signups WHERE secret_hash = $1', [secretHash(secret)],
-  );
-  return rows[0] ?? null;
+  const { rows } = await pg.query<Intent & { unbound_review: boolean }>(`
+    SELECT s.*, (s.outcome IS NULL AND s.payment_id IS NULL AND EXISTS (
+      SELECT 1 FROM public.zapflash_quota_start_signups late
+      WHERE late.email = s.email AND late.late_approved_at IS NOT NULL AND late.late_reconciled_at IS NULL
+    )) AS unbound_review
+    FROM public.zapflash_quota_start_signups s WHERE s.secret_hash = $1`, [secretHash(secret)]);
+  const intent = rows[0];
+  if (!intent) return null;
+  return (intent.late_approved_at && !intent.late_reconciled_at) || intent.unbound_review
+    ? { ...intent, outcome: 'review' }
+    : intent;
 }
 
 export async function reserveQuotaStartIntent(
@@ -59,6 +67,8 @@ export async function reserveQuotaStartIntent(
     INSERT INTO public.zapflash_quota_start_signups (id, secret_hash, email, name, phone, password_hash)
     SELECT $1, $2, $3, $4, $5, $6
     WHERE NOT EXISTS (SELECT 1 FROM public.empresas WHERE lower(btrim(email)) = $3)
+      AND NOT EXISTS (SELECT 1 FROM public.zapflash_quota_start_signups
+        WHERE email = $3 AND late_approved_at IS NOT NULL AND late_reconciled_at IS NULL)
     ON CONFLICT DO NOTHING RETURNING *
   `, [randomUUID(), hash, data.email, data.name, data.phone, data.passwordHash]);
   const intent = rows[0] ?? await findQuotaStartIntent(secret);
@@ -90,6 +100,15 @@ export async function applyApprovedQuotaStartPayment(payment: FoundPayment) {
     const intent = rows[0];
     if (!intent || (intent.payment_id && intent.payment_id !== paymentId)) {
       await db.query('ROLLBACK');
+      return 'review' as const;
+    }
+    if (intent.outcome === 'cancelled' && payment.status === 'approved' && !intent.late_reconciled_at) {
+      // Keep the terminal outcome separate: a replacement Pix can already exist.
+      if (!intent.late_approved_at) {
+        await db.query(`UPDATE public.zapflash_quota_start_signups
+          SET late_approved_at = clock_timestamp() WHERE id = $1`, [intentId]);
+      }
+      await db.query('COMMIT');
       return 'review' as const;
     }
     if (intent.outcome) {

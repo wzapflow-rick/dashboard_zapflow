@@ -92,7 +92,10 @@ BEGIN
         NEW.quota_cycle_id := OLD.quota_cycle_id;
         NEW.quota_confirmed := OLD.quota_confirmed;
         NEW.quota_confirmed_at := OLD.quota_confirmed_at;
+        -- A delayed payment cannot take back an already released quota slot
+        -- while the order remains cancelled. Previously counted orders stay counted.
         IF OLD.quota_cycle_id IS NOT NULL AND OLD.quota_confirmed IS DISTINCT FROM true AND
+           COALESCE(NEW.status::text, '') NOT IN ('cancelado', 'cancelled') AND
            (NEW.status_pagamento::text = 'aprovado' OR NEW.status::text IN
            ('pendente', 'agendado', 'preparando', 'pronto', 'entrega', 'finalizado')) THEN
             NEW.quota_confirmed := true;

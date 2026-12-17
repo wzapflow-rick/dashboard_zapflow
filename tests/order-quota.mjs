@@ -85,5 +85,19 @@ await fill(7,50);
 assert.equal((await database.query('SELECT planos FROM empresas WHERE id=7')).rows[0].planos,'parceria');
 await add(7);
 assert.equal((await database.query('SELECT planos FROM empresas WHERE id=7')).rows[0].planos,'start');
+// A pending Pix frees its slot on cancellation. A late approved status
+// does not consume that slot when the order stays cancelled.
+await database.query('INSERT INTO empresas (id) VALUES (8)');
+await cycle(8, 'parceria', -1, 29);
+await fill(8, 49);
+const late = (await add(8, 'aguardando_pagamento')).rows[0];
+await blocked(add(8));
+await database.query("UPDATE pedidos SET status='cancelado' WHERE id=$1", [late.id]);
+const previouslyCounted = (await add(8)).rows[0];
+await database.query("UPDATE pedidos SET status_pagamento='aprovado' WHERE id=$1", [late.id]);
+await database.query("UPDATE pedidos SET status='cancelado' WHERE id=$1", [previouslyCounted.id]);
+assert.equal((await database.query('SELECT count(*)::int AS n FROM pedidos WHERE empresa_id=8 AND quota_confirmed')).rows[0].n, 50);
+assert.equal((await database.query('SELECT quota_confirmed FROM pedidos WHERE id=$1', [late.id])).rows[0].quota_confirmed, false);
+await blocked(add(8));
 await database.close();
 console.log('OK: migração repetível, loja antiga, 50/51, 200/201, Pro sem cota, expiração, renovação antecipada sem perder saldo, iFood, reenvio e Pix pendente/cancelado/confirmado');
