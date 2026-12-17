@@ -4,6 +4,9 @@ import type { PedidoRow } from '@/lib/types/domain';
 import { linkRecoveredPix, matchesOrderPix, pixSubmissionPending } from '@/lib/pix-attempt-recovery';
 import { pg } from '@/lib/postgres';
 import { getPlatformMpAccessToken, fetchPlatformPayment } from '@/lib/mercadopago-token';
+import { applyApprovedQuotaStartPayment, isQuotaDirectStartEnabled, quotaStartSignupId } from '@/lib/quota-start-acquisition';
+import { isOrderQuotaEnabled } from '@/lib/order-quota-enrollment';
+import { applyPlatformQuotaPixPayment, quotaPaymentIntentId } from '@/lib/quota-cycle-billing';
 import {
   getAssinaturaByMpSubscriptionId,
   getAssinaturaByEmpresaId,
@@ -487,6 +490,28 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
         `[Webhook] Pagamento ${paymentId} status=${paymentCheck.status}`
       );
 
+      if (quotaStartSignupId(externalRef)) {
+        if (!isQuotaDirectStartEnabled()) return NextResponse.json({ received: true, ignored: 'quota_start_disabled' });
+        if (!/^\d{1,20}$/.test(paymentId) || String(paymentCheck.id) !== paymentId) {
+          return NextResponse.json({ received: true, ignored: 'quota_start_pix_id_mismatch' });
+        }
+        const result = await applyApprovedQuotaStartPayment(paymentCheck);
+        if (result === 'review') console.warn('[Webhook] Pagamento Start precisa ser conciliado');
+        return NextResponse.json({ received: true, processed: 'quota_start_pix_' + result });
+      }
+
+      if (quotaPaymentIntentId(externalRef)) {
+        if (!isOrderQuotaEnabled() || process.env.ZAPFLASH_QUOTA_PIX_ENABLED !== 'true') {
+          return NextResponse.json({ received: true, ignored: 'quota_pix_disabled' });
+        }
+        if (!/^\d{1,20}$/.test(paymentId) || String(paymentCheck.id) !== paymentId) {
+          return NextResponse.json({ received: true, ignored: 'quota_pix_id_mismatch' });
+        }
+        const result = await applyPlatformQuotaPixPayment(paymentCheck);
+        if (result === 'review') console.warn('[Webhook] Pagamento de cota precisa ser conciliado');
+        return NextResponse.json({ received: true, processed: 'quota_pix_' + result });
+      }
+
       const jsonRef = parseJsonReference(externalRef);
 
       if (jsonRef && paymentCheck.status === 'approved') {
@@ -553,6 +578,26 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
       merchantOrder.status === 'closed'
         ? merchantOrder.payments?.find((p: any) => p.status === 'approved')
         : null;
+
+    const directStartPayment = quotaStartSignupId(merchantOrder.external_reference);
+    if (directStartPayment || quotaPaymentIntentId(merchantOrder.external_reference)) {
+      const enabled = directStartPayment
+        ? isQuotaDirectStartEnabled()
+        : isOrderQuotaEnabled() && process.env.ZAPFLASH_QUOTA_PIX_ENABLED === 'true';
+      if (!enabled) return NextResponse.json({ received: true, ignored: 'quota_pix_disabled' });
+      // Preferência/merchant order nunca confirma saldo: só o pagamento lido
+      // com o token da plataforma valida valor, estado, referência e método.
+      const paymentId = String(approvedPayment?.id || '');
+      if (!/^\d{1,20}$/.test(paymentId)) return NextResponse.json({ received: true });
+      const payment = await fetchPlatformPayment(paymentId);
+      if (!payment) return NextResponse.json({ error: 'Payment unavailable' }, { status: 503 });
+      if (payment.external_reference !== merchantOrder.external_reference || String(payment.id) !== paymentId) {
+        return NextResponse.json({ received: true, ignored: 'quota_pix_reference_mismatch' });
+      }
+      const result = directStartPayment ? await applyApprovedQuotaStartPayment(payment) : await applyPlatformQuotaPixPayment(payment);
+      if (result === 'review') console.warn('[Webhook] Pagamento de cota precisa ser conciliado');
+      return NextResponse.json({ received: true, processed: (directStartPayment ? 'quota_start_pix_' : 'quota_pix_') + result });
+    }
 
     if (approvedPayment) {
       const jsonRef = parseJsonReference(merchantOrder.external_reference || '');

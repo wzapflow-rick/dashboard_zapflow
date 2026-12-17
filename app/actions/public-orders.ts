@@ -3,6 +3,7 @@
 import { CheckoutCouponError, isCouponReservationUnavailable, type CheckoutCouponPreview } from '@/lib/checkout-coupon';
 import { getActivePublicMenuPlan } from '@/lib/public-menu-plan';
 import { getPlanAccess } from '@/lib/plan-access';
+import { isOrderQuotaUnavailable } from '@/lib/order-quota';
 import { findCustomerByPhone, saveCustomerByPhone } from '@/lib/customer-records';
 import { notifyNewOrder } from '@/lib/push';
 import { revalidatePath } from 'next/cache';
@@ -441,6 +442,10 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
         }
         if (error instanceof CheckoutStockError) {
             return { success: false as const, reason: error.reason, message: error.message };
+        }
+        if (isOrderQuotaUnavailable(error)) {
+            return { success: false as const, reason: 'store_quota_unavailable' as const,
+                message: 'Esta loja não está aceitando novos pedidos agora.' };
         }
         console.error('Erro ao criar pedido público:', error);
         throw new Error(error.message || 'Erro ao criar pedido');

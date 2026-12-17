@@ -5,6 +5,8 @@ import { getMe } from '@/lib/session-server';
 import { getBillingStatus } from '@/app/actions/billing';
 import { EMPRESAS_TABLE } from '@/lib/tables';
 import { pg } from '@/lib/postgres';
+import { getOrderQuotaNotice } from '@/lib/order-quota';
+import { OrderQuotaBanner } from '@/components/dashboard/order-quota-banner';
 import { getPlanAccess, isTestCompanyRecord } from '@/lib/plan-access';
 
 // Sempre renderiza dinamicamente: precisamos checar o bloqueio e o plano no banco
@@ -43,5 +45,9 @@ export default async function DashboardSegmentLayout({
     planAccess = getPlanAccess(activePlan, isTestCompanyRecord(company));
   }
 
-  return <DashboardClientLayout planAccess={planAccess} initialUser={user}>{children}</DashboardClientLayout>;
+  const quotaNotice = user.empresaId ? await getOrderQuotaNotice(Number(user.empresaId)).catch(() => null) : null;
+  return <DashboardClientLayout planAccess={planAccess} initialUser={user}>
+    {quotaNotice && <OrderQuotaBanner key={quotaNotice.cycleId} notice={quotaNotice} hideOnSubscription allowPix={user.source === 'empresa' && user.role === 'admin' && user.empresaId === user.userId && process.env.ZAPFLASH_QUOTA_PIX_ENABLED === 'true'} />}
+    {children}
+  </DashboardClientLayout>;
 }

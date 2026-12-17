@@ -6,6 +6,7 @@ import { SUBSCRIPTION_PLANS, isTrialPlan, normalizePlanName, type SubscriptionPl
 import { getAssinaturaByEmpresaId } from '@/lib/assinaturas';
 import { isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 import { getMe } from '@/lib/session-server';
+import { getQuotaMembership } from '@/lib/order-quota-enrollment';
 
 const MP_ACCESS_TOKEN = getPlatformMpAccessToken();
 const BASE_URL = process.env.NEXT_PUBLIC_APP_URL || 'https://cardapio.wzapflow.com.br';
@@ -45,6 +46,7 @@ export interface BillingStatus {
 export async function getBillingStatus(empresaId: number): Promise<BillingStatus | null> {
   if (!(await isEmpresaDaSessao(empresaId))) return null;
   try {
+    const membership = await getQuotaMembership(empresaId);
     // Uma única query com LEFT JOIN LATERAL pega os dados da empresa + a
     // assinatura mais recente de uma vez (antes eram 2 round-trips).
     const rows = await pg.raw<any>(
@@ -79,9 +81,9 @@ export async function getBillingStatus(empresaId: number): Promise<BillingStatus
       data_vencimento: row.data_vencimento || null,
       dias_inadimplente: row.dias_inadimplente || 0,
       bloqueado: row.bloqueado || false,
-      plano: row.planos || row.assinatura_plano || null,
-      plano_assinatura: row.assinatura_plano || null,
-      assinatura_status: row.assinatura_status || null,
+      plano: membership?.plan || row.planos || row.assinatura_plano || null,
+      plano_assinatura: membership?.plan || row.assinatura_plano || null,
+      assinatura_status: membership ? null : (row.assinatura_status || null),
       data_proxima_cobranca: row.assinatura_data_proxima_cobranca || null,
       valor: row.assinatura_valor != null ? Number(row.assinatura_valor) : null,
       cartao_ultimos_digitos: row.assinatura_cartao_ultimos_digitos || null,
@@ -99,6 +101,7 @@ export async function getBillingStatus(empresaId: number): Promise<BillingStatus
 export async function generatePixPayment(empresaId: number, plano: SubscriptionPlanId) {
   if (!(await isEmpresaDaSessao(empresaId))) return { success: false, error: 'Não autorizado' };
   try {
+    if (await getQuotaMembership(empresaId)) return { success: false, error: 'Renove pelo painel de pedidos.' };
     const plan = SUBSCRIPTION_PLANS[plano.toUpperCase() as keyof typeof SUBSCRIPTION_PLANS];
     if (!plan) {
       return { success: false, error: 'Plano invalido' };
@@ -189,6 +192,7 @@ export async function generatePixPayment(empresaId: number, plano: SubscriptionP
 export async function generateCheckoutLink(empresaId: number) {
   if (!(await isEmpresaDaSessao(empresaId))) return { success: false, error: 'Não autorizado' };
   try {
+    if (await getQuotaMembership(empresaId)) return { success: false, error: 'Renove pelo painel de pedidos.' };
     const empresa = await pg.findById('empresas', empresaId) as any;
     if (!empresa) {
       return { success: false, error: 'Empresa nao encontrada' };

@@ -1,3 +1,4 @@
+import { legacyBillingOnlySql } from '@/lib/order-quota-enrollment';
 import { isPartnershipTrial, resolveSubscriptionPrice } from '@/lib/subscription-pricing';
 import { NextRequest, NextResponse } from 'next/server';
 import { pg } from '@/lib/postgres';
@@ -77,6 +78,7 @@ async function handleBillingReminder(request: NextRequest) {
              WHERE a.data_proxima_cobranca IS NOT NULL
                AND (a.status IS NULL OR a.status IN ('active', 'authorized', 'ativo'))
                AND COALESCE(e.bloqueado, false) = false
+        ${legacyBillingOnlySql()}
                AND COALESCE(e.conta_teste, false) = false
                AND (a.data_proxima_cobranca - CURRENT_DATE) >= 0
                AND (
