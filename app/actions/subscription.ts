@@ -352,9 +352,9 @@ export async function updatePaymentCard(cardToken: string): Promise<{
   warning?: string;
 }> {
   try {
-    if (await getQuotaMembership(me.empresaId)) return { success: false, error: 'Gerencie o ciclo no painel de pedidos.' };
     const me = await getCurrentUser();
     if (me.role !== 'admin') return { success: false, error: 'Só um administrador pode alterar o cartão.' };
+    if (await getQuotaMembership(me.empresaId)) return { success: false, error: 'Gerencie o ciclo no painel de pedidos.' };
     if (typeof cardToken !== 'string' || !/^[a-zA-Z0-9_-]{24,128}$/.test(cardToken)) {
       return { success: false, error: 'Não foi possível validar o cartão. Confira os dados e tente novamente.' };
     }
