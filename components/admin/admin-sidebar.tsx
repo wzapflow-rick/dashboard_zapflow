@@ -45,11 +45,17 @@ interface MenuGroup {
   items: MenuItem[];
 }
 
+const overviewMenu: MenuGroup = {
+  label: 'Operação',
+  icon: LayoutDashboard,
+  items: [{ href: '/admin/dashboard', label: 'Visão geral', icon: LayoutDashboard }],
+};
+
 const comercialMenu: MenuGroup = {
   label: 'Comercial',
   icon: Target,
   items: [
-    { href: '/admin/dashboard', label: 'Visão geral', icon: LayoutDashboard },
+    { href: '/admin/comercial', label: 'Resumo comercial', icon: Target },
     { href: '/admin/remarketing', label: 'Funil', icon: KanbanSquare },
     { href: '/admin/remarketing/contatos', label: 'Leads', icon: Users },
     { href: '/admin/captacao', label: 'Captação de Leads', icon: Radar },
@@ -80,7 +86,7 @@ const sistemaMenu: MenuGroup = {
   ],
 };
 
-const menuGroups: MenuGroup[] = [comercialMenu, automacaoMenu, sistemaMenu];
+const menuGroups: MenuGroup[] = [overviewMenu, comercialMenu, automacaoMenu, sistemaMenu];
 
 export default function AdminSidebar({ username }: AdminSidebarProps) {
   const pathname = usePathname();
