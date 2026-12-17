@@ -6,6 +6,7 @@ import { getBillingStatus } from '@/app/actions/billing';
 import { EMPRESAS_TABLE } from '@/lib/tables';
 import { pg } from '@/lib/postgres';
 import { getOrderQuotaNotice } from '@/lib/order-quota';
+import { OrderQuotaBanner } from '@/components/dashboard/order-quota-banner';
 import { getPlanAccess, isTestCompanyRecord } from '@/lib/plan-access';
 
 // Sempre renderiza dinamicamente: precisamos checar o bloqueio e o plano no banco
@@ -46,7 +47,7 @@ export default async function DashboardSegmentLayout({
 
   const quotaNotice = user.empresaId ? await getOrderQuotaNotice(Number(user.empresaId)).catch(() => null) : null;
   return <DashboardClientLayout planAccess={planAccess} initialUser={user}>
-    {quotaNotice && <p role="status" className="mx-4 mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm">{quotaNotice}</p>}
+    {quotaNotice && <OrderQuotaBanner key={quotaNotice.cycleId} notice={quotaNotice} hideOnSubscription allowPix={user.source === 'empresa' && user.role === 'admin' && user.empresaId === user.userId && process.env.ZAPFLASH_QUOTA_PIX_ENABLED === 'true'} />}
     {children}
   </DashboardClientLayout>;
 }

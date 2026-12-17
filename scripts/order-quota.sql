@@ -15,9 +15,66 @@ CREATE INDEX IF NOT EXISTS zapflash_order_quota_company_cycle_idx
     ON public.zapflash_order_quota_cycles (empresa_id, starts_at DESC, id DESC);
 ALTER TABLE public.pedidos
     ADD COLUMN IF NOT EXISTS quota_cycle_id bigint REFERENCES public.zapflash_order_quota_cycles(id),
-    ADD COLUMN IF NOT EXISTS quota_confirmed boolean;
+    ADD COLUMN IF NOT EXISTS quota_confirmed boolean,
+    ADD COLUMN IF NOT EXISTS quota_confirmed_at timestamptz;
 CREATE INDEX IF NOT EXISTS zapflash_order_quota_usage_idx
     ON public.pedidos (quota_cycle_id) WHERE quota_cycle_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.zapflash_order_quota_renewals (
+    source_cycle_id bigint PRIMARY KEY REFERENCES public.zapflash_order_quota_cycles(id),
+    plan text NOT NULL CHECK (plan IN ('parceria','start','pro')),
+    paid_at timestamptz NOT NULL,
+    payment_ref text UNIQUE NOT NULL,
+    activated_cycle_id bigint UNIQUE REFERENCES public.zapflash_order_quota_cycles(id)
+);
+
+CREATE OR REPLACE FUNCTION public.zapflash_sync_paid_order_quota(company_id bigint)
+RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+DECLARE
+    old_cycle public.zapflash_order_quota_cycles%ROWTYPE;
+    renewal public.zapflash_order_quota_renewals%ROWTYPE;
+    next_id bigint;
+    confirmed_limit_at timestamptz;
+    activation_at timestamptz;
+    cap int;
+    observed_at timestamptz;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.zapflash_order_quota_renewals r
+        JOIN public.zapflash_order_quota_cycles c ON c.id = r.source_cycle_id
+        WHERE c.empresa_id = company_id AND r.activated_cycle_id IS NULL
+    ) THEN
+        RETURN NULL;
+    END IF;
+    PERFORM 1 FROM public.empresas WHERE id = company_id FOR UPDATE;
+    observed_at := clock_timestamp();
+    SELECT * INTO old_cycle FROM public.zapflash_order_quota_cycles
+    WHERE empresa_id = company_id AND starts_at <= observed_at
+    ORDER BY starts_at DESC, id DESC LIMIT 1;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    SELECT * INTO renewal FROM public.zapflash_order_quota_renewals
+    WHERE source_cycle_id = old_cycle.id AND activated_cycle_id IS NULL;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+
+    cap := CASE old_cycle.plan WHEN 'parceria' THEN 50 WHEN 'start' THEN 200 ELSE NULL END;
+    IF cap IS NOT NULL THEN
+        SELECT quota_confirmed_at INTO confirmed_limit_at FROM public.pedidos
+        WHERE quota_cycle_id = old_cycle.id AND quota_confirmed AND quota_confirmed_at IS NOT NULL
+        ORDER BY quota_confirmed_at, id OFFSET (cap - 1) LIMIT 1;
+    END IF;
+    -- Um Pix pago aos 40 não tira os 10 restantes. O novo período começa
+    -- quando as confirmações atingem a cota ou o ciclo vence, nunca antes do Pix.
+    activation_at := greatest(renewal.paid_at, least(old_cycle.ends_at, confirmed_limit_at));
+    IF activation_at > observed_at THEN RETURN NULL; END IF;
+
+    INSERT INTO public.zapflash_order_quota_cycles (empresa_id, plan, starts_at, ends_at, payment_ref)
+    VALUES (company_id, renewal.plan, activation_at, activation_at + interval '720 hours', renewal.payment_ref)
+    RETURNING id INTO next_id;
+    UPDATE public.zapflash_order_quota_renewals
+    SET activated_cycle_id = next_id WHERE source_cycle_id = old_cycle.id;
+    RETURN next_id;
+END;
+$$;
 
 CREATE OR REPLACE FUNCTION public.zapflash_apply_order_quota()
 RETURNS trigger LANGUAGE plpgsql SET search_path = public, pg_catalog AS $$
@@ -30,14 +87,20 @@ BEGIN
     IF TG_OP = 'UPDATE' THEN
         NEW.quota_cycle_id := OLD.quota_cycle_id;
         NEW.quota_confirmed := OLD.quota_confirmed;
-        IF OLD.quota_cycle_id IS NOT NULL AND NEW.status::text IN
-           ('pendente', 'agendado', 'preparando', 'pronto', 'entrega', 'finalizado') THEN
+        NEW.quota_confirmed_at := OLD.quota_confirmed_at;
+        IF OLD.quota_cycle_id IS NOT NULL AND OLD.quota_confirmed IS DISTINCT FROM true AND
+           (NEW.status_pagamento::text = 'aprovado' OR NEW.status::text IN
+           ('pendente', 'agendado', 'preparando', 'pronto', 'entrega', 'finalizado')) THEN
             NEW.quota_confirmed := true;
+            NEW.quota_confirmed_at := clock_timestamp();
         END IF;
         RETURN NEW;
     END IF;
     NEW.quota_cycle_id := NULL;
     NEW.quota_confirmed := NULL;
+    NEW.quota_confirmed_at := NULL;
+    -- Não recuse um pedido que já foi aceito e/ou pago em outro serviço.
+    IF NEW.origem::text = 'ifood' THEN RETURN NEW; END IF;
     IF NOT EXISTS (SELECT 1 FROM public.zapflash_order_quota_cycles WHERE empresa_id = NEW.empresa_id) THEN
         RETURN NEW;
     END IF;
@@ -53,6 +116,8 @@ BEGIN
         RETURN NEW;
     END IF;
 
+    PERFORM public.zapflash_sync_paid_order_quota(NEW.empresa_id);
+    inserted_at := clock_timestamp();
     SELECT * INTO current_cycle FROM public.zapflash_order_quota_cycles
     WHERE empresa_id = NEW.empresa_id AND starts_at <= inserted_at
     ORDER BY starts_at DESC, id DESC LIMIT 1;
@@ -73,13 +138,14 @@ BEGIN
     NEW.quota_cycle_id := current_cycle.id;
     NEW.quota_confirmed := NEW.status::text IN
         ('pendente', 'agendado', 'preparando', 'pronto', 'entrega', 'finalizado');
+    IF NEW.quota_confirmed THEN NEW.quota_confirmed_at := clock_timestamp(); END IF;
     RETURN NEW;
 END;
 $$;
 
 DROP TRIGGER IF EXISTS zapflash_order_quota ON public.pedidos;
 CREATE TRIGGER zapflash_order_quota
-BEFORE INSERT OR UPDATE OF status, quota_cycle_id, quota_confirmed ON public.pedidos
+BEFORE INSERT OR UPDATE OF status, status_pagamento, quota_cycle_id, quota_confirmed, quota_confirmed_at ON public.pedidos
 FOR EACH ROW EXECUTE FUNCTION public.zapflash_apply_order_quota();
 
 COMMIT;

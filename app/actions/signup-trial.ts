@@ -2,6 +2,7 @@
 
 import { after } from 'next/server';
 import { pg } from '@/lib/postgres';
+import { createQuotaTrialCompany, isOrderQuotaEnabled } from '@/lib/order-quota-enrollment';
 import bcrypt from 'bcryptjs';
 import { encrypt } from '@/lib/session';
 import { cookies } from 'next/headers';
@@ -20,7 +21,7 @@ interface TrialAccountData {
 }
 
 /**
- * Cria conta trial gratuita (Plano Parceria - 7 dias)
+ * Cria conta gratuita do plano Parceria.
  */
 export async function createTrialAccount(data: TrialAccountData) {
   try {
@@ -45,8 +46,11 @@ export async function createTrialAccount(data: TrialAccountData) {
     
     const hashedPassword = await hashPassword(password);
     
-    // Usar apenas colunas que existem na tabela empresas
-    const empresa = await pg.create('empresas', {
+    const quotaTrial = isOrderQuotaEnabled() && process.env.ZAPFLASH_QUOTA_PIX_ENABLED === 'true';
+    // Cria loja e ciclo juntos só na nova modalidade. O fluxo antigo não muda.
+    const empresa = quotaTrial
+      ? await createQuotaTrialCompany({ email, hashedPassword, nome, telefone })
+      : await pg.create<{ id: number }>('empresas', {
       email: email,
       senha_hash: hashedPassword,
       login: email,
@@ -57,7 +61,7 @@ export async function createTrialAccount(data: TrialAccountData) {
       instancia_evolution: '',
       planos: 'parceria',
       ativo: true,
-    }) as any;
+    });
     
     if (!empresa?.id) {
       return { success: false, error: 'Erro ao criar conta' };
@@ -65,7 +69,7 @@ export async function createTrialAccount(data: TrialAccountData) {
     
     const empresaId = empresa.id;
     
-    try {
+    if (!quotaTrial) try {
       const hoje = new Date();
       const fimTrial = new Date(hoje);
       fimTrial.setDate(fimTrial.getDate() + 7);
@@ -118,7 +122,7 @@ export async function createTrialAccount(data: TrialAccountData) {
     // A senha nunca é enviada por WhatsApp; o usuário acabou de defini-la no cadastro.
     after(async () => {
       const welcomeTask = import('@/lib/whatsapp')
-        .then(({ sendTrialWelcomeMessage }) => sendTrialWelcomeMessage(telefone, nome, email))
+        .then(({ sendTrialWelcomeMessage }) => sendTrialWelcomeMessage(telefone, nome, email, quotaTrial))
         .catch((waError) => {
           console.error('[TrialSignup] Erro ao enviar WhatsApp de boas-vindas');
         });

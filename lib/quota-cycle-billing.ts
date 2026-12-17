@@ -74,7 +74,7 @@ async function lockStore(client: PoolClient, companyId: string | number) {
 async function latestCycle(client: PoolClient, companyId: string | number) {
   const result = await client.query<{ id: string; plan: Plan }>(
     `SELECT id, plan FROM public.zapflash_order_quota_cycles
-      WHERE empresa_id = $1 ORDER BY id DESC LIMIT 1`,
+      WHERE empresa_id = $1 AND starts_at <= clock_timestamp() ORDER BY starts_at DESC, id DESC LIMIT 1`,
     [companyId],
   );
   return result.rows[0] ?? null;
@@ -86,10 +86,16 @@ export async function reserveQuotaPixIntent(companyId: number, sourceCycleId: st
   }
   return transaction(async (client) => {
     const company = await lockStore(client, companyId);
+    if (company) await client.query('SELECT public.zapflash_sync_paid_order_quota($1)', [companyId]);
     const current = company && await latestCycle(client, companyId);
     if (!company || !current || !company.email) throw new Error('Renovação por cota não disponível para esta loja.');
     if (String(current.id) !== sourceCycleId) throw new Error('O ciclo mudou. Atualize o painel antes de pagar.');
     if (PRICES[plan] < PRICES[current.plan]) throw new Error('Escolha o plano atual ou um plano superior.');
+    const queued = await client.query<{ pending: boolean }>(
+      'SELECT EXISTS(SELECT 1 FROM public.zapflash_order_quota_renewals WHERE source_cycle_id = $1) AS pending',
+      [current.id],
+    );
+    if (queued.rows[0]?.pending) throw new Error('O próximo ciclo já foi pago. Seu saldo atual continua disponível.');
     const existing = await client.query<Intent & { payer_email: string }>(
       `SELECT * FROM public.zapflash_quota_payment_intents
         WHERE empresa_id = $1 AND source_cycle_id = $2 AND terminal_at IS NULL`, [companyId, current.id],
@@ -156,16 +162,12 @@ export async function applyPlatformQuotaPixPayment(payment: Payment) {
     const timestamp = typeof payment.date_approved === 'string' ? Date.parse(payment.date_approved) : NaN;
     if (!current || String(current.id) !== String(intent.source_cycle_id) || !Number.isFinite(timestamp) ||
         timestamp < new Date(intent.created_at).getTime() - 300_000 || timestamp > Date.now() + 300_000) return 'review' as const;
-    // Draft behavior: 30 days from provider approval. Early-renewal behavior
-    // still requires a product decision, before this code can be enabled.
-    const start = new Date(timestamp).toISOString();
-    const end = new Date(timestamp + 30 * 24 * 60 * 60 * 1000).toISOString();
     await client.query(
-      `INSERT INTO public.zapflash_order_quota_cycles
-        (empresa_id, plan, starts_at, ends_at, payment_ref)
-        VALUES ($1, $2, $3, $4, $5)`,
-      [companyId, intent.plan, start, end, 'mercadopago:' + providerId],
+      `INSERT INTO public.zapflash_order_quota_renewals (source_cycle_id, plan, paid_at, payment_ref)
+        VALUES ($1, $2, $3, $4)`,
+      [intent.source_cycle_id, intent.plan, new Date(timestamp).toISOString(), 'mercadopago:' + providerId],
     );
+    await client.query('SELECT public.zapflash_sync_paid_order_quota($1)', [companyId]);
     await client.query(
       `UPDATE public.zapflash_quota_payment_intents
         SET provider_payment_id = $2, completed_at = now(), terminal_at = now() WHERE id = $1`,
