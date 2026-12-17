@@ -2,7 +2,8 @@
 
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
-import { useState, Suspense } from 'react';
+import { useState, Suspense, useEffect } from 'react';
+import { beginQuotaStartSignup, getQuotaStartSignupStatus } from '@/app/actions/quota-start-signup';
 import { useSearchParams } from 'next/navigation';
 import { createCheckoutSession, createPixCheckoutSession } from '@/app/actions/signup';
 import { createTrialAccount } from '@/app/actions/signup-trial';
@@ -64,7 +65,7 @@ const planDetails: Record<string, { name: string; price: number; trialDays?: num
   },
 };
 
-function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
+function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaStart: boolean }) {
   const searchParams = useSearchParams();
   const router = useRouter();
   const planoParam = searchParams.get('plano')?.toLowerCase() || 'start';
@@ -78,10 +79,19 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   
+  const [startSecret, setStartSecret] = useState<string | null>(null);
+  const [startResult, setStartResult] = useState<Awaited<ReturnType<typeof beginQuotaStartSignup>> | null>(null);
   const isParceria = plano === 'parceria';
+  const isQuotaStart = quotaStart && plano === 'start';
+  useEffect(() => {
+    if (!quotaStart) return;
+    try { setStartSecret(sessionStorage.getItem('zapflash-start-pix')); } catch { /* checkout can still run in memory */ }
+  }, [quotaStart]);
   const plan = isParceria && quotaTrial
     ? { ...planDetails.parceria, trialDays: 30, features: planDetails.parceria.features.filter((item) => item !== '7 dias gratis para testar') }
-    : planDetails[plano] || planDetails.start;
+    : isQuotaStart
+      ? { ...planDetails.start, features: ['Até 200 pedidos confirmados em 30 dias', ...planDetails.start.features] }
+      : planDetails[plano] || planDetails.start;
   
   function formatPhone(value: string) {
     const numbers = value.replace(/\D/g, '');
@@ -90,6 +100,21 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
     return `(${numbers.slice(0, 2)}) ${numbers.slice(2, 7)}-${numbers.slice(7, 11)}`;
   }
   
+  async function refreshStartPayment() {
+    if (!startSecret) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await getQuotaStartSignupStatus(startSecret);
+      setStartResult(result);
+      if (!result.success) setError(result.error);
+    } catch {
+      setError('Não foi possível conferir agora. Não pague outro Pix.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -128,6 +153,17 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
         return;
       }
       
+      if (isQuotaStart) {
+        const secret = startSecret ?? (crypto.randomUUID() + crypto.randomUUID());
+        setStartSecret(secret);
+        try { sessionStorage.setItem('zapflash-start-pix', secret); } catch { /* preserve in component */ }
+        const result = await beginQuotaStartSignup({ secret, email, nome, telefone: cleanPhone, password: senha });
+        setStartResult(result);
+        if (!result.success) setError(result.error);
+        setLoading(false);
+        return;
+      }
+
       const data = {
         email,
         nome,
@@ -277,7 +313,7 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
                 </div>
                 
                 {/* Senha - apenas para plano Parceria */}
-                {isParceria && (
+                {(isParceria || isQuotaStart) && (
                   <div className="space-y-2">
                     <label className="block text-sm font-semibold" style={{ color: '#F5F7FA' }}>
                       Crie sua senha
@@ -288,7 +324,7 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
                         type="password"
                         value={senha}
                         onChange={(e) => setSenha(e.target.value)}
-                        placeholder="Minimo 6 caracteres"
+                        placeholder={isQuotaStart ? "Mínimo 8 caracteres" : "Minimo 6 caracteres"}
                         className="w-full pl-12 pr-4 py-3.5 rounded-xl outline-none transition-all text-white placeholder:text-slate-500"
                         style={{ 
                           backgroundColor: '#0A0F14',
@@ -297,14 +333,14 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
                         onFocus={(e) => e.target.style.borderColor = '#7CFF6B'}
                         onBlur={(e) => e.target.style.borderColor = 'rgba(124, 255, 107, 0.2)'}
                         required
-                        minLength={6}
+                        minLength={isQuotaStart ? 8 : 6}
                       />
                     </div>
                   </div>
                 )}
                 
                 {/* Metodo de Pagamento - apenas para planos pagos */}
-                {!isParceria && (
+                {!isParceria && !isQuotaStart && (
                   <div className="space-y-2">
                     <label className="block text-sm font-semibold" style={{ color: '#F5F7FA' }}>
                       Forma de pagamento
@@ -340,6 +376,38 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
                   </div>
                 )}
                 
+                {isQuotaStart && (
+                  <section className="space-y-3 rounded-xl p-4" style={{ backgroundColor: '#111922' }} aria-live="polite">
+                    <p className="text-sm font-semibold text-white">Pix único de R$ 79,90 para ativar o Start. Sem cobrança automática.</p>
+                    {startResult?.success && startResult.stage === 'completed' && (
+                      <p className="text-sm text-white">Pagamento confirmado. <Link className="underline" href="/login">Entre com o e-mail e a senha deste cadastro.</Link></p>
+                    )}
+                    {startResult?.success && startResult.stage === 'review' && (
+                      <p className="text-sm text-amber-200">O pagamento precisa de conferência. Fale com o suporte com o comprovante e não pague outro Pix.</p>
+                    )}
+                    {startResult?.success && startResult.stage === 'cancelled' && (
+                      <button type="button" className="text-sm text-white underline" onClick={() => {
+                        try { sessionStorage.removeItem('zapflash-start-pix'); } catch { /* in-memory reset */ }
+                        setStartSecret(null);
+                        setStartResult(null);
+                      }}>Pix cancelado. Preparar novo cadastro</button>
+                    )}
+                    {startResult?.success && startResult.stage === 'pending' && startResult.qrImage && (
+                      <Image unoptimized src={'data:image/png;base64,' + startResult.qrImage}
+                        width={220} height={220} className="rounded-lg" alt="QR Code Pix do plano Start" />
+                    )}
+                    {startResult?.success && startResult.stage === 'pending' && startResult.qr && (
+                      <textarea readOnly aria-label="Código Pix copia e cola" rows={3} value={startResult.qr}
+                        className="w-full rounded bg-slate-950 p-2 text-sm text-white" onFocus={(event) => event.currentTarget.select()} />
+                    )}
+                    {startSecret && (!startResult?.success || startResult.stage === 'pending') && (
+                      <button type="button" disabled={loading} onClick={refreshStartPayment} className="text-sm text-white underline">
+                        Conferir pagamento
+                      </button>
+                    )}
+                  </section>
+                )}
+
                 {/* Erro */}
                 {error && (
                   <div 
@@ -357,7 +425,8 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
                 {/* Submit */}
                 <button
                   type="submit"
-                  disabled={loading}
+                  disabled={loading || (isQuotaStart && startResult?.success === true &&
+                    (startResult.stage !== 'pending' || !!startResult.qr))}
                   className="w-full font-bold py-4 rounded-xl flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-60 group"
                   style={{ 
                     background: 'linear-gradient(135deg, #7CFF6B 0%, #22D15A 100%)',
@@ -372,7 +441,7 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
                     </>
                   ) : (
                     <>
-                      {isParceria ? 'Comecar meu teste gratis' : 'Continuar para pagamento'}
+                      {isParceria ? 'Comecar meu teste gratis' : isQuotaStart ? 'Gerar Pix de R$ 79,90' : 'Continuar para pagamento'}
                       <ArrowRight className="size-5 group-hover:translate-x-1 transition-transform" />
                     </>
                   )}
@@ -454,7 +523,7 @@ function SignupContent({ quotaTrial }: { quotaTrial: boolean }) {
                     <span className="text-4xl font-bold" style={{ color: '#F5F7FA' }}>
                       {plan.price.toFixed(2).replace('.', ',')}
                     </span>
-                    <span style={{ color: '#A1A7B3' }}>/mes</span>
+                    <span style={{ color: '#A1A7B3' }}>{isQuotaStart ? 'por ciclo de 30 dias' : '/mes'}</span>
                   </div>
                 )}
               </div>
@@ -509,10 +578,10 @@ function SignupLoading() {
   );
 }
 
-export default function SignupPageContent({ quotaTrial }: { quotaTrial: boolean }) {
+export default function SignupPageContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaStart: boolean }) {
   return (
     <Suspense fallback={<SignupLoading />}>
-      <SignupContent quotaTrial={quotaTrial} />
+      <SignupContent quotaTrial={quotaTrial} quotaStart={quotaStart} />
     </Suspense>
   );
 }

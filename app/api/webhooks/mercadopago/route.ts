@@ -4,6 +4,7 @@ import type { PedidoRow } from '@/lib/types/domain';
 import { linkRecoveredPix, matchesOrderPix, pixSubmissionPending } from '@/lib/pix-attempt-recovery';
 import { pg } from '@/lib/postgres';
 import { getPlatformMpAccessToken, fetchPlatformPayment } from '@/lib/mercadopago-token';
+import { applyApprovedQuotaStartPayment, quotaStartSignupId } from '@/lib/quota-start-acquisition';
 import { applyPlatformQuotaPixPayment, quotaPaymentIntentId } from '@/lib/quota-cycle-billing';
 import {
   getAssinaturaByMpSubscriptionId,
@@ -487,6 +488,15 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
       console.log(
         `[Webhook] Pagamento ${paymentId} status=${paymentCheck.status}`
       );
+
+      if (quotaStartSignupId(externalRef)) {
+        if (!/^\d{1,20}$/.test(paymentId) || String(paymentCheck.id) !== paymentId) {
+          return NextResponse.json({ received: true, ignored: 'quota_start_pix_id_mismatch' });
+        }
+        const result = await applyApprovedQuotaStartPayment(paymentCheck);
+        if (result === 'review') console.warn('[Webhook] Pagamento Start precisa ser conciliado');
+        return NextResponse.json({ received: true, processed: 'quota_start_pix_' + result });
+      }
 
       if (quotaPaymentIntentId(externalRef)) {
         if (!/^\d{1,20}$/.test(paymentId) || String(paymentCheck.id) !== paymentId) {
