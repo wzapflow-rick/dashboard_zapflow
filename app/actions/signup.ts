@@ -16,6 +16,7 @@ import { createTrialAccount as createCanonicalTrialAccount } from '@/app/actions
 import { registrarLeadDoCadastro } from '@/lib/funil-leads';
 import { getVerifiedSubscriptionCard, type VerifiedSubscriptionCard } from '@/lib/subscription-card-metadata';
 import { getSignupPasswordHint } from '@/lib/signup-password-hint';
+import { isQuotaDirectStartEnabled } from '@/lib/quota-start-acquisition';
 import { matchesSignupCardReference, signupCardReference } from '@/lib/signup-card-reference';
 
 // Helper para hash de senha
@@ -90,6 +91,7 @@ async function cancelUnlinkedCardCheckout(subscriptionId: string) {
 }
 
 export async function createCheckoutSession(data: CheckoutData) {
+  if (typeof data?.plano === 'string' && data.plano.trim().toLowerCase() === 'start' && isQuotaDirectStartEnabled()) return {success:false,error:'Inicie o plano Start pelo Pix na página de cadastro.'};
   try {
     const { nome, telefone, plano } = data;
     const email = typeof data.email === 'string' ? data.email.trim() : '';
@@ -179,6 +181,7 @@ export async function createCheckoutSession(data: CheckoutData) {
 // ============================================================
 
 export async function createPixCheckoutSession(data: CheckoutData) {
+  if (typeof data?.plano === 'string' && data.plano.trim().toLowerCase() === 'start' && isQuotaDirectStartEnabled()) return {success:false,error:'Inicie o plano Start pelo Pix na página de cadastro.'};
   
   try {
     const { email, nome, telefone, plano } = data;
