@@ -146,7 +146,11 @@ export async function getEmpresas(page = 1, limit = 20, search = '') {
     
     const params: any[] = [];
     
-    if (search) {
+    const exactId = /^#([1-9][0-9]{0,9})$/.exec(search)?.[1];
+    if (exactId) {
+      query += ' WHERE e.id = $1::bigint';
+      params.push(exactId);
+    } else if (search) {
       query += ` WHERE e.nome_fantasia ILIKE $1 OR e.email ILIKE $1`;
       params.push(`%${search}%`);
     }
@@ -160,7 +164,10 @@ export async function getEmpresas(page = 1, limit = 20, search = '') {
     let countQuery = 'SELECT COUNT(*) as total FROM empresas';
     const countParams: any[] = [];
     
-    if (search) {
+    if (exactId) {
+      countQuery += ' WHERE id = $1::bigint';
+      countParams.push(exactId);
+    } else if (search) {
       countQuery += ` WHERE nome_fantasia ILIKE $1 OR email ILIKE $1`;
       countParams.push(`%${search}%`);
     }

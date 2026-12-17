@@ -76,7 +76,10 @@ export default function EmpresasAdminPage() {
   }
 
   useEffect(() => {
-    queueMicrotask(() => loadEmpresas(1));
+    const selected = new URLSearchParams(window.location.search).get('loja');
+    const initialSearch = selected && /^[1-9][0-9]{0,9}$/.test(selected) ? `#${selected}` : '';
+    setSearch(initialSearch);
+    queueMicrotask(() => loadEmpresas(1, initialSearch));
   }, []);
 
   const handleSearch = (value: string) => {

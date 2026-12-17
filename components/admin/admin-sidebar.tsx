@@ -45,11 +45,17 @@ interface MenuGroup {
   items: MenuItem[];
 }
 
+const overviewMenu: MenuGroup = {
+  label: 'Operação',
+  icon: LayoutDashboard,
+  items: [{ href: '/admin/dashboard', label: 'Visão geral', icon: LayoutDashboard }],
+};
+
 const comercialMenu: MenuGroup = {
   label: 'Comercial',
   icon: Target,
   items: [
-    { href: '/admin/dashboard', label: 'Visão geral', icon: LayoutDashboard },
+    { href: '/admin/comercial', label: 'Resumo comercial', icon: Target },
     { href: '/admin/remarketing', label: 'Funil', icon: KanbanSquare },
     { href: '/admin/remarketing/contatos', label: 'Leads', icon: Users },
     { href: '/admin/captacao', label: 'Captação de Leads', icon: Radar },
@@ -80,7 +86,7 @@ const sistemaMenu: MenuGroup = {
   ],
 };
 
-const menuGroups: MenuGroup[] = [comercialMenu, automacaoMenu, sistemaMenu];
+const menuGroups: MenuGroup[] = [overviewMenu, comercialMenu, automacaoMenu, sistemaMenu];
 
 export default function AdminSidebar({ username }: AdminSidebarProps) {
   const pathname = usePathname();
@@ -120,6 +126,10 @@ export default function AdminSidebar({ username }: AdminSidebarProps) {
           </div>
         </div>
         <button
+          type="button"
+          aria-label={mobileMenuOpen ? "Fechar menu do Admin" : "Abrir menu do Admin"}
+          aria-expanded={mobileMenuOpen}
+          aria-controls="admin-sidebar"
           onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
           className="p-2 text-slate-400 hover:text-white transition-colors"
         >
@@ -136,13 +146,13 @@ export default function AdminSidebar({ username }: AdminSidebarProps) {
       )}
 
       {/* Sidebar */}
-      <aside className={cn(
-        "fixed left-0 top-0 h-full w-64 bg-gradient-to-b from-[#111113] to-[#09090b] border-r border-[#27272a]/50 flex flex-col z-50 transition-transform duration-300",
-        "lg:translate-x-0",
-        mobileMenuOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
+      <aside id="admin-sidebar" className={cn(
+        "fixed bottom-0 left-0 top-16 w-64 lg:top-0 bg-gradient-to-b from-[#111113] to-[#09090b] border-r border-[#27272a]/50 flex flex-col z-50 transition-transform duration-300",
+        "lg:visible lg:translate-x-0",
+        mobileMenuOpen ? "visible translate-x-0" : "invisible -translate-x-full"
       )}>
         {/* Header */}
-        <div className="p-6 border-b border-[#27272a]/50">
+        <div className="hidden p-6 lg:block border-b border-[#27272a]/50">
           <div className="flex items-center gap-3">
             <div className="size-10 bg-gradient-to-br from-orange-500 to-orange-600 rounded-lg flex items-center justify-center text-white shadow-lg shadow-orange-500/20">
               <Bolt className="size-6" />
