@@ -8,7 +8,7 @@ import { useSearchParams } from 'next/navigation';
 import { createCheckoutSession, createPixCheckoutSession } from '@/app/actions/signup';
 import { createTrialAccount } from '@/app/actions/signup-trial';
 import { useRouter } from 'next/navigation';
-import { Mail, User, Phone, CreditCard, QrCode, Check, Lock, ArrowRight } from 'lucide-react';
+import { Mail, User, Phone, CreditCard, QrCode, Check, Lock, ArrowRight, Eye, EyeOff } from 'lucide-react';
 import Link from 'next/link';
 import Image from 'next/image';
 
@@ -75,6 +75,7 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
   const [email, setEmail] = useState('');
   const [telefone, setTelefone] = useState('');
   const [senha, setSenha] = useState('');
+  const [senhaVisivel, setSenhaVisivel] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<'cartao' | 'pix'>('cartao');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -315,17 +316,19 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
                 {/* Senha - apenas para plano Parceria */}
                 {(isParceria || isQuotaStart) && (
                   <div className="space-y-2">
-                    <label className="block text-sm font-semibold" style={{ color: '#F5F7FA' }}>
+                    <label htmlFor="signup-password" className="block text-sm font-semibold" style={{ color: '#F5F7FA' }}>
                       Crie sua senha
                     </label>
                     <div className="relative">
                       <Lock className="absolute left-4 top-1/2 -translate-y-1/2 size-5" style={{ color: '#A1A7B3' }} />
                       <input
-                        type="password"
+                        id="signup-password"
+                        type={senhaVisivel ? 'text' : 'password'}
+                        autoComplete="new-password"
                         value={senha}
                         onChange={(e) => setSenha(e.target.value)}
                         placeholder={isQuotaStart ? "Mínimo 8 caracteres" : "Minimo 6 caracteres"}
-                        className="w-full pl-12 pr-4 py-3.5 rounded-xl outline-none transition-all text-white placeholder:text-slate-500"
+                        className="w-full pl-12 pr-14 py-3.5 rounded-xl outline-none transition-all text-white placeholder:text-slate-500"
                         style={{ 
                           backgroundColor: '#0A0F14',
                           border: '1px solid rgba(124, 255, 107, 0.2)'
@@ -335,6 +338,15 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
                         required
                         minLength={isQuotaStart ? 8 : 6}
                       />
+                      <button
+                        type="button"
+                        aria-label={senhaVisivel ? 'Ocultar senha' : 'Mostrar senha'}
+                        aria-controls="signup-password"
+                        onClick={() => setSenhaVisivel((visivel) => !visivel)}
+                        className="absolute right-1 top-1/2 grid min-h-11 min-w-11 -translate-y-1/2 place-items-center rounded-lg text-slate-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7CFF6B]"
+                      >
+                        {senhaVisivel ? <EyeOff aria-hidden="true" className="size-5" /> : <Eye aria-hidden="true" className="size-5" />}
+                      </button>
                     </div>
                   </div>
                 )}
