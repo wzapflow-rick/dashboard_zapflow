@@ -5,6 +5,7 @@ import { getMe } from '@/lib/session-server';
 import { getBillingStatus } from '@/app/actions/billing';
 import { EMPRESAS_TABLE } from '@/lib/tables';
 import { pg } from '@/lib/postgres';
+import { getOrderQuotaNotice } from '@/lib/order-quota';
 import { getPlanAccess, isTestCompanyRecord } from '@/lib/plan-access';
 
 // Sempre renderiza dinamicamente: precisamos checar o bloqueio e o plano no banco
@@ -43,5 +44,9 @@ export default async function DashboardSegmentLayout({
     planAccess = getPlanAccess(activePlan, isTestCompanyRecord(company));
   }
 
-  return <DashboardClientLayout planAccess={planAccess} initialUser={user}>{children}</DashboardClientLayout>;
+  const quotaNotice = user.empresaId ? await getOrderQuotaNotice(Number(user.empresaId)).catch(() => null) : null;
+  return <DashboardClientLayout planAccess={planAccess} initialUser={user}>
+    {quotaNotice && <p role="status" className="mx-4 mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm">{quotaNotice}</p>}
+    {children}
+  </DashboardClientLayout>;
 }
