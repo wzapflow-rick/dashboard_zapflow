@@ -23,10 +23,10 @@ try {
     clients.push(c);
   }
   const [admin,...workers]=clients;
-  await admin.query(`CREATE TABLE empresas(id integer PRIMARY KEY);
+  await admin.query(`CREATE TABLE empresas(id integer PRIMARY KEY, planos text DEFAULT 'parceria');
     CREATE TABLE pedidos(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, empresa_id integer REFERENCES empresas(id),
         status text, status_pagamento text, origem text, chave_reenvio uuid);
-    INSERT INTO empresas VALUES (1), (2), (3);
+    INSERT INTO empresas (id) VALUES (1), (2), (3);
     CREATE UNIQUE INDEX retries ON pedidos(empresa_id,chave_reenvio) WHERE chave_reenvio IS NOT NULL;`);
   await admin.query(await readFile(new URL('../scripts/order-quota.sql',import.meta.url),'utf-8'));
   const newCycle=async n => (await admin.query(`INSERT INTO zapflash_order_quota_cycles(empresa_id,plan,starts_at,ends_at)

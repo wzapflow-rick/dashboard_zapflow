@@ -4,7 +4,7 @@ import { PGlite } from '@electric-sql/pglite';
 
 const database = new PGlite();
 await database.exec(`
-CREATE TABLE empresas (id integer PRIMARY KEY);
+CREATE TABLE empresas (id integer PRIMARY KEY, planos text DEFAULT 'parceria');
 CREATE TABLE pedidos (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   empresa_id integer NOT NULL REFERENCES empresas(id),
@@ -14,7 +14,7 @@ CREATE TABLE pedidos (
   chave_reenvio uuid
 );
 CREATE UNIQUE INDEX pedido_reenvio_key ON pedidos (empresa_id, chave_reenvio) WHERE chave_reenvio IS NOT NULL;
-INSERT INTO empresas VALUES (1), (2), (3), (4), (5), (6);
+INSERT INTO empresas (id) VALUES (1), (2), (3), (4), (5), (6), (7);
 `);
 const migration = await readFile(new URL('../scripts/order-quota.sql', import.meta.url), 'utf8');
 await database.exec(migration);
@@ -78,5 +78,12 @@ SELECT id,'parceria', now()-interval '11 days','simulado:2' FROM zapflash_order_
 await add(6);
 assert.equal((await database.query(`SELECT round(extract(epoch FROM (now()-starts_at))/86400)::int AS elapsed
 FROM zapflash_order_quota_cycles WHERE empresa_id=6 ORDER BY id DESC LIMIT 1`)).rows[0].elapsed,10);
+await cycle(7, 'parceria', -1, 29);
+const changeId = (await database.query('SELECT id FROM zapflash_order_quota_cycles WHERE empresa_id=7')).rows[0].id;
+await database.query("INSERT INTO zapflash_order_quota_renewals (source_cycle_id,plan,paid_at,payment_ref) VALUES ($1,'start',now(),'simulado:upgrade')",[changeId]);
+await fill(7,50);
+assert.equal((await database.query('SELECT planos FROM empresas WHERE id=7')).rows[0].planos,'parceria');
+await add(7);
+assert.equal((await database.query('SELECT planos FROM empresas WHERE id=7')).rows[0].planos,'start');
 await database.close();
 console.log('OK: migração repetível, loja antiga, 50/51, 200/201, Pro sem cota, expiração, renovação antecipada sem perder saldo, iFood, reenvio e Pix pendente/cancelado/confirmado');

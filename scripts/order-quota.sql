@@ -72,6 +72,10 @@ BEGIN
     RETURNING id INTO next_id;
     UPDATE public.zapflash_order_quota_renewals
     SET activated_cycle_id = next_id WHERE source_cycle_id = old_cycle.id;
+    -- Projeta o plano efetivo para recursos legados que ainda leem empresas.planos.
+    -- Uma renovação pré-paga nunca muda o plano da empresa antes da ativação.
+    UPDATE public.empresas SET planos = renewal.plan
+    WHERE id = company_id AND planos IS DISTINCT FROM renewal.plan;
     RETURN next_id;
 END;
 $$;
