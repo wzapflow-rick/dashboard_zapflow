@@ -4,7 +4,7 @@ import { CheckoutCouponError, isCouponReservationUnavailable, type CheckoutCoupo
 import { getActivePublicMenuPlan } from '@/lib/public-menu-plan';
 import { getPlanAccess } from '@/lib/plan-access';
 import { isOrderQuotaUnavailable } from '@/lib/order-quota';
-import { findCustomerByPhone, saveCustomerByPhone } from '@/lib/customer-records';
+import { saveCustomerByPhone } from '@/lib/customer-records';
 import { notifyNewOrder } from '@/lib/push';
 import { revalidatePath } from 'next/cache';
 import { sendOrderCreatedMessage, sendOrderStatusMessage, sendOwnerNewOrderMessage } from '@/lib/whatsapp';
@@ -71,21 +71,12 @@ interface CreatePublicOrderData {
     pagamentoIntegrado?: boolean;
 }
 
-export async function checkCustomerByPhone(empresaId: number, telefone: string) {
-    try {
-        if (!Number.isSafeInteger(Number(empresaId)) || Number(empresaId) <= 0) return null;
-        return await findCustomerByPhone(Number(empresaId), telefone);
-    } catch (error) {
-        console.error('Erro ao verificar cliente:', error);
-        return null;
-    }
-}
-
 async function ensureCliente(empresaId: number, telefone: string, nome: string, endereco?: string, bairro?: string) {
     try {
+        // Os dados informados ficam no pedido; checkout anônimo só cria a ficha se não existir.
         const customer = await saveCustomerByPhone(empresaId, telefone, {
             nome, endereco, bairro_entrega: bairro,
-        }, true);
+        }, false);
         return customer?.id ?? null;
     } catch (error) {
         console.error('Erro ao garantir cliente:', error);

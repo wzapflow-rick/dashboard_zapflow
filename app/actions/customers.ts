@@ -1,14 +1,14 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { getMe } from '@/lib/session-server';
+import { getMe, requireRole } from '@/lib/session-server';
 import { CustomerUpsertSchema } from '@/lib/validations';
 import { logAction } from '@/lib/audit';
 import { pg } from '@/lib/postgres';
 import { CLIENTES_TABLE, PEDIDOS_TABLE, LOYALTY_POINTS_TABLE } from '@/lib/tables';
 import type { ClienteRow, Id, LoyaltyPointsRow, PedidoRow } from '@/lib/types/domain';
 import { customerPhoneIdentity } from '@/lib/customer-phone';
-import { customerPhoneCondition, customerPhoneParams, readSavedBotMode, saveCustomerByPhone } from '@/lib/customer-records';
+import { customerPhoneCondition, customerPhoneParams, findCustomerByPhone, readSavedBotMode, saveCustomerByPhone } from '@/lib/customer-records';
 import { ORDER_DAY_IN_BRASILIA } from '@/lib/order-date-sql';
 import { getErrorMessage } from '@/lib/errors';
 
@@ -32,6 +32,13 @@ export interface CustomerWithStats {
 const customerUpsertAttempts = new Map<string, { count: number; lastAttempt: number }>();
 const MAX_CUSTOMER_ATTEMPTS = 10;
 const CUSTOMER_WINDOW_MS = 60 * 1000;
+
+// Busca mínima para preencher o pedido manual, restrita à loja da sessão.
+export async function findCustomerForManualOrder(telefone: string): Promise<{ nome: string | null } | null> {
+    const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
+    const customer = await findCustomerByPhone(user.empresaId, telefone);
+    return customer ? { nome: customer.nome } : null;
+}
 
 export async function getCustomers() {
     try {

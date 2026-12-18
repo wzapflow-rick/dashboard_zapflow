@@ -10,9 +10,8 @@ import { getCompositeProducts, type CompositeProduct, type CompositeItem } from 
 import { createManualOrder } from '@/app/actions/orders';
 import { toast } from 'sonner';
 import { customerPhoneIdentity } from '@/lib/customer-phone';
-import { checkCustomerByPhone } from '@/app/actions/public-orders';
+import { findCustomerForManualOrder } from '@/app/actions/customers';
 import RegisterCustomerModal from '@/components/expedition/register-customer-modal';
-import { getMe } from '@/app/actions/auth';
 
 interface Product {
     id: number;
@@ -62,21 +61,9 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess, initialC
     const [phoneChecked, setPhoneChecked] = useState(Boolean(initialPhone));
     const [showRegisterModal, setShowRegisterModal] = useState(false);
     const [customerToRegister, setCustomerToRegister] = useState<any>(null);
-    const [empresaId, setEmpresaId] = useState<number | null>(null);
     const lastCheckedPhoneRef = useRef(initialPhoneIdentity?.stored ?? '');
     const lookupRequest = useRef(0);
     const hasOpenedRegisterModalRef = useRef<boolean>(false);
-
-    const fetchUser = async () => {
-        try {
-            const user = await getMe();
-            if (user?.empresaId) {
-                setEmpresaId(user.empresaId);
-            }
-        } catch (error) {
-            console.error('Erro ao buscar usuário:', error);
-        }
-    };
 
     const fetchProducts = async () => {
         try {
@@ -99,14 +86,13 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess, initialC
         if (isOpen) {
             queueMicrotask(() => {
                 fetchProducts();
-                fetchUser();
             });
         }
     }, [isOpen]);
 
     const checkCustomerExists = useCallback(async (telefone: string) => {
         const cleanPhone = customerPhoneIdentity(telefone)?.stored;
-        if (!cleanPhone || !empresaId) {
+        if (!cleanPhone) {
             setPhoneChecked(false);
             setIsExistingCustomer(false);
             hasOpenedRegisterModalRef.current = false;
@@ -122,15 +108,13 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess, initialC
         const request = ++lookupRequest.current;
         setCheckingCustomer(true);
         try {
-            const customer = await checkCustomerByPhone(empresaId, cleanPhone);
+            const customer = await findCustomerForManualOrder(cleanPhone);
             if (request !== lookupRequest.current) return;
 
             if (customer) {
                 setIsExistingCustomer(true);
                 setClienteNome(String(customer.nome || ''));
                 hasOpenedRegisterModalRef.current = false;
-                // Preencher outros dados se disponíveis
-                // Não vamos preencher endereço aqui, pois não temos campos no modal
             } else {
                 setIsExistingCustomer(false);
             }
@@ -144,18 +128,18 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess, initialC
         } finally {
             if (request === lookupRequest.current) setCheckingCustomer(false);
         }
-    }, [empresaId, phoneChecked]);
+    }, [phoneChecked]);
 
     // Debounce para verificar cliente quando telefone muda
     useEffect(() => {
         if (!isOpen) return;
         const timer = setTimeout(() => {
-            if (clienteTelefone && empresaId) {
+            if (clienteTelefone) {
                 checkCustomerExists(clienteTelefone);
             }
         }, 500);
         return () => clearTimeout(timer);
-    }, [isOpen, clienteTelefone, empresaId, checkCustomerExists]);
+    }, [isOpen, clienteTelefone, checkCustomerExists]);
 
     const addToCart = (product: Product) => {
         setCart(prev => {
