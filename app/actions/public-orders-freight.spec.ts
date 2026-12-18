@@ -277,3 +277,37 @@ describe('validação dos dados antes de criar o pedido', () => {
     noWrite();
   });
 });
+
+test('entregas registram novos clientes sem sobrescrever a ficha existente em pedidos seguintes', async () => {
+  let savedContactAddress: string | undefined;
+  const clientQuery = jest.fn(async (sql: string, params?: unknown[]) => {
+    if (sql.includes('FROM clientes c')) {
+      return { rows: savedContactAddress ? [{ id: 34, nome: data.clienteNome, endereco: savedContactAddress }] : [] };
+    }
+    if (sql.startsWith('INSERT INTO clientes')) {
+      savedContactAddress = String(params?.[3]);
+      return { rows: [{ id: 34 }] };
+    }
+    return { rows: [] };
+  });
+  const release = jest.fn();
+  (pg.getClient as jest.Mock).mockResolvedValue({ query: clientQuery, release });
+  create.mockImplementation(async (_table: string, row: { endereco_entrega?: string }) => {
+    return { id: row.endereco_entrega?.startsWith('Rua Nova') ? 18 : 17 };
+  });
+
+  const order = { ...data, ...quote, formaPagamento: 'dinheiro' as const, pagamentoIntegrado: false };
+  const returningOrder = { ...order, clienteEndereco: 'Rua Nova, 52' };
+
+  expect(await createPublicOrder(order)).toMatchObject({ success: true, orderId: 17 });
+  expect(await createPublicOrder(returningOrder)).toMatchObject({ success: true, orderId: 18 });
+  expect(clientQuery.mock.calls.filter(([sql]) => sql.startsWith('INSERT INTO clientes'))).toHaveLength(1);
+  expect(savedContactAddress).toBe(data.clienteEndereco);
+  expect(create.mock.calls.filter(([table]) => table === 'pedidos').map(([, row]) => row.endereco_entrega)).toEqual([
+    'Rua de Teste, 10, Centro',
+    'Rua Nova, 52, Centro',
+  ]);
+  expect(clientQuery.mock.calls.filter(([sql]) => sql.includes('pg_advisory_xact_lock'))).toHaveLength(2);
+  expect(clientQuery.mock.calls.some(([sql]) => /UPDATE\s+clientes/i.test(sql))).toBe(false);
+  expect(release).toHaveBeenCalledTimes(2);
+});

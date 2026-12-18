@@ -11,7 +11,7 @@ import { formatarHorarioPedido } from '@/lib/horarios';
 import { normalizeCheckoutPhone, splitCheckoutAddress, validateCheckoutAddress, validateCheckoutContact, type CheckoutContactField } from '@/lib/public-checkout-contact';
 import type { PublicCheckoutQuote } from '@/lib/public-checkout-quote';
 import { createPublicOrder, previewPublicCheckoutCoupon } from '@/app/actions/public-orders';
-import { getClientPoints, getLoyaltyConfig } from '@/app/actions/loyalty';
+import { getLoyaltyConfig } from '@/app/actions/loyalty';
 import { calculateDeliveryFee, geocodeAddress, getDeliveryConfig, getAvailableBairros, getDeliveryRateByBairro } from '@/app/actions/delivery';
 import { createPayment, getCheckoutPixStatus, resumeCheckoutPix } from '@/app/actions/mercadopago';
 import { forgetPixCheckoutKey, readPixCheckoutKey, storePixCheckoutKey } from '@/lib/pix-checkout-session';
@@ -103,13 +103,6 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
   const [deliveryInfo, setDeliveryInfo] = useState<{ distance?: number; duration?: number; tempo_estimado?: string } | null>(null);
   const [deliveryConfig, setDeliveryConfig] = useState<{ auto_radius: boolean; taxa_entrega_fixa: number } | null>(null);
   const [availableBairros, setAvailableBairros] = useState<Array<{ bairro: string; taxa: number; tempo_estimado: string }>>([]);
-
-  // Client points
-  const [clientPoints, setClientPoints] = useState<number | null>(null);
-  const [loadingPoints, setLoadingPoints] = useState(false);
-  const [isExistingCustomer, setIsExistingCustomer] = useState(false);
-  const [checkingCustomer, setCheckingCustomer] = useState(false);
-  const [phoneChecked, setPhoneChecked] = useState(false);
 
   // Payment data
   const [paymentData, setPaymentData] = useState({
@@ -218,7 +211,8 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
   };
 
   // Cálculo do desconto por pontos
-  const pontosDisponiveis = clientPoints || 0;
+  // Não reative consulta de saldo por número no formulário anônimo.
+  const pontosDisponiveis: number = 0;
   const maxDescontoPorPontos = useMemo(() => {
     if (!loyaltyConfig || pontosDisponiveis < loyaltyConfig.pontos_para_desconto) return 0;
     const blocosCompletos = Math.floor(pontosDisponiveis / loyaltyConfig.pontos_para_desconto);
@@ -262,28 +256,6 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
       getAvailableBairros(empresaId).then(setAvailableBairros);
     }
   }, [empresaId, aceitaDelivery]);
-
-  const fetchClientPoints = async (phone: string) => {
-    const cleanPhone = normalizeCheckoutPhone(phone);
-    if (!cleanPhone) return;
-
-    setLoadingPoints(true);
-    try {
-      const points = await getClientPoints(cleanPhone);
-      const pontosDisponiveis = (points?.pontos_acumulados || 0) - (points?.pontos_gastos || 0);
-      setClientPoints(pontosDisponiveis);
-    } catch (error) {
-      setClientPoints(null);
-    } finally {
-      setLoadingPoints(false);
-    }
-  };
-
-  useEffect(() => {
-    if (customerData.telefone && step === 'customer' && phoneChecked) {
-      queueMicrotask(() => fetchClientPoints(customerData.telefone));
-    }
-  }, [customerData.telefone, step, phoneChecked]);
 
   const fieldId = (field: CheckoutContactField) => `${contactFormId}-${field}`;
   const reportContactIssue = (issue: { field: CheckoutContactField; message: string }) => {
@@ -380,36 +352,6 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
       setDeliveryFee(0);
     } finally {
       setDeliveryLoading(false);
-    }
-  };
-
-  const checkCustomerExists = async () => {
-    const cleanPhone = normalizeCheckoutPhone(customerData.telefone);
-    if (!cleanPhone) return;
-
-    setCheckingCustomer(true);
-    try {
-      const { checkCustomerByPhone } = await import('@/app/actions/public-orders');
-      const customer = await checkCustomerByPhone(empresaId || 0, cleanPhone);
-
-      if (customer) {
-        setIsExistingCustomer(true);
-        setCustomerData(prev => ({
-          ...prev,
-          nome: String(customer.nome || ''),
-          ...splitCheckoutAddress(customer.endereco),
-          bairro: String(customer.bairro_entrega || ''),
-          cidade: String(customer.cidade || ''),
-        }));
-      } else {
-        setIsExistingCustomer(false);
-      }
-      setPhoneChecked(true);
-    } catch (error) {
-      setIsExistingCustomer(false);
-      setPhoneChecked(true);
-    } finally {
-      setCheckingCustomer(false);
     }
   };
 
@@ -1033,6 +975,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                       <div className="space-y-2.5">
                         <input
                           type="text"
+                          autoComplete="name"
                           placeholder="Seu nome"
                           value={customerData.nome}
                           onChange={(e) => setCustomerData({ ...customerData, nome: e.target.value })}
