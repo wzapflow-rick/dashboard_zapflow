@@ -12,6 +12,7 @@ import { checkRateLimit, clearRateLimitAttempts, checkLoginRateLimit, clearLogin
 import { notifySecurityRateLimitBlocked } from '@/lib/discord';
 import { requireAdmin } from '@/lib/session-server';
 import { matchesCompanyPassword } from '@/lib/company-password';
+import { staffPasswordBinding } from '@/lib/staff-password-session';
 
 export async function login(data: any) {
     try {
@@ -84,7 +85,7 @@ export async function login(data: any) {
 
         const usuarioSenha = usuario?.senha_hash || usuario?.senha || usuario?.password_hash;
 
-        if (usuario && usuarioSenha && bcrypt.compareSync(password, usuarioSenha)) {
+        if (usuario && typeof usuarioSenha === 'string' && usuarioSenha && bcrypt.compareSync(password, usuarioSenha)) {
             if (usuario.ativo !== true) {
                 logger.securityLoginFailure(email, 'ACCOUNT_DISABLED', 'Usuário desativado');
                 await new Promise(resolve => setTimeout(resolve, 1000));
@@ -102,7 +103,8 @@ export async function login(data: any) {
                 onboarded: true,
                 controle_estoque: false,
                 role: usuario.role || 'atendente',
-                source: 'usuario'
+                source: 'usuario',
+                staffPasswordTag: staffPasswordBinding(usuario.id, usuario.empresa_id, usuarioSenha),
             });
 
             const isProduction = process.env.NODE_ENV === 'production';
