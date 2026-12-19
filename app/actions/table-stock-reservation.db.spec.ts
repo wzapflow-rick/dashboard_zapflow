@@ -125,6 +125,88 @@ const testUrl = process.env.ZAPFLASH_TABLE_TEST_URL;
     expect(await stock()).toBe('4.00');
   });
 
+  it('mantém linhas aceitas sem controle fora de um pedido já reservado', async () => {
+    const tracked = await send();
+    await pg.query('UPDATE empresas SET controle_estoque = FALSE');
+    const off = await send();
+    expect(off.id).not.toBe(tracked.id);
+    expect(off.estoque_reservado).toBeNull();
+    expect(await pg.raw('SELECT estoque_reservado FROM pedidos WHERE id = $1', [tracked.id]))
+      .toEqual([{ estoque_reservado: { 1: 2 } }]);
+    await pg.query('UPDATE empresas SET controle_estoque = TRUE');
+    const backOn = await send();
+    expect(backOn.id).not.toBe(off.id);
+    expect(backOn.estoque_reservado).toEqual({ 1: 2 });
+    expect(await fecharMesa(1)).toEqual({ total: 75, comandas: 1 });
+    expect(await stock()).toBe('2.00');
+  });
+
+  it('mantém a decisão de estoque quando a configuração muda durante a gravação', async () => {
+    await pg.query(`
+      CREATE OR REPLACE FUNCTION mesa_qa_lock_insert() RETURNS trigger AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(209841); RETURN NEW; END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER mesa_qa_lock_insert BEFORE INSERT ON pedidos
+      FOR EACH ROW EXECUTE FUNCTION mesa_qa_lock_insert();
+    `);
+    const blocker = await pg.getClient();
+    let submission: ReturnType<typeof send> | undefined;
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_advisory_xact_lock(209841)');
+      submission = send();
+      submission.catch(() => undefined);
+      let waiting = false;
+      for (let i = 0; i < 80 && !waiting; i++) {
+        const { rows: [status] } = await pg.query<{ waiting: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+           WHERE wait_event = 'advisory' AND query ILIKE '%INSERT INTO pedidos%') AS waiting`,
+        );
+        waiting = status.waiting;
+        if (!waiting) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(waiting).toBe(true);
+      await blocker.query('UPDATE empresas SET controle_estoque = FALSE');
+      await blocker.query('COMMIT');
+      await expect(submission).resolves.toMatchObject({ estoque_reservado: { 1: 2 } });
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+      await submission?.catch(() => undefined);
+      await pg.query('DROP TRIGGER mesa_qa_lock_insert ON pedidos');
+    }
+  });
+
+  it('fecha duas mesas com insumos em ordem inversa sem travar nenhuma', async () => {
+    await pg.query(`
+      UPDATE empresas SET mesa_pedido_direto = TRUE;
+      INSERT INTO insumos VALUES (2, 1, 6);
+      INSERT INTO produtos VALUES (11, 1);
+      INSERT INTO produto_insumos (produto_id, insumo_id, quantidade_necessaria) VALUES (11, 2, 2);
+      CREATE OR REPLACE FUNCTION mesa_qa_pause() RETURNS trigger AS $$
+      BEGIN PERFORM pg_sleep(0.15); RETURN NEW; END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER mesa_qa_pause BEFORE UPDATE ON insumos
+      FOR EACH ROW EXECUTE FUNCTION mesa_qa_pause();
+    `);
+    try {
+      const drink = { ...item, id: 11, produto: 'Bebida' };
+      await send([item], 1);
+      await send([drink], 1);
+      await send([drink], 2);
+      await send([item], 2);
+      const results = await Promise.allSettled([fecharMesa(1), fecharMesa(2)]);
+      expect(results).toEqual([
+        { status: 'fulfilled', value: { total: 50, comandas: 1 } },
+        { status: 'fulfilled', value: { total: 50, comandas: 1 } },
+      ]);
+      expect(await pg.raw('SELECT quantidade_atual FROM insumos ORDER BY id'))
+        .toEqual([{ quantidade_atual: '2.00' }, { quantidade_atual: '2.00' }]);
+    } finally {
+      await pg.query('DROP TRIGGER mesa_qa_pause ON insumos');
+    }
+  });
+
   it('valida a ficha de sabores da mesa sem consumir a ficha de um produto de mesmo ID', async () => {
     await pg.query(`
       INSERT INTO grupos_slots VALUES (10, 1, 'fracionado', 'mais_caro', '[20,21]');
@@ -136,5 +218,22 @@ const testUrl = process.env.ZAPFLASH_TABLE_TEST_URL;
     ] };
     await expect(send([pizza])).resolves.toMatchObject({ estoque_reservado: { 1: 3 } });
     await expect(send([{ ...pizza, complements: [{ id: 99, grupo_id: 10 }] }])).rejects.toThrow(/sabores/i);
+  });
+  it('considera frações positivas abaixo de um centésimo em ficha de sabores', async () => {
+    await pg.query(`
+      UPDATE insumos SET quantidade_atual = 0;
+      INSERT INTO grupos_slots VALUES (10, 1, 'fracionado', 'mais_caro', '[20,21,22]');
+      INSERT INTO itens_base VALUES (20, 1, 'Queijo'), (21, 1, 'Tomate'), (22, 1, 'Cebola');
+      INSERT INTO item_base_insumo VALUES (20, 1, 1, 0.01);
+    `);
+    const pizza = { ...item, isComposite: true, compositeId: 'composite-10', complements: [
+      { id: 20 }, { id: 21 }, { id: 22 },
+    ] };
+    await expect(send([pizza])).rejects.toThrow(/estoque/i);
+    expect(await pg.raw('SELECT id FROM pedidos')).toHaveLength(0);
+    await pg.query('UPDATE insumos SET quantidade_atual = 0.01');
+    await expect(send([pizza])).resolves.toMatchObject({ estoque_reservado: { 1: 0.01 } });
+    await expect(fecharMesa(1)).resolves.toEqual({ total: 25, comandas: 1 });
+    expect(await stock()).toBe('0.00');
   });
 });

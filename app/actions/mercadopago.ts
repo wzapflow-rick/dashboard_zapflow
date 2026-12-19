@@ -1,5 +1,7 @@
 'use server';
 
+import { CHECKOUT_EXPIRED, CHECKOUT_EXPIRED_MESSAGE } from '@/lib/abandoned-checkout-state';
+import { markInitialCardSubmission, releaseAbandonedCheckouts } from '@/lib/abandoned-checkout';
 import { isCouponReservationUnavailable } from '@/lib/checkout-coupon';
 import { holdReservationsForPixReplacement, releaseVerifiedPixReservation } from '@/lib/pix-reservation';
 import { pixAttemptCannotApprove, PIX_RESERVATION_RENEWING } from '@/lib/pix-reservation-state';
@@ -126,6 +128,7 @@ export interface CreatePaymentResult {
     ticketUrl?: string;
     error?: string;
     pix?: PixCheckoutStatus;
+    checkoutExpired?: boolean;
 }
 
 function ownsCheckoutPix(order: PedidoData, key: unknown): boolean {
@@ -348,9 +351,19 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
         const denied = { success: false, error: 'Não foi possível confirmar esta tentativa de checkout.' };
         if (!Number.isSafeInteger(pedidoId) || pedidoId <= 0 || !isPixCheckoutKey(input.checkoutKey)) return denied;
 
-        const pedido = await pg.findById<PedidoData>('pedidos', pedidoId);
+        let pedido = await pg.findById<PedidoData>('pedidos', pedidoId);
         if (!pedido || !(isPix ? ownsCheckoutPix(pedido, input.checkoutKey) : ownsCheckoutCard(pedido, input.checkoutKey))) {
             return denied;
+        }
+        if (pedido.status === 'pagamento_pendente' && !pedido.payment_id) {
+            await releaseAbandonedCheckouts(Number(pedido.empresa_id));
+            const current = await pg.findById<PedidoData>('pedidos', pedidoId);
+            if (!current || !(isPix ? ownsCheckoutPix(current, input.checkoutKey) : ownsCheckoutCard(current, input.checkoutKey))) return denied;
+            pedido = current;
+        }
+        if (!isPix && pedido.status === 'cancelado') {
+            return { success: false, checkoutExpired: pedido.status_pagamento === CHECKOUT_EXPIRED,
+                error: pedido.status_pagamento === CHECKOUT_EXPIRED ? CHECKOUT_EXPIRED_MESSAGE : 'Este pedido foi cancelado.' };
         }
         if (isPix && pedido.status === 'cancelado') return { success: true, pix: { state: 'order_cancelled' } };
         if (isPix && pedido.status_pagamento === 'aprovado') return { success: true, pix: { state: 'approved' }, status: 'approved' };
@@ -547,6 +560,14 @@ export async function createPayment(input: CreatePaymentInput): Promise<CreatePa
 
         if (isPix && !reservedReplacement && !await markPixSubmission(pedido)) {
             return recoverCheckoutReceipt(pedidoId, input.checkoutKey!);
+        }
+
+        if (!isPix && !pedido.payment_id && !await markInitialCardSubmission(pedido, input.checkoutKey!)) {
+            const current = await pg.findById<PedidoData>('pedidos', pedidoId);
+            if (current?.status_pagamento === CHECKOUT_EXPIRED) {
+                return { success: false, checkoutExpired: true, error: CHECKOUT_EXPIRED_MESSAGE };
+            }
+            return { success: false, error: 'Não foi possível iniciar o pagamento. Confira o status antes de tentar novamente.' };
         }
 
         const mpResponse = await fetch('https://api.mercadopago.com/v1/payments', {

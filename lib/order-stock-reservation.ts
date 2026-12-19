@@ -11,8 +11,14 @@ export function readReservedUsage(snapshot: PedidoRow['estoque_reservado']): Map
 }
 
 export function roundReservation(demand: Map<number, number>) {
-  return new Map([...demand].map(([id, amount]): [number, number] => [id, Math.round((amount + Number.EPSILON) * 100) / 100])
-    .filter(([, amount]) => amount > 0));
+  // O saldo físico é registrado em centésimos na unidade do insumo.
+  // Arredondar para o centésimo mais próximo pode apagar o consumo de
+  // um sabor pequeno. Reserve a menor quantidade representável que cubra
+  // todo o consumo já somado. A tolerância só elimina ruído de ponto flutuante.
+  return new Map([...demand].flatMap(([id, amount]): [number, number][] => {
+    if (!Number.isFinite(amount) || amount <= 0) return [];
+    return [[id, Math.max(1, Math.ceil(amount * 100 - 1e-8)) / 100]];
+  }));
 }
 
 export async function stockFreeForOrder(

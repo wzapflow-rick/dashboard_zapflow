@@ -5,13 +5,14 @@ import { Client } from 'pg';
 import { pg, getPool } from '@/lib/postgres';
 import { applyOrderCompletion, collectOrderStock } from '@/lib/order-completion-effects';
 import { readPublicMenuStockAvailability } from '@/lib/public-menu-stock';
-import { extendOrderStockReservation, requirePublicCheckoutStock } from '@/lib/public-checkout-stock';
-import { createManualOrder } from './orders';
+import { extendOrderStockReservation, requirePublicCheckoutStock, reservePublicOrderStock } from '@/lib/public-checkout-stock';
+import { createManualOrder, updateOrderItems } from './orders';
 import type { PedidoRow } from '@/lib/types/domain';
-import { adjustInsumo, deleteInsumo, getInsumos, getReceitaDoProduto, getTodasReceitas, saveReceitaDoProduto, upsertInsumo } from './insumos';
+import { adjustInsumo, deleteInsumo, getInsumos, getInsumosForManagement, getReceitaDoProduto, getTodasReceitas, saveReceitaDoProduto, upsertInsumo } from './insumos';
 
 jest.unmock('@/lib/validations');
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
+jest.mock('@/lib/audit', () => ({ logAction: jest.fn(async () => {}) }));
 jest.mock('@/lib/session-server', () => ({
     getMe: jest.fn(async () => ({ empresaId: 1 })),
     requireRole: jest.fn(async () => ({ empresaId: 1 })),
@@ -67,7 +68,9 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
 
     it('cadastra, soma entradas concorrentes, preserva o saldo na edição e corrige com saldo conferido', async () => {
         const metadata = { nome: 'Farinha', unidade_medida: 'kg', estoque_minimo: 2, custo_por_unidade: 4 };
+        await expect(upsertInsumo({ ...metadata, quantidade_atual: 0.001 })).rejects.toThrow('duas casas decimais');
         const ingredient = await upsertInsumo({ ...metadata, quantidade_atual: 10 });
+        await expect(adjustInsumo(ingredient.id, 0.001, 'entrada')).rejects.toThrow('duas casas decimais');
         const starting = await getInsumos();
         expect(starting.map(row => row.id)).toEqual(expect.arrayContaining([91, ingredient.id]));
         expect(starting.every(row => row.empresa_id === 1)).toBe(true);
@@ -89,11 +92,15 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
 
     it('salva e usa ficha no esquema legado, preserva reserva e baixa a quantidade da venda', async () => {
         await saveReceitaDoProduto(101, [{ insumo_id: 91, quantidade_necessaria: 0.25 }]);
+        await expect(saveReceitaDoProduto(101, [{ insumo_id: 91, quantidade_necessaria: 0.015 }])).rejects.toThrow('duas casas decimais');
         expect(Number((await getReceitaDoProduto(101))[0].quantidade_necessaria)).toBe(0.25);
         expect(await getTodasReceitas()).toHaveLength(1);
         await expect(deleteInsumo(91)).rejects.toThrow('fichas técnicas');
 
         await pg.query("INSERT INTO pedidos (id, empresa_id, status, status_pagamento, estoque_reservado) VALUES (501, 1, 'pendente', NULL, '{\"91\": 1.50}')");
+        expect(await getInsumosForManagement()).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: 91, quantidade_atual: 3, quantidade_reservada: 1.5, quantidade_disponivel: 1.5 }),
+        ]));
         await expect(adjustInsumo(91, 1, 'ajuste', 3)).rejects.toThrow('quantidade reservada');
         await expect(deleteInsumo(91)).rejects.toThrow('reservado');
 
@@ -207,5 +214,68 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
         }] };
         expect(await collectOrderStock(common)).toEqual(new Map([[96, 0.5]]));
         await expect(requirePublicCheckoutStock(common)).resolves.toBeUndefined();
+    });
+    it('reserva e baixa a menor quantidade representável em receitas fracionadas', async () => {
+        await pg.query(`
+          INSERT INTO insumos (id, empresa_id, nome, unidade_medida, quantidade_atual)
+              VALUES (98, 1, 'Insumo fracionado', 'kg', .01);
+          INSERT INTO item_base_insumo VALUES (61, 98, 1, .01);
+          INSERT INTO pedidos (id, empresa_id, status) VALUES (510, 1, 'pendente');
+        `);
+        const items = [{ id: 445, isComposite: true, compositeId: 'composite-445', quantidade: 1,
+            complements: [{ id: 61, fator_proporcao: 1 / 3, receita_tipo: 'item_base' as const }] }];
+        const order = { id: 510, empresa_id: 1, itens: items };
+        const client = await pg.getClient();
+        try {
+            await client.query('BEGIN');
+            const stock = await reservePublicOrderStock(order, client);
+            expect(stock).toEqual({ '98': .01 });
+            await client.query('COMMIT');
+            await expect(requirePublicCheckoutStock({ empresa_id: 1, itens: items }))
+                .rejects.toMatchObject({ reason: 'stock_insufficient' });
+            await client.query('BEGIN');
+            await applyOrderCompletion(client, {
+                ...order, status: 'finalizado', estoque_reservado: stock,
+                valor_total: null, criado_em: null, telefone_cliente: null,
+            });
+            await client.query("UPDATE pedidos SET status = 'finalizado' WHERE id = 510");
+            await client.query('COMMIT');
+            expect(Number((await getInsumos()).find(r => r.id === 98)?.quantidade_atual)).toBe(0);
+        } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        } finally {
+            client.release();
+        }
+    });
+
+    it('mantém a ficha já aceita quando alguém muda só o texto, mas ainda confere aumento de quantidade', async () => {
+        await pg.query(`
+            ALTER TABLE pedidos ADD COLUMN comanda_id int, ADD COLUMN observacoes text, ADD COLUMN subtotal numeric(10,2);
+            INSERT INTO produtos VALUES (451, 1);
+            INSERT INTO insumos (id, empresa_id, nome, unidade_medida, quantidade_atual)
+                VALUES (198, 1, 'Insumo da ficha no pedido', 'un', 5),
+                       (199, 1, 'Insumo da ficha nova', 'un', 0);
+            INSERT INTO produto_insumos (produto_id, insumo_id, quantidade_usada) VALUES (451, 198, 1);
+        `);
+        const before = [{ id: 451, quantidade: 1, preco_unitario: 10, produto: 'QA' }];
+        const accepted = await createManualOrder({
+            cliente_nome: 'QA observação', telefone_cliente: '', itens: JSON.stringify(before), valor_total: 10,
+        });
+        expect(accepted.estoque_reservado).toEqual({ '198': 1 });
+        await saveReceitaDoProduto(451, [{ insumo_id: 199, quantidade_necessaria: 2 }]);
+
+        const edited = [{ ...before[0], nome: 'QA revisado', observacao: 'sem canudo', subtotal: 10 }];
+        const { rows: [prior] } = await pg.query<PedidoRow>('SELECT itens FROM pedidos WHERE id = $1', [accepted.id]);
+        const result = await updateOrderItems(accepted.id, edited, 10, 'trocar a embalagem', prior.itens);
+
+        expect(result.order.estoque_reservado).toEqual({ '198': 1 });
+        expect(result.order.observacoes).toContain('trocar a embalagem');
+
+        await expect(updateOrderItems(accepted.id, [{ ...edited[0], quantidade: 2, subtotal: 20 }], 20,
+            undefined, result.order.itens)).rejects.toThrow('sem estoque');
+        const { rows: [stored] } = await pg.query<PedidoRow>('SELECT * FROM pedidos WHERE id = $1', [accepted.id]);
+        expect(stored.estoque_reservado).toEqual({ '198': 1 });
+        expect(Number(stored.valor_total)).toBe(10);
     });
 });

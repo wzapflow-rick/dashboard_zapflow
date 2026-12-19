@@ -13,6 +13,7 @@ interface PaymentFormProps {
   total: number;
   empresaId?: number; // Novo campo
   onSuccess: () => void;
+  onExpired?: (message: string) => void;
   onError?: (error: string) => void;
   onPendingChange?: (pending: boolean) => void;
 }
@@ -36,7 +37,7 @@ declare global {
   }
 }
 
-export default function PaymentForm({ pedidoId, checkoutKey, total, empresaId, onSuccess, onError, onPendingChange }: PaymentFormProps) {
+export default function PaymentForm({ pedidoId, checkoutKey, total, empresaId, onSuccess, onExpired, onError, onPendingChange }: PaymentFormProps) {
   const [loading, setLoading] = useState(false);
   const [paymentState, setPaymentState] = useState<PaymentState>('idle');
   const [statusMessage, setStatusMessage] = useState('');
@@ -290,7 +291,9 @@ export default function PaymentForm({ pedidoId, checkoutKey, total, empresaId, o
         }
       } else {
         setPaymentState('error');
-        setStatusMessage(result.error || 'Erro ao processar');
+        const message = result.error || 'Erro ao processar';
+        setStatusMessage(message);
+        if (result.checkoutExpired) onExpired?.(message);
       }
     } catch (error: any) {
       setPaymentState('error');

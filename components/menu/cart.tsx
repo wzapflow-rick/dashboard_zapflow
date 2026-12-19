@@ -65,6 +65,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     key: string; value: Awaited<ReturnType<typeof previewPublicCheckoutCoupon>>;
   } | null>(null);
   const [cupomError, setCupomError] = useState('');
+  const [stockIssue, setStockIssue] = useState<{ selection: string; message: string } | null>(null);
   const [showUpsell, setShowUpsell] = useState(false);
   const [loading, setLoading] = useState(false);
   const [orderId, setOrderId] = useState<number | null>(null);
@@ -169,6 +170,9 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     sabores: item.sabores,
     observacao: item.observacao,
   })), [items]);
+
+  const stockSelection = JSON.stringify(checkoutItems);
+  const stockFeedback = stockIssue?.selection === stockSelection ? stockIssue.message : null;
 
   const couponKey = aceitaCupom && empresaId && checkoutItems.length && couponRequest && !orderId
     ? JSON.stringify([empresaId, couponRequest, checkoutItems]) : null;
@@ -641,6 +645,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
         storePixCheckoutKey(empresaId, submittedKey);
         retainedPixAttempt.current = true;
       }
+      setStockIssue(null);
       const orderResult = await createPublicOrder({
         empresaId,
         chaveReenvio: checkoutAttempt.current,
@@ -689,7 +694,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
         } else if (orderResult.reason === 'stock_insufficient') {
           window.dispatchEvent(new Event('refresh-menu-stock'));
           setStep('cart');
-          toast.error(orderResult.message + ' Ajuste o carrinho antes de tentar novamente.');
+          setStockIssue({ selection: stockSelection, message: orderResult.message });
         } else {
           toast.error(orderResult.message);
         }
@@ -750,6 +755,8 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     retainedPixAttempt.current = false;
     if (restoredPix && pixStatus?.state === 'approved') clearCart();
     setOrderId(null);
+    setShowCardForm(false);
+    setCardPaymentPending(false);
     setSavedOrderTotal(null);
     setSavedSchedule(null);
     removeCoupon();
@@ -909,6 +916,12 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                 )}
                 {step === 'cart' && (
                   <div className="space-y-5">
+                    {stockFeedback && (
+                      <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-100">
+                        <p className="font-semibold">{stockFeedback}</p>
+                        <p className="mt-1">Reduza a quantidade, edite ou remova um item e tente novamente.</p>
+                      </div>
+                    )}
                     {items.length === 0 ? (
                       <div className="py-10 text-center">
                         <ShoppingCart className="size-14 text-[#1a1a1a] mx-auto mb-3" />
@@ -919,8 +932,8 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                         <div className="space-y-2.5">
                           {items.map((item) => (
                             <div key={item.id} className="bg-[#1a1a1a] rounded-2xl p-4 border border-[#2a2a2a]">
-                              <div className="flex justify-between items-start gap-4">
-                                <div className="flex-1">
+                              <div className="flex flex-wrap justify-between items-start gap-3">
+                                <div className="min-w-0 flex-1">
                                   <h4 className="font-bold text-white text-sm">{item.nome}</h4>
                                   {item.complementos?.map((grupo, idx) => (
                                     <p key={idx} className="text-[10px] text-gray-500 mt-0.5">
@@ -930,11 +943,26 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                                   <p className="text-xs font-black text-[#22c55e] mt-2">{formatPrice(item.preco * item.quantidade)}</p>
                                 </div>
                                 <div className="flex items-center bg-[#0a0a0a] rounded-xl border border-[#2a2a2a] p-1">
-                                  <button onClick={() => updateQuantity(item.id, item.quantidade - 1)} className="p-1.5 text-gray-500 hover:text-red-500"><Minus className="size-3.5" /></button>
-                                  <span className="w-8 text-center text-xs font-bold text-white">{item.quantidade}</span>
-                                  <button onClick={() => updateQuantity(item.id, item.quantidade + 1)} className="p-1.5 text-gray-500 hover:text-[#22c55e]"><Plus className="size-3.5" /></button>
+                                  <button type="button" aria-label={`Diminuir quantidade de ${item.nome}`} onClick={() => updateQuantity(item.id, item.quantidade - 1)} className="min-h-9 min-w-9 grid place-items-center text-gray-400 hover:text-red-400"><Minus className="size-3.5" /></button>
+                                  <span className="w-7 text-center text-xs font-bold text-white">{item.quantidade}</span>
+                                  <button type="button" aria-label={`Aumentar quantidade de ${item.nome}`} onClick={() => updateQuantity(item.id, item.quantidade + 1)} className="min-h-9 min-w-9 grid place-items-center text-gray-400 hover:text-green-400"><Plus className="size-3.5" /></button>
                                 </div>
                               </div>
+                              {stockFeedback && !orderId && (
+                                <div className="mt-2 flex flex-wrap gap-3">
+                                  {(item.isComposite || item.tamanho || !!item.complementos?.length || !!item.sabores?.length) && (
+                                    <button type="button" aria-label={`Editar ${item.nome}`}
+                                      onClick={() => window.dispatchEvent(new CustomEvent('edit-cart-item', { detail: { itemId: item.id } }))}
+                                      className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-gray-200 underline">
+                                      <Edit2 className="size-3.5" aria-hidden /> Editar
+                                    </button>
+                                  )}
+                                  <button type="button" aria-label={`Remover ${item.nome}`} onClick={() => removeItem(item.id)}
+                                    className="inline-flex min-h-11 items-center gap-1.5 text-xs font-semibold text-red-300 underline">
+                                    <Trash2 className="size-3.5" aria-hidden /> Remover
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -1212,7 +1240,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                             {pixStatus?.state === 'expired' ? 'Este Pix venceu.'
                               : pixStatus?.state === 'cancelled' ? 'Este Pix foi cancelado.'
                               : pixStatus?.state === 'rejected' ? 'Este Pix não foi aprovado.'
-                              : pixStatus?.state === 'order_cancelled' ? 'A loja cancelou este pedido. Não pague o Pix anterior.'
+                              : pixStatus?.state === 'order_cancelled' ? 'Este pedido foi encerrado. Volte ao cardápio e revise o carrinho. Não pague o Pix anterior.'
                               : pixStatus?.state === 'awaiting_expiry' ? 'O código venceu. Aguarde a confirmação do encerramento antes de gerar outro.'
                               : pixStatus?.state === 'not_started' ? 'Nenhum código aparece para este pedido. Você pode pedir o código de novo.'
                               : pixStatus?.state === 'waiting' ? 'Há um Pix pendente para este pedido.'
@@ -1250,6 +1278,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                           setStep('success');
                           clearCart();
                         }}
+                        onExpired={message => { returnToMenu(); toast.error(message); }}
                         onPendingChange={setCardPaymentPending}
                       />
                     ) : (

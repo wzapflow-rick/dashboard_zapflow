@@ -5,7 +5,7 @@ import { Search, Printer, RefreshCw, CloudOff, Cloud, Keyboard } from 'lucide-re
 import dynamic from 'next/dynamic';
 import { KanbanColumn } from '@/components/expedition/kanban-column';
 import { DRIVER_REQUIRED_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, getOrderFulfillment, isOrderOnRoute, nextExpeditionStatus } from '@/lib/order-fulfillment';
-import { cancelOrderFromExpedition, getOrders, updateOrderStatus, verificarEstoqueDoPedido } from '@/app/actions/orders';
+import { cancelOrderFromExpedition, getOrders, updateOrderStatus, verificarEstoqueDoPedido, type FaltaInsumo } from '@/app/actions/orders';
 import { checkExpeditionPix } from '@/app/actions/mercadopago';
 // O ticket precisa estar carregado junto com o painel para abrir mesmo sem rede.
 import PrintModal from '@/components/expedition/print-modal';
@@ -80,7 +80,7 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
   const [isRegisterModalOpen, setIsRegisterModalOpen] = useState(false);
   const [selectedOrderForRegister, setSelectedOrderForRegister] = useState<any>(null);
   const [isStockModalOpen, setIsStockModalOpen] = useState(false);
-  const [stockShortages, setStockShortages] = useState<any[]>([]);
+  const [stockShortages, setStockShortages] = useState<FaltaInsumo[]>([]);
   const [stockClient, setStockClient] = useState<{ nome: string, telefone: string } | null>(null);
   const [pendingMove, setPendingMove] = useState<{ id: number, nextStatus: string } | null>(null);
   const [isOrderCreatorOpen, setIsOrderCreatorOpen] = useState(false);

@@ -1,5 +1,6 @@
 /** @jest-environment node */
 
+import { markInitialCardSubmission, releaseAbandonedCheckouts } from '@/lib/abandoned-checkout';
 import { getCustomerHistory, getCustomers, upsertCustomer } from './customers';
 import { toggleBotStatus } from './bot';
 import { findCustomerByPhone, saveCustomerByPhone } from '@/lib/customer-records';
@@ -168,6 +169,10 @@ suite('totais de pedidos em PostgreSQL', () => {
     const onboarding = readFileSync('scripts/016_primeiro_produto_tutorial.sql', 'utf8');
     await pg.query(onboarding);
     await pg.query(onboarding);
+    const expiry = readFileSync('scripts/017_expirar_checkout_abandonado.sql', 'utf8');
+    await pg.query(expiry);
+    await pg.query(expiry);
+
   });
 
   beforeEach(async () => {
@@ -1507,6 +1512,108 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await createPublicOrder({ ...input, chaveReenvio: randomUUID() })).toMatchObject({ success: true });
   });
 
+  test('libera estoque, devolve os pontos exatos uma vez e permite um novo pedido', async () => {
+    await prepararCardapio();
+    await pg.query(`
+      INSERT INTO assinaturas (id, empresa_id, plano, status) VALUES (1, 1, 'eli', 'authorized');
+      INSERT INTO pagamentos_config VALUES (1, 1, 'token-ficticio-local');
+      INSERT INTO loyalty_points (empresa_id, cliente_telefone, pontos_acumulados)
+        VALUES (1, '11900000000', 200), (2, '11900000000', 500);
+    `);
+    const input = { ...pedidoComEstoque('pix'), pontosUsados: 100, desconto: 10, total: 10, chaveReenvio: randomUUID() };
+    const first = await createPublicOrder(input);
+    if (!first.success) throw new Error('Pedido teste não foi criado');
+    const id = first.orderId;
+    expect(await pg.findById('pedidos', id)).toMatchObject({
+      pontos_checkout_resgatados: 100, status: 'pagamento_pendente', status_pagamento: PIX_NOT_SUBMITTED,
+    });
+    expect(await pg.raw('SELECT pontos_acumulados FROM loyalty_points ORDER BY empresa_id'))
+      .toEqual([{ pontos_acumulados: 100 }, { pontos_acumulados: 500 }]);
+    await releaseAbandonedCheckouts(1);
+    expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'pagamento_pendente' });
+    await pg.query("UPDATE pedidos SET criado_em = now() - interval '31 minutes' WHERE id = $1", [id]);
+    await Promise.all([releaseAbandonedCheckouts(1), releaseAbandonedCheckouts(1)]);
+    await releaseAbandonedCheckouts(1);
+    expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'cancelado', status_pagamento: 'checkout_expirado' });
+    expect(await pg.raw('SELECT pontos_acumulados FROM loyalty_points ORDER BY empresa_id'))
+      .toEqual([{ pontos_acumulados: 200 }, { pontos_acumulados: 500 }]);
+    const provider = jest.fn();
+    const realFetch = global.fetch;
+    global.fetch = provider;
+    try {
+      expect(await createPayment({ pedidoId: id, paymentMethodId: 'pix', checkoutKey: input.chaveReenvio }))
+        .toMatchObject({ pix: { state: 'order_cancelled' } });
+      expect(provider).not.toHaveBeenCalled();
+    } finally { global.fetch = realFetch; }
+    expect(await createPublicOrder({ ...input, chaveReenvio: randomUUID() })).toMatchObject({ success: true });
+  });
+
+  test('checkout Pix vencido devolve a última vaga do cupom sem consumir uso', async () => {
+    const input = await prepararCupomPix();
+    const first = await createPublicOrder(input);
+    if (!first.success) throw new Error('Pedido teste não foi criado');
+    await pg.query("UPDATE pedidos SET criado_em = now() - interval '31 minutes' WHERE id = $1", [first.orderId]);
+    expect(await createPublicOrder({ ...input, chaveReenvio: randomUUID() })).toMatchObject({ success: true });
+    expect(await pg.findById('pedidos', first.orderId)).toMatchObject({ cupom_checkout_estado: 'liberado' });
+    expect(await pg.findById('cupons', 71)).toMatchObject({ usos_atuais: 0, ativo: true });
+  });
+
+  test('cartão comprovadamente não iniciado libera o cupom e não abre cobrança ao retornar', async () => {
+    await prepararCupomPix();
+    const key = randomUUID();
+    await pg.query(`INSERT INTO pedidos (id, empresa_id, status, status_pagamento, forma_pagamento, origem,
+         chave_reenvio, desconto, pontos_checkout_resgatados, criado_em)
+         VALUES (810, 1, 'pagamento_pendente', 'cartao_nao_iniciado', 'cartao', 'cardapio_publico',
+                  $1, 4, 0, now() - interval '31 minutes')`, [key]);
+    await pg.query('UPDATE pedidos SET cupom_checkout_id = 71 WHERE id = 810');
+    expect(await pg.findById('pedidos', 810)).toMatchObject({ cupom_checkout_estado: 'reservado' });
+    const provider = jest.fn();
+    const realFetch = global.fetch;
+    global.fetch = provider;
+    try {
+      expect(await createPayment({ pedidoId: 810, paymentMethodId: 'master', checkoutKey: key, token: 'ficticio' }))
+        .toMatchObject({ success: false, checkoutExpired: true });
+      expect(provider).not.toHaveBeenCalled();
+    } finally { global.fetch = realFetch; }
+    expect(await pg.findById('pedidos', 810)).toMatchObject({
+      status: 'cancelado', status_pagamento: 'checkout_expirado', cupom_checkout_estado: 'liberado',
+    });
+    expect(await pg.findById('cupons', 71)).toMatchObject({ usos_atuais: 0, ativo: true });
+  });
+
+  test('não libera checkout de outra loja, Pix em envio ou legado com desconto, nem cartão antigo sem ID', async () => {
+    await pg.query(`INSERT INTO pedidos (id, empresa_id, status, status_pagamento, forma_pagamento, origem,
+        payment_id, desconto, estoque_reservado, criado_em) VALUES
+        (800, 1, 'pagamento_pendente', 'pix_envio_iniciado', 'pix', 'cardapio_publico', NULL, 0, '{"1":1}', now() - interval '31 minutes'),
+        (801, 1, 'pagamento_pendente', 'aguardando_pix', 'pix', 'cardapio_publico', '101', 0, '{"1":1}', now() - interval '31 minutes'),
+        (802, 1, 'pagamento_pendente', 'pix_nao_iniciado', 'pix', 'cardapio_publico', NULL, 5, '{"1":1}', now() - interval '31 minutes'),
+        (803, 2, 'pagamento_pendente', 'pix_nao_iniciado', 'pix', 'cardapio_publico', NULL, 0, '{"1":1}', now() - interval '31 minutes'),
+        (804, 1, 'pagamento_pendente', NULL, 'cartao', 'cardapio_publico', NULL, 0, '{"1":1}', now() - interval '31 minutes'),
+        (805, 1, 'pagamento_pendente', 'pix_nao_iniciado', 'pix', 'cardapio_publico', NULL, 0, '{"1":1}', now() - interval '31 minutes')`);
+    await releaseAbandonedCheckouts(1);
+    expect(await pg.raw("SELECT id FROM pedidos WHERE id >= 800 AND status = 'cancelado'")).toEqual([{ id: 805 }]);
+  });
+
+  test.each(['pix', 'cartao'] as const)('%s: início do pagamento e limpeza não podem vencer juntos', async method => {
+    const pay = async (id: number, chave_reenvio: string) => method === 'pix'
+      ? markPixSubmission({ id, empresa_id: 1, chave_reenvio, valor_total: 20 })
+      : markInitialCardSubmission({ id, empresa_id: 1 }, chave_reenvio);
+    for (let n = 0; n < 8; n++) {
+      const id = 950 + n;
+      const key = randomUUID();
+      const status = method === 'pix' ? PIX_NOT_SUBMITTED : 'cartao_nao_iniciado';
+      await pg.query(`INSERT INTO pedidos (id, empresa_id, status, status_pagamento, forma_pagamento, origem,
+         chave_reenvio, desconto, estoque_reservado, criado_em)
+         VALUES ($1, 1, 'pagamento_pendente', $2, $3, 'cardapio_publico', $4, 0, '{"1":1}', now() - interval '31 minutes')`,
+         [id, status, method, key]);
+      const [, submitted] = await Promise.all([releaseAbandonedCheckouts(1), pay(id, key)]);
+      await releaseAbandonedCheckouts(1);
+      expect(await pg.findById('pedidos', id)).toMatchObject(
+        submitted ? { status: 'pagamento_pendente', status_pagamento: method === 'pix' ? PIX_CREATION_PENDING : 'cartao_envio_iniciado' }
+          : { status: 'cancelado', status_pagamento: 'checkout_expirado' });
+    }
+  });
+
   test('Pix pendente não devolve cupom; aprovação concorrente consome uma só vez', async () => {
     const input = await prepararCupomPix();
     const created = await createPublicOrder(input);
@@ -1609,6 +1716,44 @@ suite('totais de pedidos em PostgreSQL', () => {
     await pg.query('UPDATE insumos SET quantidade_atual = 0 WHERE id = 101');
     // Reenvio é leitura do pedido já criado, não uma segunda compra.
     expect(await createPublicOrder(input)).toMatchObject({ success: true, recuperado: true });
+  });
+
+  test('checkout mantém a reserva quando o controle é desligado durante a gravação', async () => {
+    await prepararCardapio();
+    await pg.query(`
+      CREATE OR REPLACE FUNCTION qa_pause_stock_checkout() RETURNS trigger AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(210840); RETURN NEW; END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER qa_pause_stock_checkout BEFORE INSERT ON pedidos
+      FOR EACH ROW EXECUTE FUNCTION qa_pause_stock_checkout();
+    `);
+    const blocker = await pg.getClient();
+    let submission: ReturnType<typeof createPublicOrder> | undefined;
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_advisory_xact_lock(210840)');
+      submission = createPublicOrder({ ...pedidoComEstoque(), chaveReenvio: randomUUID() });
+      submission.catch(() => undefined);
+      let waiting = false;
+      for (let tries = 0; !waiting && tries < 75; tries++) {
+        const { rows: [row] } = await pg.query<{ waiting: boolean }>(
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event = 'advisory' AND query ILIKE '%INSERT INTO pedidos%') AS waiting",
+        );
+        waiting = row.waiting;
+        if (!waiting) await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(waiting).toBe(true);
+      await blocker.query('UPDATE empresas SET controle_estoque = FALSE WHERE id = 1');
+      await blocker.query('COMMIT');
+      const saved = await submission;
+      if (!saved.success) throw new Error('O checkout de teste não foi aceito');
+      expect(await pg.findById('pedidos', saved.orderId)).toMatchObject({ estoque_reservado: { '101': 3.5 } });
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+      await submission?.catch(() => undefined);
+      await pg.query('DROP TRIGGER qa_pause_stock_checkout ON pedidos');
+    }
   });
 
   test('loja sem controle de estoque mantém checkout mesmo com insumos zerados', async () => {

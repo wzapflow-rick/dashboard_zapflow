@@ -1,3 +1,4 @@
+import { CHECKOUT_EXPIRED } from '@/lib/abandoned-checkout-state';
 import { PIX_CREATION_PENDING, PIX_NOT_SUBMITTED, PIX_RESERVATION_RELEASED, PIX_RESERVATION_RENEWING } from '@/lib/pix-reservation-state';
 
 export const PIX_AWAITING_PROVIDER = 'aguardando_pix';
@@ -21,7 +22,7 @@ export function isIntegratedPix(order: OrderPaymentSnapshot): boolean {
   // Compatibilidade com pedidos integrados gravados antes da marca explícita.
   return order.origem === 'cardapio_publico'
     && (order.forma_pagamento || order.tipo_pagamento) === 'pix'
-    && (order.status === 'pagamento_pendente' || order.status === 'aguardando_pagamento' || Boolean(order.payment_id));
+    && (order.status === 'pagamento_pendente' || order.status === 'aguardando_pagamento' || order.status_pagamento === CHECKOUT_EXPIRED || Boolean(order.payment_id));
 }
 
 export function isWaitingForPixConfirmation(order: OrderPaymentSnapshot): boolean {
