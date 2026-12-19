@@ -687,6 +687,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
         } else if (orderResult.reason === 'store_schedule_changed') {
           setScheduleUpdate(orderResult.availability);
         } else if (orderResult.reason === 'stock_insufficient') {
+          window.dispatchEvent(new Event('refresh-menu-stock'));
           setStep('cart');
           toast.error(orderResult.message + ' Ajuste o carrinho antes de tentar novamente.');
         } else {
