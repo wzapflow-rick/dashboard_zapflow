@@ -1563,7 +1563,7 @@ suite('totais de pedidos em PostgreSQL', () => {
     const key = randomUUID();
     await pg.query(`INSERT INTO pedidos (id, empresa_id, status, status_pagamento, forma_pagamento, origem,
          chave_reenvio, desconto, pontos_checkout_resgatados, criado_em)
-         VALUES (810, 1, 'pagamento_pendente', 'cartao_nao_iniciado', 'cardapio_publico',
+         VALUES (810, 1, 'pagamento_pendente', 'cartao_nao_iniciado', 'cartao', 'cardapio_publico',
                   $1, 4, 0, now() - interval '31 minutes')`, [key]);
     await pg.query('UPDATE pedidos SET cupom_checkout_id = 71 WHERE id = 810');
     expect(await pg.findById('pedidos', 810)).toMatchObject({ cupom_checkout_estado: 'reservado' });
