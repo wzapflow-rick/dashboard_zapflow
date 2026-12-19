@@ -29,7 +29,7 @@ const normalize = (text: string) => text.normalize('NFD').replace(/\p{Diacritic}
 function parseDecimal(value: FormDataEntryValue | string | null, optional = false, precision = 2) {
   const text = String(value ?? '').trim();
   if (!text && optional) return 0;
-  if (!/^\d+(?:[.,]\d{1,6})?$/.test(text)) return NaN;
+  if (!/^\d+(?:[.,]\d+)?$/.test(text) || (text.split(/[.,]/)[1]?.length ?? 0) > precision) return NaN;
   return Number(text.replace(',', '.'));
 }
 

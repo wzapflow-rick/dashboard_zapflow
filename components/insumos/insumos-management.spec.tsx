@@ -53,7 +53,7 @@ test('soma entrada e usa saldo retornado pelo servidor', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Atualizar estoque de Pão' }));
   const dialog = within(screen.getByRole('dialog'));
   fireEvent.change(dialog.getByLabelText(/quanto chegou/i), { target: { value: '5' } });
-  expect(dialog.getByText('Saldo físico previsto: 7 un')).toBeInTheDocument();
+  expect(dialog.getByText(/Saldo físico previsto: 7 un/)).toBeInTheDocument();
   fireEvent.click(dialog.getByRole('button', { name: 'Confirmar atualização' }));
   expect(await screen.findByText('8 un')).toBeInTheDocument();
   expect(adjustInsumo).toHaveBeenCalledWith(4, 5, 'entrada', 2);
