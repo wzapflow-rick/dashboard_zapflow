@@ -88,3 +88,14 @@ test('configura uma receita e não permite salvar quando sua leitura falha', asy
   fireEvent.click(dialog.getByRole('button', { name: 'Salvar receita' }));
   await waitFor(() => expect(saveReceitaDoProduto).toHaveBeenCalledWith('45', [{ insumo_id: 5, quantidade_necessaria: 0.15 }]));
 });
+
+
+test('não arredonda silenciosamente uma entrada com mais de duas casas', async () => {
+  await openStock();
+  fireEvent.click(screen.getByRole('button', { name: 'Atualizar estoque de Pão' }));
+  const dialog = within(screen.getByRole('dialog'));
+  fireEvent.change(dialog.getByLabelText(/quanto chegou/i), { target: { value: '0,001' } });
+  fireEvent.click(dialog.getByRole('button', { name: 'Confirmar atualização' }));
+  expect(dialog.getByRole('alert')).toHaveTextContent('até duas casas decimais');
+  expect(adjustInsumo).not.toHaveBeenCalled();
+});

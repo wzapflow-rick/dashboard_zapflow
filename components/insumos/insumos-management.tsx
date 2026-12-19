@@ -24,7 +24,7 @@ const status = (item: Insumo) => Number(item.quantidade_atual) <= 0 ? 'Sem estoq
 const needsStock = (item: Insumo) => status(item) !== 'Em dia';
 const normalize = (text: string) => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
 
-function parseDecimal(value: FormDataEntryValue | string | null, optional = false) {
+function parseDecimal(value: FormDataEntryValue | string | null, optional = false, precision = 2) {
   const text = String(value ?? '').trim();
   if (!text && optional) return 0;
   if (!/^\d+(?:[.,]\d{1,6})?$/.test(text)) return NaN;
@@ -102,7 +102,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
       } else if (view.kind === 'stock') {
         const value = parseDecimal(amount);
         if (!Number.isFinite(value) || (mode === 'entrada' && value <= 0)) {
-          setError(mode === 'entrada' ? 'Digite uma quantidade maior que zero.' : 'Digite o saldo contado, zero ou mais.');
+          setError(mode === 'entrada' ? 'Digite uma quantidade maior que zero, com até duas casas decimais.' : 'Digite o saldo contado, com até duas casas decimais.');
           return;
         }
         const saved = await adjustInsumo(Number(view.item.id), value, mode, Number(view.item.quantidade_atual));
@@ -112,9 +112,9 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
         const nome = String(data.get('nome') ?? '').trim();
         const current = view.kind === 'edit' ? Number(view.item.quantidade_atual) : parseDecimal(data.get('initial'), true);
         const minimum = parseDecimal(data.get('minimum'), true);
-        const cost = parseDecimal(data.get('cost'), true);
+        const cost = parseDecimal(data.get('cost'), true, 6);
         if (nome.length < 2 || ![current, minimum, cost].every(Number.isFinite)) {
-          setError('Confira o nome e os números. Use vírgula ou ponto para os decimais.');
+          setError('Confira o nome e os números. Quantidades aceitam até duas casas decimais.');
           return;
         }
         const saved = await upsertInsumo({
@@ -238,7 +238,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
             <input required inputMode="decimal" placeholder={mode === 'entrada' ? 'Ex.: 2,5' : 'Ex.: 10'} value={amount} onChange={e => setAmount(e.target.value)} className={input} />
           </label>
           <p className={muted}>{Number.isFinite(numberValue) ? 'Saldo previsto: ' + qty((mode === 'entrada' ? Number(item.quantidade_atual) : 0) + numberValue) + ' ' + unit :
-            mode === 'entrada' ? 'A quantidade será somada ao estoque atual.' : 'Use quando a contagem física for diferente do painel.'}</p>
+            mode === 'entrada' ? 'A quantidade será somada ao estoque atual.' : 'Use quando a contagem física for diferente do painel.'} Até duas casas decimais.</p>
         </> : view.kind === 'delete' && item ? <p>Excluir <strong>{item.nome}</strong>? Esta ação não pode ser desfeita.</p> : <>
           <label className="block text-sm font-semibold">Nome do insumo<input name="nome" required minLength={2} maxLength={150} placeholder="Ex.: Muçarela" defaultValue={item?.nome} className={input} /></label>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -251,6 +251,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
             </select></label>}
             {!item && <label className="block text-sm font-semibold">Já tem em estoque? <span className={muted}>(opcional)</span><input name="initial" inputMode="decimal" placeholder="0" className={input} /></label>}
           </div>
+          {!item && <p className={muted}>Quantidades aceitam até duas casas decimais. Se precisar medir em gramas ou mililitros, escolha g ou ml já no cadastro.</p>}
           <details open={item ? true : undefined} className="rounded-lg border border-slate-200 p-3 dark:border-zinc-800">
             <summary className="cursor-pointer text-sm font-semibold">Alerta de estoque e custo <span className={muted}>(opcional)</span></summary>
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -309,7 +310,7 @@ function RecipeDialog({ items, onClose }: { items: Insumo[]; onClose: () => void
     if (!productId || recipeState !== 'ready' || pending.current || (!rows.length && hadRecipe && !removedConfirmed)) return;
     const insumos = rows.map(row => ({ insumo_id: row.id, quantidade_necessaria: parseDecimal(row.amount) }));
     if (insumos.some(row => !Number.isFinite(row.quantidade_necessaria) || row.quantidade_necessaria <= 0)) {
-      setError('Informe uma quantidade maior que zero em cada insumo.');
+      setError('Informe uma quantidade maior que zero, com até duas casas decimais, em cada insumo.');
       return;
     }
     pending.current = true;
@@ -326,7 +327,7 @@ function RecipeDialog({ items, onClose }: { items: Insumo[]; onClose: () => void
   const unused = items.filter(item => !rows.some(row => row.id === Number(item.id)));
   return <Dialog title="Receita do produto" busy={busy} onClose={onClose}>
     <form className="space-y-4" onSubmit={submit}>
-      <p className={muted}>Exemplo: se um lanche usa 1 pão e 150 g de carne, cadastre essas quantidades por lanche. Use a unidade de cada insumo.</p>
+      <p className={muted}>Exemplo: se um lanche usa 1 pão e 150 g de carne, cadastre essas quantidades por lanche. Use a unidade de cada insumo e até duas casas decimais.</p>
       {listState === 'loading' && <p role="status">Carregando produtos…</p>}
       {listState === 'error' && <p role="alert">Não foi possível buscar os produtos. Feche e abra novamente.</p>}
       {listState === 'ready' && !products.length && <p>Nenhum produto cadastrado. <Link className="font-semibold underline" href="/dashboard/menu">Abrir cardápio</Link></p>}
