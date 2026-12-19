@@ -1,6 +1,8 @@
 const mockPg = {
   list: jest.fn(),
   listAll: jest.fn(),
+  query: jest.fn(),
+  getClient: jest.fn(),
   raw: jest.fn().mockResolvedValue([]),
   findOne: jest.fn(),
   create: jest.fn(),
@@ -35,6 +37,7 @@ describe('Products and Insumos Actions', () => {
     (getMe as jest.Mock).mockResolvedValue(mockUser);
     (requireAdmin as jest.Mock).mockResolvedValue(mockUser);
     mockPg.listAll.mockResolvedValue([]);
+    mockPg.query.mockReset();
     mockPg.raw.mockResolvedValue([]);
   });
 
@@ -80,17 +83,16 @@ describe('Products and Insumos Actions', () => {
     };
 
     it('returns insumos when found', async () => {
-      mockPg.list.mockResolvedValue({ list: [insumo] });
+      mockPg.listAll.mockResolvedValue([insumo]);
       await expect(getInsumos()).resolves.toEqual([insumo]);
     });
 
     it('returns an empty array when no insumos exist', async () => {
-      mockPg.list.mockResolvedValue({ list: [] });
+      mockPg.listAll.mockResolvedValue([]);
       await expect(getInsumos()).resolves.toEqual([]);
     });
 
     it('creates an insumo', async () => {
-      mockPg.create.mockResolvedValue({ id: 2 });
       const input = {
         nome: 'Tomate',
         quantidade_atual: 20,
@@ -98,12 +100,25 @@ describe('Products and Insumos Actions', () => {
         estoque_minimo: 5,
         custo_por_unidade: 3,
       };
+      mockPg.query.mockResolvedValue({ rows: [{ ...input, id: 2, empresa_id: 1 }] });
       await expect(upsertInsumo(input)).resolves.toMatchObject({ ...input, id: 2 });
     });
 
     it('deletes an insumo', async () => {
-      mockPg.delete.mockResolvedValue(undefined);
+      const client = {
+        query: jest.fn(async (sql: string) => {
+          if (sql.startsWith('SELECT id, quantidade_atual')) return { rows: [{ id: 1, quantidade_atual: '50.00' }] };
+          if (sql.includes('AS linked')) return { rows: [{ linked: false }] };
+          if (sql.includes('to_regclass')) return { rows: [{ item_base: null }] };
+          return { rows: [] };
+        }),
+        release: jest.fn(),
+      };
+      mockPg.getClient.mockResolvedValue(client);
       await expect(deleteInsumo(1)).resolves.toEqual({ success: true });
+      expect(client.query).toHaveBeenCalledWith('DELETE FROM insumos WHERE empresa_id = $1 AND id = $2', [1, 1]);
+      expect(client.query).toHaveBeenCalledWith('COMMIT');
+      expect(client.release).toHaveBeenCalledTimes(1);
     });
   });
 });
