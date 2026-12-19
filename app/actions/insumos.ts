@@ -73,17 +73,25 @@ export async function upsertInsumo(insumoData: unknown): Promise<Insumo> {
         ? insumoData.id
         : undefined;
     const updating = existingId !== undefined && existingId !== null;
-    // On edit the UI may omit stock or send stale stock from its earlier read.
-    const validated = InsumoSchema.safeParse(updating ? { ...(insumoData as object), quantidade_atual: 0 } : insumoData);
+    // Never reinterpret an existing balance and its recipes in another unit.
+    const requestedUnit = insumoData && typeof insumoData === 'object' && 'unidade_medida' in insumoData
+        ? insumoData.unidade_medida
+        : undefined;
+    const validated = InsumoSchema.safeParse(updating
+        ? { ...(insumoData as object), quantidade_atual: 0, unidade_medida: requestedUnit ?? 'un' }
+        : insumoData);
     if (!validated.success) throw new Error(validated.error.issues.map(issue => issue.message).join(', '));
 
     const { nome, unidade_medida, estoque_minimo, custo_por_unidade, quantidade_atual } = validated.data;
-    const values = [empresaId, nome.trim(), unidade_medida.trim(), estoque_minimo, custo_por_unidade];
-    if (!values[1] || !values[2]) throw new Error('Informe o nome e a unidade do insumo.');
+    const unit = updating && requestedUnit == null ? null : unidade_medida.trim();
+    const values = [empresaId, nome.trim(), unit, estoque_minimo, custo_por_unidade];
+    if (!values[1] || unit === '') throw new Error('Informe o nome e a unidade do insumo.');
     const { rows: [result] } = updating
         ? await pg.query<Insumo>(
-            `UPDATE insumos SET nome = $2, unidade_medida = $3, estoque_minimo = $4, custo_por_unidade = $5
-              WHERE empresa_id = $1 AND id = $6 RETURNING *`,
+            `UPDATE insumos SET nome = $2, estoque_minimo = $4, custo_por_unidade = $5
+              WHERE empresa_id = $1 AND id = $6
+                AND ($3::text IS NULL OR LOWER(BTRIM(unidade_medida)) = LOWER($3::text))
+              RETURNING *`,
             [...values, positiveId(validated.data.id!)],
         )
         : await pg.query<Insumo>(
@@ -91,7 +99,7 @@ export async function upsertInsumo(insumoData: unknown): Promise<Insumo> {
               VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
             [...values, quantidade_atual],
         );
-    if (!result) throw new Error('Insumo não encontrado.');
+    if (!result) throw new Error('Insumo não encontrado ou a unidade mudou. Cadastre um novo insumo para usar outra unidade.');
     stockChanged();
     return result;
 }
