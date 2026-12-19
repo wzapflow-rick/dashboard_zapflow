@@ -30,6 +30,8 @@ import {
     isIntegratedPix, isWaitingForPixConfirmation, PixCancellationBlocked, type ExpeditionPixStatus,
 } from '@/lib/integrated-pix';
 import {
+  isControleEstoqueAtivo,
+  type EmpresaEstoqueRow,
   type ClienteRow,
   type EntregadorRow,
   type PedidoItem,
@@ -37,8 +39,9 @@ import {
   parsePedidoItens,
 } from '@/lib/types/domain';
 import { readReservedUsage, stockFreeForOrder } from '@/lib/order-stock-reservation';
-import { reservePublicOrderStock } from '@/lib/public-checkout-stock';
+import { CheckoutStockError, reservePublicOrderStock } from '@/lib/public-checkout-stock';
 import { collectOrderStock } from '@/lib/order-completion-effects';
+import { normalizeNativeOrderStockItems } from '@/lib/native-order-stock-items';
 import { ORDER_CREATED_INSTANT } from '@/lib/order-date-sql';
 import { getExpeditionCacheScope } from '@/lib/expedition-cache';
 import { MANUAL_ORDER_CHANNEL } from '@/lib/expedition-item-components';
@@ -266,11 +269,26 @@ export async function createManualOrder(data: {
             criado_em: new Date().toISOString(),
         };
 
-        const { order } = await insertSubmittedOrder(payload, attempt);
+        const { rows: [empresa] } = await pg.query<EmpresaEstoqueRow>('SELECT * FROM empresas WHERE id = $1', [user.empresaId]);
+        const { order } = await insertSubmittedOrder(payload, attempt,
+            isControleEstoqueAtivo(empresa ?? null) ? async (client, saved) => {
+                const incoming = parsePedidoItens(data.itens);
+                if (!incoming.length) throw new Error('Adicione ao menos um produto ao pedido.');
+                const items = await normalizeNativeOrderStockItems(client, user.empresaId, incoming);
+                const encoded = JSON.stringify(items);
+                saved.estoque_reservado = await reservePublicOrderStock({
+                    id: saved.id, empresa_id: user.empresaId, itens: items, estoque_reservado: {},
+                }, client);
+                await client.query('UPDATE pedidos SET itens = $3 WHERE empresa_id = $1 AND id = $2',
+                    [user.empresaId, saved.id, encoded]);
+                saved.itens = encoded;
+            } : undefined,
+        );
 
         revalidatePath('/dashboard/expedition');
         return order;
     } catch (error) {
+        if (error instanceof CheckoutStockError) throw error;
         console.error('Erro ao criar pedido manual:', error);
         throw new Error(getErrorMessage(error, 'Failed to create manual order'));
     }

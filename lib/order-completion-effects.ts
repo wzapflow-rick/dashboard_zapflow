@@ -2,6 +2,7 @@ import { hasCompanyLoyalty } from '@/lib/loyalty-access';
 import type { PoolClient, QueryResultRow } from 'pg';
 import { readReservedUsage, stockFreeForOrder } from '@/lib/order-stock-reservation';
 import { pg } from '@/lib/postgres';
+import { accumulateStockRecipe, STOCK_RECIPE_QUANTITY_SQL } from '@/lib/public-menu-stock';
 import { getOrderFulfillment } from '@/lib/order-fulfillment';
 import { isControleEstoqueAtivo, parsePedidoItens, type EmpresaEstoqueRow, type PedidoRow, type ComplementoPedido } from '@/lib/types/domain';
 
@@ -19,21 +20,14 @@ export async function collectOrderStock(order: Pick<PedidoRow, 'empresa_id' | 'i
     );
     if (!isControleEstoqueAtivo(company ?? null)) return usage;
   }
-  function add(rows: RecipeRow[], multiplier: number) {
-    for (const row of rows) {
-      const units = Number(row.quantity) * multiplier;
-      if (Number.isFinite(units) && units > 0) {
-        usage.set(row.insumo_id, (usage.get(row.insumo_id) ?? 0) + units);
-      }
-    }
-  }
+  const add = (rows: RecipeRow[], multiplier: number) => accumulateStockRecipe(usage, rows, multiplier);
 
   async function recipe(kind: 'produto_id' | 'grupo_id' | 'complemento_id', id: number) {
     // Há instalações com quantidade_usada e outras com quantidade_necessaria.
     const criteria = kind === 'produto_id' ? 'r.produto_id = $1::int' : "(to_jsonb(r)->>$3) = $1::text";
     const params = kind === 'produto_id' ? [id, order.empresa_id] : [id, order.empresa_id, kind];
     const { rows } = await query<RecipeRow>(
-      `SELECT r.insumo_id, COALESCE(to_jsonb(r)->>'quantidade_necessaria', to_jsonb(r)->>'quantidade_usada') AS quantity
+      `SELECT r.insumo_id, ${STOCK_RECIPE_QUANTITY_SQL} AS quantity
        FROM produto_insumos r JOIN insumos i ON i.id = r.insumo_id AND i.empresa_id = $2
        WHERE ${criteria}`, params,
     );
@@ -45,7 +39,10 @@ export async function collectOrderStock(order: Pick<PedidoRow, 'empresa_id' | 'i
     if (!Number.isSafeInteger(itemId) || itemId <= 0) continue;
     const qty = Number(item.quantidade) || 1;
     if (!Number.isFinite(qty) || qty <= 0) continue;
-    add(await recipe('produto_id', itemId), qty);
+    // O caixa e a mesa também vendem grupos montáveis antigos; seu ID
+    // pertence a grupos_slots, não às tabelas produtos/grupos_complementos.
+    const legacySlot = item.isComposite === true && item.compositeId === `composite-${itemId}`;
+    if (!legacySlot) add(await recipe('produto_id', itemId), qty);
 
     const choices = item.complements || (item.isComposite ? [] : item.adicionais) || [];
     const groups = new Map<number, ComplementoPedido[]>();
@@ -59,7 +56,7 @@ export async function collectOrderStock(order: Pick<PedidoRow, 'empresa_id' | 'i
     }
 
     for (const [groupId, choicesInGroup] of groups) {
-      if (groupId > 0) add(await recipe('grupo_id', groupId), qty);
+      if (groupId > 0 && !legacySlot) add(await recipe('grupo_id', groupId), qty);
       const basis = item.isComposite ? item : choicesInGroup[0];
       const proportional = ['media', 'maior_valor'].includes(basis.tipo_calculo ?? '') || basis.cobrar_mais_caro;
       for (const choice of choicesInGroup) {

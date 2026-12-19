@@ -3,6 +3,7 @@
 import React from 'react';
 import { X, User, Phone, MapPin, CreditCard, Clock, Package, Star } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { OrderInsumos } from './order-insumos';
 import { getOrderFulfillment } from '@/lib/order-fulfillment';
 import { expeditionOrderOriginLabel, getExpeditionOrderOrigin } from '@/lib/expedition-order-origin';
 import { getCompositeTicketNames, shouldShowCompositeTicketNames } from '@/lib/expedition-item-components';
@@ -211,6 +212,10 @@ export default function OrderDetailsModal({
                   )}
                 </div>
               </div>
+
+              {!historicalDetails && Number.isSafeInteger(Number(order.id)) && Number(order.id) > 0 && (
+                <OrderInsumos key={order.id + ":" + order.status + ":" + JSON.stringify(order.itens)} orderId={Number(order.id)} />
+              )}
 
               {/* Observações */}
               {order.observacoes && (

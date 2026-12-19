@@ -7,7 +7,7 @@ import { X, Search, Plus, Minus, ShoppingCart, User, Phone, Check } from 'lucide
 import { motion, AnimatePresence } from 'motion/react';
 import { getProducts, getCategories, type Category } from '@/app/actions/products';
 import { getCompositeProducts, type CompositeProduct, type CompositeItem } from '@/app/actions/grupos-slots';
-import { createManualOrder } from '@/app/actions/orders';
+import { submitManualOrder } from '@/app/actions/submit-manual-order';
 import { toast } from 'sonner';
 import { customerPhoneIdentity } from '@/lib/customer-phone';
 import { checkCustomerByPhone } from '@/app/actions/public-orders';
@@ -243,13 +243,19 @@ export default function OrderCreatorModal({ isOpen, onClose, onSuccess, initialC
             });
 
             orderRetryKey.current ??= crypto.randomUUID();
-            await createManualOrder({
+            const result = await submitManualOrder({
                 chaveReenvio: orderRetryKey.current,
                 cliente_nome: clienteNome || 'Cliente Manual',
                 telefone_cliente: clienteTelefone || '00000000000',
                 itens: JSON.stringify(itensJson),
                 valor_total: total,
             });
+            if (!result.success) {
+                // A transação foi revertida; manter o pedido aberto para ajustar os itens.
+                orderRetryKey.current = null;
+                toast.error(result.error);
+                return;
+            }
 
             orderRetryKey.current = null;
             resetDraft();

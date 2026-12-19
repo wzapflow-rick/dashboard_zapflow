@@ -15,6 +15,8 @@ import { getPlanAccess } from '@/lib/plan-access';
 import { getActivePublicMenuPlan } from '@/lib/public-menu-plan';
 import { HORARIOS_TABLE } from '@/lib/tables';
 import { getStatusLoja, type Horario } from '@/lib/horarios';
+import { isControleEstoqueAtivo } from '@/lib/types/domain';
+import { readPublicMenuStockAvailability } from '@/lib/public-menu-stock';
 
 // React cache: generateMetadata e a pagina chamam getPublicMenu na mesma
 // requisicao; sem isso todas as queries rodavam 2x por acesso ao cardapio.
@@ -121,6 +123,19 @@ async function loadPublicMenu(slug: string) {
             p.disponivel !== 'f' &&
             p.disponivel !== 'false';
 
+        const visibleProducts = todosProdutos.filter(isDisponivel);
+        const outOfStock = new Set(
+            isControleEstoqueAtivo(empresa)
+                ? await readPublicMenuStockAvailability(Number(empresaId), visibleProducts.map(product => Number(product.id)))
+                    .catch(() => {
+                        // Estoque indisponível não derruba a navegação; o checkout
+                        // ainda exige a validação transacional antes de aceitar.
+                        console.error('[MENU_STOCK] Não foi possível conferir o estoque do cardápio');
+                        return [];
+                    })
+                : [],
+        );
+
         const categoriasOrdenadas = [...(categorias || [])].sort((a: any, b: any) => (a.ordem || 0) - (b.ordem || 0));
         
         const grouped = categoriasOrdenadas.map((cat: any) => {
@@ -190,6 +205,7 @@ async function loadPublicMenu(slug: string) {
                         preco: Number(p.preco ?? 0),
                         imagem: p.imagem || null,
                         disponivel: p.disponivel !== false && p.disponivel !== 0,
+                        sem_estoque: outOfStock.has(Number(p.id)),
                         destaque: p.destaque === true || p.destaque === 1,
                         tag: p.tag || null,
                         ordem: Number(p.ordem ?? 0),
@@ -233,7 +249,8 @@ async function loadPublicMenu(slug: string) {
                         tag: p.tag || null,
                         tamanhos: tamanhos || null,
                         recomendacoes: recomendacoes || null,
-                        tipo: 'composto'
+                        tipo: 'composto',
+                        sem_estoque: outOfStock.has(Number(p.id))
                     };
                 })
             };
@@ -245,8 +262,10 @@ async function loadPublicMenu(slug: string) {
             lojaAberta,
             proximaAbertura,
             grouped,
-            compositeProducts: (todosProdutos || []).filter((p: any) => p.tipo === 'composto' && isDisponivel(p)),
-            upsellProducts: (todosProdutos || []).filter(isDisponivel).map((p: any) => ({
+            compositeProducts: visibleProducts.filter(p => p.tipo === 'composto').map(p => ({
+                ...p, sem_estoque: outOfStock.has(Number(p.id)),
+            })),
+            upsellProducts: visibleProducts.filter(p => !outOfStock.has(Number(p.id))).map((p: any) => ({
                 id: p.id,
                 nome: String(p.nome || ''),
                 preco: Number(p.preco ?? 0),
