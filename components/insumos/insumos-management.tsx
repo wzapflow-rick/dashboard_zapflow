@@ -1,280 +1,362 @@
 'use client';
 
-
-import { MorphingInfinity } from '@/components/ui/morphing-infinity';
-import React, { useState, useEffect } from 'react';
-import { Plus, PackageOpen, AlertTriangle, Edit3, Trash2, Layers, Package, TrendingDown, DollarSign, Truck } from 'lucide-react';
-import { cn, parseCurrency } from '@/lib/utils';
-import { motion, AnimatePresence } from 'motion/react';
-import { Insumo, getInsumos, upsertInsumo, deleteInsumo, setNovoEstoqueInsumo } from '@/app/actions/insumos';
-import InsumoFormModal from './insumo-form-modal';
-import QuickRestockModal from './quick-restock-modal';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import Link from 'next/link';
+import { AlertCircle, ArrowDownToLine, ChefHat, Package, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
+import {
+  adjustInsumo, deleteInsumo, getInsumos, getReceitaDoProduto, saveReceitaDoProduto, upsertInsumo,
+  type Insumo,
+} from '@/app/actions/insumos';
+import { getProducts } from '@/app/actions/products';
 
-export default function InsumosManagement() {
-    const [insumos, setInsumos] = useState<Insumo[]>([]);
-    const [isLoading, setIsLoading] = useState(true);
-    const [isModalOpen, setIsModalOpen] = useState(false);
-    const [editingInsumo, setEditingInsumo] = useState<Insumo | null>(null);
-    const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
-    const [restockingInsumo, setRestockingInsumo] = useState<Insumo | null>(null);
+const card = 'rounded-2xl border border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900';
+const input = 'mt-1 min-h-11 w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-950 focus:outline-none focus:ring-2 focus:ring-primary dark:border-zinc-700 dark:bg-zinc-950 dark:text-white';
+const primary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-50';
+const secondary = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold hover:bg-slate-50 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800';
+const muted = 'text-sm text-slate-600 dark:text-zinc-400';
+const units: Record<string, string> = { UN: 'Unidade (un)', KG: 'Quilo (kg)', G: 'Grama (g)', L: 'Litro (L)', ML: 'Mililitro (ml)', CX: 'Caixa (cx)', PCT: 'Pacote (pct)' };
+const formatQty = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 6 });
+const formatCost = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 6 });
+const qty = (value: number | string) => formatQty.format(Number(value));
+const showUnit = (unit: string) => unit === 'L' ? 'L' : (unit || 'un').toLowerCase();
+const status = (item: Insumo) => Number(item.quantidade_atual) <= 0 ? 'Sem estoque' : Number(item.quantidade_atual) <= Number(item.estoque_minimo) ? 'Estoque baixo' : 'Em dia';
+const needsStock = (item: Insumo) => status(item) !== 'Em dia';
+const normalize = (text: string) => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
 
-    const fetchInsumos = async () => {
+function parseDecimal(value: FormDataEntryValue | string | null, optional = false) {
+  const text = String(value ?? '').trim();
+  if (!text && optional) return 0;
+  if (!/^\d+(?:[.,]\d{1,6})?$/.test(text)) return NaN;
+  return Number(text.replace(',', '.'));
+}
+
+function Dialog({ title, busy, onClose, children }: { title: string; busy: boolean; onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+  return <dialog ref={ref} aria-labelledby="insumos-dialog-title" onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}
+    className="fixed inset-x-0 bottom-0 top-auto m-0 max-h-[90dvh] w-full max-w-none overflow-auto rounded-t-2xl border border-slate-200 bg-white p-0 text-slate-950 shadow-xl backdrop:bg-black/50 sm:inset-0 sm:m-auto sm:w-[min(32rem,calc(100%-2rem))] sm:rounded-2xl dark:border-zinc-700 dark:bg-zinc-900 dark:text-white">
+    <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
+      <h2 id="insumos-dialog-title" className="text-lg font-bold">{title}</h2>
+      <button type="button" aria-label="Fechar" disabled={busy} onClick={onClose} className="rounded-lg p-2 hover:bg-slate-100 dark:hover:bg-zinc-800"><X className="size-5" /></button>
+    </div>
+    <div className="space-y-4 p-4 pb-6 sm:p-5">{children}</div>
+  </dialog>;
+}
+
+type View = { kind: 'create' } | { kind: 'edit' | 'stock' | 'delete'; item: Insumo } | { kind: 'recipe' };
+type ProductOption = { id: string | number; nome: string };
+type RecipeRow = { id: number; amount: string };
+
+export default function InsumosManagement({ automationEnabled = null }: { automationEnabled?: boolean | null } = {}) {
+  const [items, setItems] = useState<Insumo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [search, setSearch] = useState('');
+  const [onlyLow, setOnlyLow] = useState(false);
+  const [view, setView] = useState<View | null>(null);
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
+  const [error, setError] = useState('');
+  const [mode, setMode] = useState<'entrada' | 'ajuste'>('entrada');
+  const [amount, setAmount] = useState('');
+
+  const fetchStock = useCallback(async () => {
+    setLoading(true);
+    setLoadFailed(false);
+    try { setItems(await getInsumos()); }
+    catch { setLoadFailed(true); }
+    finally { setLoading(false); }
+  }, []);
+  useEffect(() => { queueMicrotask(() => void fetchStock()); }, [fetchStock]);
+
+  function open(next: View) {
+    setError('');
+    setAmount('');
+    setMode('entrada');
+    setView(next);
+  }
+
+  function saveRow(saved: Insumo) {
+    setItems(previous => previous.some(item => Number(item.id) === Number(saved.id))
+      ? previous.map(item => Number(item.id) === Number(saved.id) ? saved : item)
+      : [saved, ...previous]);
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!view || view.kind === 'recipe' || pending.current) return;
+    const data = new FormData(event.currentTarget);
+    setError('');
+    pending.current = true;
+    setBusy(true);
+    try {
+      if (view.kind === 'delete') {
+        await deleteInsumo(view.item.id);
+        setItems(previous => previous.filter(item => Number(item.id) !== Number(view.item.id)));
+        toast.success('Insumo excluído.');
+      } else if (view.kind === 'stock') {
+        const value = parseDecimal(amount);
+        if (!Number.isFinite(value) || (mode === 'entrada' && value <= 0)) {
+          setError(mode === 'entrada' ? 'Digite uma quantidade maior que zero.' : 'Digite o saldo contado, zero ou mais.');
+          return;
+        }
+        const saved = await adjustInsumo(Number(view.item.id), value, mode, Number(view.item.quantidade_atual));
+        saveRow(saved);
+        toast.success(mode === 'entrada' ? 'Entrada registrada.' : 'Saldo corrigido.');
+      } else {
+        const nome = String(data.get('nome') ?? '').trim();
+        const current = view.kind === 'edit' ? Number(view.item.quantidade_atual) : parseDecimal(data.get('initial'), true);
+        const minimum = parseDecimal(data.get('minimum'), true);
+        const cost = parseDecimal(data.get('cost'), true);
+        if (nome.length < 2 || ![current, minimum, cost].every(Number.isFinite)) {
+          setError('Confira o nome e os números. Use vírgula ou ponto para os decimais.');
+          return;
+        }
+        const saved = await upsertInsumo({
+          ...(view.kind === 'edit' ? { id: Number(view.item.id) } : {}),
+          nome, quantidade_atual: current, unidade_medida: String(data.get('unit')),
+          estoque_minimo: minimum, custo_por_unidade: cost,
+        });
+        saveRow(saved);
+        toast.success(view.kind === 'create' ? 'Insumo cadastrado.' : 'Insumo atualizado.');
+      }
+      setView(null);
+    } catch {
+      if (view.kind === 'stock' && mode === 'ajuste') {
+        setError('Não foi possível corrigir. O saldo pode ter mudado. Confira o saldo atualizado antes de tentar de novo.');
         try {
-            const data = await getInsumos();
-            setInsumos(data);
-        } catch (error) {
-            toast.error('Erro ao carregar insumos');
-        } finally {
-            setIsLoading(false);
-        }
-    };
+          const updated = (await getInsumos()).find(item => Number(item.id) === Number(view.item.id));
+          if (updated) {
+            saveRow(updated);
+            setView({ kind: 'stock', item: updated });
+          }
+        } catch { /* Keep the original feedback and form open. */ }
+      } else {
+        setError(view.kind === 'delete' ? 'Não foi possível excluir. Insumos usados em receitas ou com movimentações não podem ser excluídos.' :
+          'Não foi possível salvar. Confira os dados e tente novamente.');
+      }
+    } finally { pending.current = false; setBusy(false); }
+  }
 
-    useEffect(() => {
-        queueMicrotask(() => fetchInsumos());
-    }, []);
+  const lowCount = items.filter(needsStock).length;
+  const filtered = items.filter(item => (!onlyLow || needsStock(item)) && normalize(item.nome).includes(normalize(search.trim())))
+    .sort((a, b) => Number(needsStock(b)) - Number(needsStock(a)) || a.nome.localeCompare(b.nome, 'pt-BR'));
+  const item = view && 'item' in view ? view.item : null;
+  const title = view?.kind === 'create' ? 'Cadastrar insumo' : view?.kind === 'edit' ? 'Editar insumo' :
+    view?.kind === 'delete' ? 'Excluir insumo' : 'Atualizar estoque';
+  const numberValue = parseDecimal(amount);
+  const unit = item ? showUnit(item.unidade_medida) : '';
 
-    const handleEdit = (insumo: Insumo) => {
-        setEditingInsumo(insumo);
-        setIsModalOpen(true);
-    };
+  return <div className="space-y-5 pb-6 text-slate-950 dark:text-white">
+    <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Estoque de insumos</h1>
+        <p className={muted}>Veja o que está acabando e registre o que entrou no estoque.</p>
+      </div>
+      <button type="button" className={primary} onClick={() => open({ kind: 'create' })}><Plus className="size-4" /> Cadastrar insumo</button>
+    </header>
 
-    const handleDelete = async (id: number) => {
-        if (!confirm('Tem certeza que deseja excluir este insumo? Isso afetará os produtos que o usam.')) return;
-        try {
-            await deleteInsumo(id);
-            toast.success('Insumo excluído');
-            setInsumos(prev => prev.filter(i => i.id !== id));
-        } catch (error) {
-            toast.error('Erro ao excluir');
-        }
-    };
+    <div className={card + ' flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between'}>
+      <div>
+        <p className="text-sm font-semibold">{automationEnabled === true ? 'Baixa automática ligada' : automationEnabled === false ? 'Baixa automática desligada' : 'Baixa automática'}</p>
+        <p className={muted}>{automationEnabled === true
+          ? 'Pedidos usam o saldo das receitas. Se faltar um insumo, o pedido pode ser bloqueado.'
+          : automationEnabled === false
+            ? 'Você pode preparar o estoque e as receitas sem afetar os pedidos. Ligue só depois de conferir os saldos.'
+            : 'Confira nas configurações se os pedidos atualizam o estoque.'}</p>
+      </div>
+      <Link href="/dashboard/settings?section=generalRules" className={secondary + ' shrink-0'}>Regras de estoque</Link>
+    </div>
 
-    const handleQuickRestock = async (id: number, quantity: number) => {
-        try {
-            await setNovoEstoqueInsumo(id, quantity);
-            toast.success('Estoque atualizado com sucesso!');
-            setInsumos(prev => prev.map(i => i.id === id ? { ...i, quantidade_atual: quantity } : i));
-        } catch (error) {
-            toast.error('Erro ao atualizar estoque');
-        }
-    };
-
-    const handleSubmit = async (formData: FormData) => {
-        try {
-            const data = {
-                id: editingInsumo?.id,
-                nome: formData.get('nome') as string,
-                quantidade_atual: parseCurrency(formData.get('quantidade_atual') as string),
-                unidade_medida: formData.get('unidade_medida') as string,
-                estoque_minimo: parseCurrency(formData.get('estoque_minimo') as string),
-                custo_por_unidade: parseCurrency(formData.get('custo_por_unidade') as string),
-            };
-
-            const saved = await upsertInsumo(data);
-
-            setInsumos(prev => {
-                if (editingInsumo) {
-                    return prev.map(i => i.id === saved.id ? saved : i);
-                }
-                return [saved, ...prev];
-            });
-
-            toast.success(editingInsumo ? 'Insumo atualizado' : 'Insumo criado');
-            setIsModalOpen(false);
-            setEditingInsumo(null);
-        } catch (error) {
-            toast.error('Erro ao salvar Insumo');
-        }
-    };
-
-    const stats = [
-        {
-            label: 'Total de Insumos',
-            value: insumos.length.toString(),
-            icon: Layers,
-            color: 'blue'
-        },
-        {
-            label: 'Estoque Baixo',
-            value: insumos.filter(i => i.quantidade_atual <= i.estoque_minimo).length.toString(),
-            icon: TrendingDown,
-            color: 'orange'
-        },
-        {
-            label: 'Valor em Estoque',
-            value: insumos.reduce((acc, i) => acc + (Number(i.quantidade_atual) * Number(i.custo_por_unidade)), 0)
-                .toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }),
-            icon: DollarSign,
-            color: 'emerald'
-        }
-    ];
-
-    return (
-        <div className="space-y-8">
-            <header className="flex items-center justify-between">
-                <div>
-                    <h1 className="text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight flex items-center gap-2">
-                        Gestão de Insumos
-                    </h1>
-                    <p className="text-slate-500 dark:text-slate-400 text-sm mt-1 font-medium tracking-tight">
-                        Controle seu estoque, defina o custo e gerencie os ingredientes dos produtos.
-                    </p>
-                </div>
-                <button
-                    onClick={() => {
-                        setEditingInsumo(null);
-                        setIsModalOpen(true);
-                    }}
-                    className="bg-primary hover:bg-primary/90 text-white px-5 py-2.5 rounded-lg text-sm font-semibold shadow-lg shadow-primary/20 flex items-center gap-2 transition-all active:scale-95"
-                >
-                    <Plus className="size-4" />
-                    Novo Insumo
-                </button>
-            </header>
-
-            {/* Quick Stats */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {stats.map((stat, i) => (
-                    <motion.div
-                        key={stat.label}
-                        initial={{ opacity: 0, y: 20 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ delay: i * 0.1 }}
-                        className="bg-white dark:bg-zinc-900 p-6 rounded-2xl border border-slate-200 dark:border-zinc-800/60 shadow-sm flex items-center gap-4"
-                    >
-                        <div className={cn(
-                            "p-3 rounded-xl shrink-0",
-                            stat.color === 'blue' ? "bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400" :
-                                stat.color === 'orange' ? "bg-orange-50 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400" :
-                                    "bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400"
-                        )}>
-                            <stat.icon className="size-6" />
-                        </div>
-                        <div>
-                            <p className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">{stat.label}</p>
-                            <h3 className="text-2xl font-black text-slate-900 dark:text-white mt-0.5">{stat.value}</h3>
-                        </div>
-                    </motion.div>
-                ))}
-            </div>
-
-            <div className="bg-white dark:bg-zinc-900 rounded-xl border border-slate-200 dark:border-zinc-800/60 shadow-sm overflow-hidden relative min-h-[300px]">
-                {isLoading && (
-                    <div className="absolute inset-0 bg-white/50 dark:bg-zinc-900/50 backdrop-blur-[1px] z-10 flex items-center justify-center">
-                        <MorphingInfinity className="size-8 text-primary" />
-                    </div>
-                )}
-                <div className="overflow-x-auto custom-scrollbar">
-                    <table className="w-full text-left border-collapse min-w-[800px]">
-                        <thead>
-                            <tr className="bg-slate-50 dark:bg-zinc-800 border-b border-slate-200 dark:border-zinc-700">
-                                <th className="px-6 py-4 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Insumo</th>
-                                <th className="px-6 py-4 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 text-center">Estoque Atual</th>
-                                <th className="px-6 py-4 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 text-center">Estoque Mínimo</th>
-                                <th className="px-6 py-4 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 text-center">Custo Un.</th>
-                                <th className="px-6 py-4 text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 text-right">Ações</th>
-                            </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-zinc-800/60">
-                            {insumos.length === 0 && !isLoading ? (
-                                <tr>
-                                    <td colSpan={5} className="px-6 py-12 text-center text-slate-500 dark:text-slate-400 font-medium">
-                                        Nenhum insumo cadastrado ainda. Comece adicionando os ingredientes dos seus produtos.
-                                    </td>
-                                </tr>
-                            ) : (
-                                insumos.map((insumo, idx) => {
-                                    const isLowStock = insumo.quantidade_atual <= insumo.estoque_minimo;
-
-                                    return (
-                                        <tr
-                                            key={insumo.id}
-                                            className="hover:bg-slate-50/50 dark:hover:bg-zinc-800/50 transition-colors group"
-                                        >
-                                            <td className="px-6 py-4">
-                                                <div className="flex items-center gap-3">
-                                                    <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center text-primary shrink-0 transition-transform group-hover:scale-110">
-                                                        <PackageOpen className="size-5" />
-                                                    </div>
-                                                    <div className="font-semibold text-slate-900 dark:text-white">{insumo.nome}</div>
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4 text-center">
-                                                <div className={cn(
-                                                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold",
-                                                    isLowStock ? 'bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400' : 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400'
-                                                )}>
-                                                    {isLowStock && <AlertTriangle className="size-3" />}
-                                                    {Number(insumo.quantidade_atual).toFixed(2)} <span className="opacity-70 text-[10px]">{insumo.unidade_medida}</span>
-                                                </div>
-                                            </td>
-                                            <td className="px-6 py-4 text-center">
-                                                <span className="text-sm font-medium text-slate-500 dark:text-slate-400">
-                                                    {Number(insumo.estoque_minimo).toFixed(2)} <span className="text-[10px]">{insumo.unidade_medida}</span>
-                                                </span>
-                                            </td>
-                                            <td className="px-6 py-4 text-center">
-                                                <span className="text-sm font-bold text-slate-900 dark:text-white">
-                                                    {(Number(insumo.custo_por_unidade) || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
-                                                </span>
-                                            </td>
-                                            <td className="px-6 py-4 text-right">
-                                                <div className="flex items-center justify-end gap-2">
-                                                    <button
-                                                        onClick={() => {
-                                                            setRestockingInsumo(insumo);
-                                                            setIsRestockModalOpen(true);
-                                                        }}
-                                                        className="p-2 text-slate-400 dark:text-slate-500 hover:text-emerald-500 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 rounded-lg transition-all"
-                                                        title="Reposição Rápida"
-                                                    >
-                                                        <Truck className="size-4" />
-                                                    </button>
-                                                    <button
-                                                        onClick={() => handleEdit(insumo)}
-                                                        className="p-2 text-slate-400 dark:text-slate-500 hover:text-primary hover:bg-primary/10 dark:hover:bg-primary/20 rounded-lg transition-all"
-                                                        title="Editar"
-                                                    >
-                                                        <Edit3 className="size-4" />
-                                                    </button>
-                                                    <button
-                                                        onClick={() => handleDelete(insumo.id)}
-                                                        className="p-2 text-slate-400 dark:text-slate-500 hover:text-red-500 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/30 rounded-lg transition-all"
-                                                        title="Excluir"
-                                                    >
-                                                        <Trash2 className="size-4" />
-                                                    </button>
-                                                </div>
-                                            </td>
-                                        </tr>
-                                    );
-                                })
-                            )}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-
-            <InsumoFormModal
-                isOpen={isModalOpen}
-                onClose={() => {
-                    setIsModalOpen(false);
-                    setEditingInsumo(null);
-                }}
-                editingInsumo={editingInsumo}
-                onSubmit={handleSubmit}
-            />
-
-            <QuickRestockModal
-                isOpen={isRestockModalOpen}
-                onClose={() => {
-                    setIsRestockModalOpen(false);
-                    setRestockingInsumo(null);
-                }}
-                onConfirm={handleQuickRestock}
-                insumo={restockingInsumo}
-            />
+    <section aria-label="Estoque atual" className={card}>
+      <div className="space-y-3 border-b border-slate-200 p-3 sm:p-4 dark:border-zinc-800">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap gap-2">
+            <button type="button" aria-pressed={!onlyLow} onClick={() => setOnlyLow(false)}
+              className={secondary + (!onlyLow ? ' ring-1 ring-primary' : '')}>Todos{!loading && !loadFailed ? ' · ' + items.length : ''}</button>
+            <button type="button" aria-pressed={onlyLow} onClick={() => setOnlyLow(true)}
+              className={secondary + (onlyLow ? ' ring-1 ring-primary' : '')}>Precisam de reposição{!loading && !loadFailed ? ' · ' + lowCount : ''}</button>
+          </div>
+          <div className="relative sm:w-60">
+            <Search aria-hidden className="pointer-events-none absolute left-3 top-3.5 size-4 text-slate-500" />
+            <input type="search" aria-label="Buscar insumo" placeholder="Buscar insumo" value={search} onChange={e => setSearch(e.target.value)} className={input + ' mt-0 pl-9'} />
+          </div>
         </div>
-    );
+      </div>
+
+      {loading ? <p role="status" className={muted + ' p-6 text-center'}>Carregando estoque…</p> :
+        loadFailed ? <div role="alert" className="space-y-3 p-6 text-center"><p>Não foi possível carregar o estoque.</p><button type="button" className={secondary} onClick={() => void fetchStock()}>Tentar novamente</button></div> :
+        !filtered.length ? <div className="space-y-3 p-6 text-center sm:p-10">
+          <Package aria-hidden className="mx-auto size-7 text-slate-400" />
+          <p className="font-semibold">{!items.length ? 'Nenhum insumo cadastrado' : search.trim() ? 'Nenhum insumo encontrado' : 'Nenhum insumo precisa de reposição'}</p>
+          {!items.length && <p className={muted}>Cadastre um ingrediente ou embalagem, como muçarela ou caixa de pizza.</p>}
+        </div> :
+        <ul className="divide-y divide-slate-200 dark:divide-zinc-800">
+          {filtered.map(entry => {
+            const state = status(entry);
+            return <li key={entry.id} className="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between sm:p-4">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <h2 className="break-words font-semibold">{entry.nome}</h2>
+                  <span className={'rounded-full px-2 py-0.5 text-xs font-semibold ' + (state === 'Sem estoque' ? 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200' : state === 'Estoque baixo' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200')}>{state}</span>
+                </div>
+                <p className={muted + ' mt-1'}><span className="font-semibold text-slate-950 dark:text-white">{qty(entry.quantidade_atual)} {showUnit(entry.unidade_medida)}</span> em estoque{Number(entry.estoque_minimo) > 0 && <> · Mínimo: {qty(entry.estoque_minimo)} {showUnit(entry.unidade_medida)}</>}{Number(entry.custo_por_unidade) > 0 && <> · {formatCost.format(Number(entry.custo_por_unidade))}/{showUnit(entry.unidade_medida)}</>}</p>
+              </div>
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 sm:flex sm:shrink-0">
+                <button type="button" aria-label={'Atualizar estoque de ' + entry.nome} className={secondary} onClick={() => open({ kind: 'stock', item: entry })}><ArrowDownToLine className="size-4" /> Atualizar estoque</button>
+                <button type="button" aria-label={'Editar ' + entry.nome} className={secondary} onClick={() => open({ kind: 'edit', item: entry })}><Pencil className="size-4" /> Editar</button>
+              </div>
+            </li>;
+          })}
+        </ul>}
+    </section>
+
+    <section className={card + ' flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between'}>
+      <div><h2 className="flex items-center gap-2 font-semibold"><ChefHat className="size-5 text-primary" /> Receitas dos produtos</h2>
+        <p className={muted + ' mt-1'}>Informe quanto de cada insumo é usado em uma unidade do produto.</p></div>
+      <button type="button" className={secondary} disabled={loading || loadFailed || !items.length} onClick={() => open({ kind: 'recipe' })}>Configurar receita</button>
+    </section>
+
+    {view?.kind === 'recipe' && <RecipeDialog items={items} onClose={() => setView(null)} />}
+    {view && view.kind !== 'recipe' && <Dialog key={view.kind} title={title} busy={busy} onClose={() => setView(null)}>
+      <form className="space-y-4" onSubmit={submit}>
+        {view.kind === 'stock' && item ? <>
+          <p className={muted}><strong className="text-slate-950 dark:text-white">{item.nome}</strong> · Saldo atual: {qty(item.quantidade_atual)} {unit}</p>
+          <fieldset>
+            <legend className="mb-2 text-sm font-semibold">O que você quer fazer?</legend>
+            <div className="grid grid-cols-2 gap-2">
+              <label className={secondary + ' cursor-pointer has-[:checked]:ring-1 has-[:checked]:ring-primary'}><input type="radio" name="mode" checked={mode === 'entrada'} onChange={() => { setMode('entrada'); setAmount(''); setError(''); }} disabled={busy} /> Somar entrada</label>
+              <label className={secondary + ' cursor-pointer has-[:checked]:ring-1 has-[:checked]:ring-primary'}><input type="radio" name="mode" checked={mode === 'ajuste'} onChange={() => { setMode('ajuste'); setAmount(''); setError(''); }} disabled={busy} /> Corrigir saldo</label>
+            </div>
+          </fieldset>
+          <label className="block text-sm font-semibold">{mode === 'entrada' ? 'Quanto chegou' : 'Quanto você contou'} ({unit})
+            <input required inputMode="decimal" placeholder={mode === 'entrada' ? 'Ex.: 2,5' : 'Ex.: 10'} value={amount} onChange={e => setAmount(e.target.value)} className={input} />
+          </label>
+          <p className={muted}>{Number.isFinite(numberValue) ? 'Saldo previsto: ' + qty((mode === 'entrada' ? Number(item.quantidade_atual) : 0) + numberValue) + ' ' + unit :
+            mode === 'entrada' ? 'A quantidade será somada ao estoque atual.' : 'Use quando a contagem física for diferente do painel.'}</p>
+        </> : view.kind === 'delete' && item ? <p>Excluir <strong>{item.nome}</strong>? Esta ação não pode ser desfeita.</p> : <>
+          <label className="block text-sm font-semibold">Nome do insumo<input name="nome" required minLength={2} maxLength={150} placeholder="Ex.: Muçarela" defaultValue={item?.nome} className={input} /></label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {item ? <label className="block text-sm font-semibold">Unidade de medida
+              <input name="unit" type="hidden" value={item.unidade_medida} />
+              <input readOnly type="text" value={units[item.unidade_medida] || item.unidade_medida} className={input + ' bg-slate-50 dark:bg-zinc-800'} />
+              <span className={muted}>A unidade fica fixa para manter saldo e receitas corretos.</span>
+            </label> : <label className="block text-sm font-semibold">Unidade de medida<select name="unit" className={input} defaultValue="UN">
+              {Object.entries(units).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select></label>}
+            {!item && <label className="block text-sm font-semibold">Já tem em estoque? <span className={muted}>(opcional)</span><input name="initial" inputMode="decimal" placeholder="0" className={input} /></label>}
+          </div>
+          <details open={item ? true : undefined} className="rounded-lg border border-slate-200 p-3 dark:border-zinc-800">
+            <summary className="cursor-pointer text-sm font-semibold">Alerta de estoque e custo <span className={muted}>(opcional)</span></summary>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <label className="block text-sm font-semibold">Avisar quando chegar a<input name="minimum" inputMode="decimal" defaultValue={item ? String(Number(item.estoque_minimo)).replace('.', ',') : ''} placeholder="0" className={input} /></label>
+              <label className="block text-sm font-semibold">Custo por unidade (R$)<input name="cost" inputMode="decimal" defaultValue={item ? String(Number(item.custo_por_unidade)).replace('.', ',') : ''} placeholder="0,00" className={input} /></label>
+            </div>
+          </details>
+        </>}
+        {error && <p role="alert" className="flex items-start gap-2 rounded-lg bg-red-50 p-3 text-sm text-red-900 dark:bg-red-950 dark:text-red-200"><AlertCircle className="size-4 shrink-0" />{error}</p>}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {view.kind === 'edit' && <button type="button" disabled={busy} className="mr-auto inline-flex min-h-11 items-center gap-2 rounded-lg px-2 text-sm text-red-700 hover:underline dark:text-red-300" onClick={() => open({ kind: 'delete', item: view.item })}><Trash2 className="size-4" /> Excluir</button>}
+          <button type="button" disabled={busy} className={secondary} onClick={() => setView(null)}>Cancelar</button>
+          <button disabled={busy} className={view.kind === 'delete' ? primary + ' bg-red-700 text-white hover:bg-red-800' : primary}>{busy ? 'Salvando…' : view.kind === 'delete' ? 'Excluir insumo' : view.kind === 'stock' ? 'Confirmar atualização' : 'Salvar insumo'}</button>
+        </div>
+      </form>
+    </Dialog>}
+  </div>;
+}
+
+function RecipeDialog({ items, onClose }: { items: Insumo[]; onClose: () => void }) {
+  const [products, setProducts] = useState<ProductOption[]>([]);
+  const [productId, setProductId] = useState('');
+  const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [recipeState, setRecipeState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [rows, setRows] = useState<RecipeRow[]>([]);
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
+  const [error, setError] = useState('');
+  const [removedConfirmed, setRemovedConfirmed] = useState(false);
+  const [hadRecipe, setHadRecipe] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    let ignore = false;
+    getProducts().then((result: ProductOption[]) => {
+      if (!ignore) { setProducts(result.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'))); setListState('ready'); }
+    }).catch(() => { if (!ignore) setListState('error'); });
+    return () => { ignore = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!productId) return;
+    let ignore = false;
+    getReceitaDoProduto(productId).then(result => {
+      if (!ignore) {
+        setRows(result.map(link => ({ id: Number(link.insumo_id), amount: String(Number(link.quantidade_necessaria)).replace('.', ',') })));
+        setHadRecipe(result.length > 0);
+        setRecipeState('ready');
+      }
+    }).catch(() => { if (!ignore) setRecipeState('error'); });
+    return () => { ignore = true; };
+  }, [productId, retry]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!productId || recipeState !== 'ready' || pending.current || (!rows.length && hadRecipe && !removedConfirmed)) return;
+    const insumos = rows.map(row => ({ insumo_id: row.id, quantidade_necessaria: parseDecimal(row.amount) }));
+    if (insumos.some(row => !Number.isFinite(row.quantidade_necessaria) || row.quantidade_necessaria <= 0)) {
+      setError('Informe uma quantidade maior que zero em cada insumo.');
+      return;
+    }
+    pending.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await saveReceitaDoProduto(productId, insumos);
+      toast.success('Receita salva.');
+      onClose();
+    } catch { setError('Não foi possível salvar a receita. Confira os dados e tente novamente.'); }
+    finally { pending.current = false; setBusy(false); }
+  }
+
+  const unused = items.filter(item => !rows.some(row => row.id === Number(item.id)));
+  return <Dialog title="Receita do produto" busy={busy} onClose={onClose}>
+    <form className="space-y-4" onSubmit={submit}>
+      <p className={muted}>Exemplo: se um lanche usa 1 pão e 150 g de carne, cadastre essas quantidades por lanche. Use a unidade de cada insumo.</p>
+      {listState === 'loading' && <p role="status">Carregando produtos…</p>}
+      {listState === 'error' && <p role="alert">Não foi possível buscar os produtos. Feche e abra novamente.</p>}
+      {listState === 'ready' && !products.length && <p>Nenhum produto cadastrado. <Link className="font-semibold underline" href="/dashboard/menu">Abrir cardápio</Link></p>}
+      {!!products.length && <label className="block text-sm font-semibold">Produto<select required value={productId} disabled={busy} className={input} onChange={e => {
+        setProductId(e.target.value); setRows([]); setError(''); setRecipeState('loading'); setHadRecipe(false); setRemovedConfirmed(false);
+      }}><option value="">Selecione o produto</option>{products.map(p => <option key={p.id} value={p.id}>{p.nome}</option>)}</select></label>}
+      {productId && recipeState === 'loading' && <p role="status">Buscando a receita atual…</p>}
+      {productId && recipeState === 'error' && <div role="alert"><p>Não foi possível carregar a receita deste produto.</p><button type="button" className={secondary} onClick={() => { setRecipeState('loading'); setRetry(value => value + 1); }}>Tentar novamente</button></div>}
+      {productId && recipeState === 'ready' && <>
+        {rows.map(row => {
+          const item = items.find(candidate => Number(candidate.id) === row.id);
+          const label = item?.nome || 'Insumo indisponível';
+          return <div key={row.id} className="flex items-end gap-2">
+            <label className="block min-w-0 flex-1 break-words text-sm font-semibold">{label} {item && '(' + showUnit(item.unidade_medida) + ')'}
+              <input required inputMode="decimal" value={row.amount} className={input} disabled={busy}
+                onChange={e => setRows(previous => previous.map(entry => entry.id === row.id ? { ...entry, amount: e.target.value } : entry))} />
+            </label>
+            <button type="button" disabled={busy} aria-label={'Remover ' + label + ' da receita'} className={secondary} onClick={() => setRows(previous => previous.filter(entry => entry.id !== row.id))}><X className="size-4" /></button>
+          </div>;
+        })}
+        {!!unused.length && <label className="block text-sm font-semibold">Adicionar insumo à receita<select value="" disabled={busy} className={input} onChange={e => {
+          if (e.target.value) setRows(previous => [...previous, { id: Number(e.target.value), amount: '' }]);
+        }}><option value="">Selecione um insumo</option>{unused.map(item => <option key={item.id} value={item.id}>{item.nome} ({showUnit(item.unidade_medida)})</option>)}</select></label>}
+        {!rows.length && hadRecipe && <label className="flex gap-2 text-sm"><input type="checkbox" checked={removedConfirmed} onChange={e => setRemovedConfirmed(e.target.checked)} /> Confirmo que quero remover a receita deste produto.</label>}
+      </>}
+      {error && <p role="alert" className="rounded-lg bg-red-50 p-2 text-sm text-red-900 dark:bg-red-950 dark:text-red-200">{error}</p>}
+      <div className="flex justify-end gap-2">
+        <button type="button" disabled={busy} onClick={onClose} className={secondary}>Cancelar</button>
+        <button disabled={busy || !productId || recipeState !== 'ready' || (!rows.length && !removedConfirmed)} className={primary}>{busy ? 'Salvando…' : 'Salvar receita'}</button>
+      </div>
+    </form>
+  </Dialog>;
 }

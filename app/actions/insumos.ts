@@ -1,10 +1,12 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { getMe } from '@/lib/session-server';
+import { getMe, requireAdmin, requireRole } from '@/lib/session-server';
 import { InsumoSchema } from '@/lib/validations';
 import { pg } from '@/lib/postgres';
-import { INSUMOS_TABLE, PRODUTO_INSUMOS_TABLE } from '@/lib/tables';
+import { stockFreeForOrder } from '@/lib/order-stock-reservation';
+import { INSUMOS_TABLE } from '@/lib/tables';
+import type { PoolClient } from 'pg';
 
 export interface Insumo {
     id: number;
@@ -23,179 +25,264 @@ export interface ProdutoInsumo {
     quantidade_necessaria: number;
 }
 
-export async function getInsumos(): Promise<Insumo[]> {
-    try {
-        const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+function positiveId(id: number | string): number {
+    const value = Number(id);
+    if (!Number.isSafeInteger(value) || value < 1 || value > 2147483647) {
+        throw new Error('Identificador inválido.');
+    }
+    return value;
+}
 
-        const data = await pg.list<Insumo>(INSUMOS_TABLE, {
-            where: { empresa_id: user.empresaId },
-            sort: '-id',
-            limit: 1000,
-        });
-        return data.list || [];
+function parseQuantity(amount: number): number {
+    if (typeof amount !== 'number' || !Number.isFinite(amount)) throw new Error('Quantidade inválida.');
+    return amount;
+}
+
+function stockChanged() {
+    revalidatePath('/dashboard/insumos');
+    revalidatePath('/dashboard/menu');
+}
+
+async function transaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+    const client = await pg.getClient();
+    try {
+        await client.query('BEGIN');
+        const result = await work(client);
+        await client.query('COMMIT');
+        return result;
     } catch (error) {
-        console.error('API Error:', error);
-        throw new Error('Failed to fetch insumos');
+        await client.query('ROLLBACK');
+        throw error;
+    } finally {
+        client.release();
     }
 }
 
-export async function upsertInsumo(insumoData: any) {
-    try {
-        const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+export async function getInsumos(): Promise<Insumo[]> {
+    const user = await getMe();
+    if (!user?.empresaId) throw new Error('Não autorizado.');
+    return pg.listAll<Insumo>(INSUMOS_TABLE, {
+        where: { empresa_id: user.empresaId },
+        sort: '-id',
+    });
+}
 
-        const validated = InsumoSchema.safeParse(insumoData);
-        if (!validated.success) {
-            const errorMsg = validated.error.issues.map((issue: any) => issue.message).join(', ');
-            throw new Error(`Dados inválidos: ${errorMsg}`);
-        }
+export async function upsertInsumo(insumoData: unknown): Promise<Insumo> {
+    const { empresaId } = await requireAdmin();
+    const existingId = insumoData && typeof insumoData === 'object' && 'id' in insumoData
+        ? insumoData.id
+        : undefined;
+    const updating = existingId !== undefined && existingId !== null;
+    // Never reinterpret an existing balance and its recipes in another unit.
+    const requestedUnit = insumoData && typeof insumoData === 'object' && 'unidade_medida' in insumoData
+        ? insumoData.unidade_medida
+        : undefined;
+    const validated = InsumoSchema.safeParse(updating
+        ? { ...(insumoData as object), quantidade_atual: 0, unidade_medida: requestedUnit ?? 'un' }
+        : insumoData);
+    if (!validated.success) throw new Error(validated.error.issues.map(issue => issue.message).join(', '));
 
-        const payload: any = {
-            ...validated.data,
-            empresa_id: user.empresaId
-        };
-        delete payload.created_at;
-        delete payload.updated_at;
-
-        let result;
-        if (payload.id) {
-            const { empresa_id, ...updatePayload } = payload;
-            result = await pg.update(INSUMOS_TABLE, updatePayload);
-        } else {
-            delete payload.id;
-            result = await pg.create(INSUMOS_TABLE, payload);
-        }
-
-        revalidatePath('/dashboard/insumos');
-        revalidatePath('/dashboard/menu');
-        return { ...insumoData, ...result };
-    } catch (error) {
-        console.error('API Error:', error);
-        throw new Error('Failed to save insumo');
-    }
+    const { nome, unidade_medida, estoque_minimo, custo_por_unidade, quantidade_atual } = validated.data;
+    const unit = updating && requestedUnit == null ? null : unidade_medida.trim();
+    const values = [empresaId, nome.trim(), unit, estoque_minimo, custo_por_unidade];
+    if (!values[1] || unit === '') throw new Error('Informe o nome e a unidade do insumo.');
+    const { rows: [result] } = updating
+        ? await pg.query<Insumo>(
+            `UPDATE insumos SET nome = $2, estoque_minimo = $4, custo_por_unidade = $5
+              WHERE empresa_id = $1 AND id = $6
+                AND ($3::text IS NULL OR LOWER(BTRIM(unidade_medida)) = LOWER($3::text))
+              RETURNING *`,
+            [...values, positiveId(validated.data.id!)],
+        )
+        : await pg.query<Insumo>(
+            `INSERT INTO insumos (empresa_id, nome, unidade_medida, estoque_minimo, custo_por_unidade, quantidade_atual)
+              VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+            [...values, quantidade_atual],
+        );
+    if (!result) throw new Error('Insumo não encontrado ou a unidade mudou. Cadastre um novo insumo para usar outra unidade.');
+    stockChanged();
+    return result;
 }
 
 export async function deleteInsumo(id: number | string) {
-    try {
-        const numericId = Number(id);
-        if (isNaN(numericId)) {
-            throw new Error('ID inválido');
+    const { empresaId } = await requireAdmin();
+    const numericId = positiveId(id);
+    await transaction(async client => {
+        const balances = await stockFreeForOrder({ empresa_id: empresaId }, [numericId], client);
+        const balance = balances.get(numericId);
+        if (!balance) throw new Error('Insumo não encontrado.');
+        if (balance.reservedByOthers > 0) throw new Error('Este insumo está reservado em pedidos em andamento.');
+
+        const { rows: [links] } = await client.query<{ linked: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM produto_insumos WHERE insumo_id = $1) AS linked',
+            [numericId],
+        );
+        if (links?.linked) throw new Error('Remova este insumo das fichas técnicas antes de excluí-lo.');
+
+        const { rows: [tables] } = await client.query<{ item_base: string | null }>(
+            "SELECT to_regclass('item_base_insumo')::text AS item_base",
+        );
+        if (tables?.item_base) {
+            const { rows: [baseLinks] } = await client.query<{ linked: boolean }>(
+                'SELECT EXISTS (SELECT 1 FROM item_base_insumo WHERE insumo_id = $1) AS linked',
+                [numericId],
+            );
+            if (baseLinks?.linked) throw new Error('Remova este insumo dos itens vinculados antes de excluí-lo.');
         }
 
-        await pg.delete(INSUMOS_TABLE, numericId);
-        revalidatePath('/dashboard/insumos');
-        revalidatePath('/dashboard/menu');
-        return { success: true };
-    } catch (error: any) {
-        console.error('deleteInsumo Error:', error);
-        throw new Error(error.message || 'Failed to delete insumo');
-    }
+        await client.query('DELETE FROM insumos WHERE empresa_id = $1 AND id = $2', [empresaId, numericId]);
+    });
+    stockChanged();
+    return { success: true };
 }
-
-// ==========================================
-// RECEITAS (PRODUTO_INSUMO)
-// ==========================================
 
 export async function getReceitaDoProduto(produtoId: number | string): Promise<ProdutoInsumo[]> {
-    try {
-        const data = await pg.list<ProdutoInsumo>(PRODUTO_INSUMOS_TABLE, {
-            where: { produto_id: produtoId },
-            limit: 1000,
-        });
-        return data.list || [];
-    } catch (error) {
-        console.error('API Error:', error);
-        return [];
-    }
+    const { empresaId } = await requireRole(['admin', 'gerente']);
+    const { rows } = await pg.query<ProdutoInsumo>(
+        `SELECT r.id, r.produto_id, r.insumo_id,
+                COALESCE(to_jsonb(r)->>'quantidade_necessaria', to_jsonb(r)->>'quantidade_usada')::numeric AS quantidade_necessaria
+           FROM produto_insumos r
+           JOIN produtos p ON p.id = r.produto_id AND p.empresa_id = $1
+           JOIN insumos i ON i.id = r.insumo_id AND i.empresa_id = $1
+          WHERE p.id = $2 ORDER BY r.id`,
+        [empresaId, positiveId(produtoId)],
+    );
+    return rows;
 }
 
-export async function getTodasReceitas() {
-    try {
-        const data = await pg.list(PRODUTO_INSUMOS_TABLE, { limit: 1000 });
-        return (data.list || []).map((item: any) => ({ ...item, id: item.id }));
-    } catch (error) {
-        console.error('API Error:', error);
-        return [];
-    }
+export async function getTodasReceitas(): Promise<ProdutoInsumo[]> {
+    const { empresaId } = await requireRole(['admin', 'gerente']);
+    const { rows } = await pg.query<ProdutoInsumo>(
+        `SELECT r.id, r.produto_id, r.insumo_id,
+                COALESCE(to_jsonb(r)->>'quantidade_necessaria', to_jsonb(r)->>'quantidade_usada')::numeric AS quantidade_necessaria
+           FROM produto_insumos r
+           JOIN produtos p ON p.id = r.produto_id AND p.empresa_id = $1
+           JOIN insumos i ON i.id = r.insumo_id AND i.empresa_id = $1
+          ORDER BY r.id`,
+        [empresaId],
+    );
+    return rows;
 }
 
-export async function saveReceitaDoProduto(produtoId: number | string, insumosList: { insumo_id: number | string, quantidade_necessaria: number }[]) {
-    try {
-        // Deletar receita existente para recriar
-        const existingData = await pg.list(PRODUTO_INSUMOS_TABLE, {
-            where: { produto_id: produtoId },
-            limit: 1000,
-        });
-
-        if (existingData.list && existingData.list.length > 0) {
-            for (const r of existingData.list) {
-                await pg.delete(PRODUTO_INSUMOS_TABLE, (r as any).id);
-            }
-        }
-
-        // Inserir novos registros
-        if (insumosList.length > 0) {
-            for (const item of insumosList) {
-                await pg.create(PRODUTO_INSUMOS_TABLE, {
-                    produto_id: produtoId,
-                    produtos: produtoId,
-                    insumo_id: item.insumo_id,
-                    insumos: item.insumo_id,
-                    quantidade_necessaria: item.quantidade_necessaria
-                });
-            }
-        }
-
-        revalidatePath('/dashboard/menu');
-        return { success: true };
-    } catch (error) {
-        console.error('API Error:', error);
-        throw new Error('Failed to save product recipe');
+export async function saveReceitaDoProduto(
+    produtoId: number | string,
+    insumosList: { insumo_id: number | string; quantidade_necessaria: number }[],
+) {
+    const { empresaId } = await requireRole(['admin', 'gerente']);
+    const product = positiveId(produtoId);
+    if (!Array.isArray(insumosList) || insumosList.length > 1000) throw new Error('Ficha técnica inválida.');
+    const recipe = insumosList.map(item => {
+        const id = positiveId(item.insumo_id);
+        const amount = parseQuantity(Number(item.quantidade_necessaria));
+        if (amount < 0.01) throw new Error('A quantidade de cada insumo deve ser de pelo menos 0,01 na unidade cadastrada.');
+        return { id, amount };
+    });
+    if (new Set(recipe.map(row => row.id)).size !== recipe.length) {
+        throw new Error('Use cada insumo apenas uma vez na ficha técnica.');
     }
+
+    await transaction(async client => {
+        const owner = await client.query('SELECT id FROM produtos WHERE empresa_id = $1 AND id = $2 FOR UPDATE',
+            [empresaId, product]);
+        if (!owner.rows.length) throw new Error('Produto não encontrado.');
+
+        if (recipe.length) {
+            const found = await client.query(
+                'SELECT id FROM insumos WHERE empresa_id = $1 AND id = ANY($2::int[]) ORDER BY id FOR UPDATE',
+                [empresaId, recipe.map(row => row.id)],
+            );
+            if (found.rows.length !== recipe.length) throw new Error('Um ou mais insumos não estão disponíveis.');
+
+            // Algumas instalações ainda têm colunas de vínculo duplicadas do esquema anterior.
+            const { rows: fields } = await client.query<{ attname: string }>(
+                `SELECT attname FROM pg_attribute
+                  WHERE attrelid = 'produto_insumos'::regclass AND attnum > 0 AND NOT attisdropped
+                    AND attname IN ('quantidade_necessaria', 'quantidade_usada', 'produtos', 'insumos', 'empresa_id')`,
+            );
+            const names = new Set(fields.map(row => row.attname));
+            const columns = ['produto_id', 'insumo_id'];
+            const values = ['$1', 'r.id'];
+            for (const field of ['quantidade_necessaria', 'quantidade_usada']) {
+                if (names.has(field)) { columns.push(field); values.push('r.amount'); }
+            }
+            if (columns.length === 2) throw new Error('A quantidade da ficha técnica não está disponível neste banco.');
+            if (names.has('produtos')) { columns.push('produtos'); values.push('$1'); }
+            if (names.has('insumos')) { columns.push('insumos'); values.push('r.id'); }
+            if (names.has('empresa_id')) { columns.push('empresa_id'); values.push('$4'); }
+
+            await client.query('DELETE FROM produto_insumos WHERE produto_id = $1', [product]);
+            const params: unknown[] = [product, recipe.map(row => row.id), recipe.map(row => row.amount)];
+            if (names.has('empresa_id')) params.push(empresaId);
+            await client.query(
+                `INSERT INTO produto_insumos (${columns.join(', ')})
+                 SELECT ${values.join(', ')} FROM unnest($2::int[], $3::numeric[]) r(id, amount)`,
+                params,
+            );
+        } else {
+            await client.query('DELETE FROM produto_insumos WHERE produto_id = $1', [product]);
+        }
+    });
+    stockChanged();
+    return { success: true };
+}
+
+type AdjustmentMode = 'entrada' | 'ajuste';
+
+async function applyAdjustment(
+    id: number,
+    amount: number,
+    mode: AdjustmentMode | 'variacao',
+    expectedCurrent?: number,
+): Promise<Insumo> {
+    const { empresaId } = await requireAdmin();
+    const numericId = positiveId(id);
+    const numericQty = parseQuantity(amount);
+    if (mode === 'entrada' && numericQty <= 0) throw new Error('Informe uma entrada maior que zero.');
+    if (mode === 'ajuste' && numericQty < 0) throw new Error('O saldo não pode ser negativo.');
+    if (expectedCurrent !== undefined) parseQuantity(expectedCurrent);
+
+    const result = await transaction(async client => {
+        const stock = await stockFreeForOrder({ empresa_id: empresaId }, [numericId], client);
+        const balance = stock.get(numericId);
+        if (!balance) throw new Error('Insumo não encontrado.');
+        if (mode === 'ajuste' && expectedCurrent !== undefined && balance.physical !== expectedCurrent) {
+            throw new Error('O estoque mudou. Atualize a tela antes de corrigir o saldo.');
+        }
+
+        // Numeric in the database retains decimal precision and respects the
+        // same row locks used for pending reservations and completed orders.
+        const { rows: [updated] } = await client.query<Insumo>(
+            `UPDATE insumos
+                SET quantidade_atual = CASE WHEN $4 THEN $3::numeric ELSE COALESCE(quantidade_atual, 0) + $3::numeric END
+              WHERE empresa_id = $1 AND id = $2
+                AND (CASE WHEN $4 THEN $3::numeric ELSE COALESCE(quantidade_atual, 0) + $3::numeric END) >= $5::numeric
+              RETURNING *`,
+            [empresaId, numericId, numericQty, mode === 'ajuste', Math.max(0, balance.reservedByOthers)],
+        );
+        if (!updated) throw new Error('O saldo informado não cobre a quantidade reservada em pedidos.');
+        return updated;
+    });
+    stockChanged();
+    return result;
+}
+
+export async function adjustInsumo(
+    id: number,
+    amount: number,
+    mode: AdjustmentMode,
+    expectedCurrent?: number,
+): Promise<Insumo> {
+    if (mode !== 'entrada' && mode !== 'ajuste') throw new Error('Tipo de ajuste inválido.');
+    if (mode === 'ajuste' && expectedCurrent === undefined) throw new Error('Atualize o saldo antes de corrigir o estoque.');
+    return applyAdjustment(id, amount, mode, expectedCurrent);
 }
 
 export async function atualizarEstoqueInsumo(id: number, quantidade_alterada: number) {
-    try {
-        const current = await pg.findById(INSUMOS_TABLE, id) as any;
-
-        const currentQty = Number(current?.quantidade_atual || 0);
-        const newQty = currentQty + quantidade_alterada;
-
-        await pg.update(INSUMOS_TABLE, {
-            id,
-            quantidade_atual: newQty
-        });
-
-        revalidatePath('/dashboard/insumos');
-        return { success: true, newQuantity: newQty };
-    } catch (error) {
-        console.error('Erro ao atualizar estoque:', error);
-        throw error;
-    }
+    const updated = await applyAdjustment(id, quantidade_alterada, 'variacao');
+    return { success: true, newQuantity: Number(updated.quantidade_atual) };
 }
 
 export async function setNovoEstoqueInsumo(id: number, nova_quantidade: number) {
-    try {
-        const numericId = Number(id);
-        if (isNaN(numericId) || numericId <= 0) {
-            throw new Error('ID do insumo inválido');
-        }
-
-        const numericQty = Number(nova_quantidade);
-        if (isNaN(numericQty) || numericQty < 0) {
-            throw new Error('Quantidade inválida');
-        }
-
-        await pg.update(INSUMOS_TABLE, {
-            id: numericId,
-            quantidade_atual: numericQty
-        });
-
-        revalidatePath('/dashboard/insumos');
-        return { success: true, newQuantity: numericQty };
-    } catch (error: any) {
-        console.error('Erro ao definir novo estoque:', error);
-        throw new Error(error.message || 'Erro ao atualizar estoque');
-    }
+    const updated = await applyAdjustment(id, nova_quantidade, 'ajuste');
+    return { success: true, newQuantity: Number(updated.quantidade_atual) };
 }
