@@ -30,6 +30,8 @@ import {
     isIntegratedPix, isWaitingForPixConfirmation, PixCancellationBlocked, type ExpeditionPixStatus,
 } from '@/lib/integrated-pix';
 import {
+  isControleEstoqueAtivo,
+  type EmpresaEstoqueRow,
   type ClienteRow,
   type EntregadorRow,
   type PedidoItem,
@@ -37,7 +39,7 @@ import {
   parsePedidoItens,
 } from '@/lib/types/domain';
 import { readReservedUsage, stockFreeForOrder } from '@/lib/order-stock-reservation';
-import { reservePublicOrderStock } from '@/lib/public-checkout-stock';
+import { CheckoutStockError, reservePublicOrderStock } from '@/lib/public-checkout-stock';
 import { collectOrderStock } from '@/lib/order-completion-effects';
 import { ORDER_CREATED_INSTANT } from '@/lib/order-date-sql';
 import { getExpeditionCacheScope } from '@/lib/expedition-cache';
@@ -266,11 +268,20 @@ export async function createManualOrder(data: {
             criado_em: new Date().toISOString(),
         };
 
-        const { order } = await insertSubmittedOrder(payload, attempt);
+        const { rows: [empresa] } = await pg.query<EmpresaEstoqueRow>('SELECT * FROM empresas WHERE id = $1', [user.empresaId]);
+        const { order } = await insertSubmittedOrder(payload, attempt,
+            isControleEstoqueAtivo(empresa ?? null) ? async (client, saved) => {
+                saved.estoque_reservado = await reservePublicOrderStock({
+                    id: saved.id, empresa_id: user.empresaId, itens: data.itens,
+                    estoque_reservado: {},
+                }, client);
+            } : undefined,
+        );
 
         revalidatePath('/dashboard/expedition');
         return order;
     } catch (error) {
+        if (error instanceof CheckoutStockError) throw error;
         console.error('Erro ao criar pedido manual:', error);
         throw new Error(getErrorMessage(error, 'Failed to create manual order'));
     }
