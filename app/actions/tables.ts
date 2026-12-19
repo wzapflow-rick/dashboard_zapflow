@@ -5,7 +5,7 @@ import { getMe, requireRole } from '@/lib/session-server';
 import { pg } from '@/lib/postgres';
 import type { PoolClient } from 'pg';
 import { normalizeNativeOrderStockItems } from '@/lib/native-order-stock-items';
-import { applyOrderCompletion } from '@/lib/order-completion-effects';
+import { deductOrderStock } from '@/lib/order-completion-effects';
 import { CheckoutStockError, extendOrderStockReservation, reservePublicOrderStock } from '@/lib/public-checkout-stock';
 import { isControleEstoqueAtivo, type EmpresaEstoqueRow, type PedidoRow } from '@/lib/types/domain';
 import { lockOpenComanda, lockOrderForEdit, syncComandaTotal, syncOrderComanda, withTableOrderTransaction } from '@/lib/table-order-totals';
@@ -313,7 +313,7 @@ async function pagarComanda(client: PoolClient, comandaId: number, empresaId: st
     // Pedidos novos já reservaram a própria ficha. A baixa e a finalização
     // pertencem à mesma transação. Pedidos antigos sem reserva não ganham
     // retroativamente uma baixa ao fechar a mesa.
-    if (pedido.estoque_reservado != null) await applyOrderCompletion(client, pedido);
+    if (pedido.estoque_reservado != null) await deductOrderStock(client, pedido);
     await client.query(
       'UPDATE pedidos SET status = $2 WHERE id = $1 AND empresa_id = $3',
       [pedido.id, ORDER_STATUS.FINALIZADO, empresaId],

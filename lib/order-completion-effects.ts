@@ -80,7 +80,7 @@ export async function collectOrderStock(order: Pick<PedidoRow, 'empresa_id' | 'i
   return usage;
 }
 
-async function deductOrderStock(client: PoolClient, order: PedidoRow) {
+export async function deductOrderStock(client: PoolClient, order: PedidoRow) {
   const reservation = readReservedUsage(order.estoque_reservado);
   const usage = reservation ?? await collectOrderStock(order, client);
   const stock = await stockFreeForOrder(order, [...usage.keys()], client);
