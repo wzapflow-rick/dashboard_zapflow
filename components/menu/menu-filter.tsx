@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { useRouter } from 'next/navigation';
 import { Search, X, Star, Flame } from 'lucide-react';
 import Image from 'next/image';
 import { useCart } from './cart-context';
@@ -18,6 +19,7 @@ interface Product {
     preco_original?: number;
     imagem?: string | null;
     disponivel?: boolean;
+    sem_estoque?: boolean;
     tag?: 'oferta' | 'mais_pedido' | 'recomendado' | null;
     destaque?: boolean;
     complementGroups?: any[];
@@ -31,6 +33,7 @@ interface CompositeProduct {
     id: string;
     _grupoId: number;
     _isComposite: true;
+    sem_estoque?: boolean;
     nome: string;
     descricao?: string;
     imagem?: string;
@@ -80,25 +83,16 @@ function getProductImage(product: Product): string {
 // ── Componente: Card de Produto (Estilo iFood) ─────────────────────────────────
 
 function ProductCard({ product, onClick }: { product: Product; onClick: () => void }) {
-    const hasComplements =
-        (product.complementGroups && product.complementGroups.length > 0) ||
-        (product.saborGroups && product.saborGroups.length > 0) ||
-        (product.additionalGroups && product.additionalGroups.length > 0) ||
-        (!!product.tamanhos && product.tamanhos !== '[]') ||
-        (product.descricao?.includes('[[SIZES:'));
-
+    const semEstoque = product.sem_estoque === true;
     const hasDiscount = product.preco_original && product.preco_original > product.preco;
     const isOferta = product.tag === 'oferta';
     const imgSrc = getProductImage(product);
 
     return (
         <div
-            onClick={onClick}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => e.key === 'Enter' && onClick()}
-            className={`bg-[#1a1a1a] rounded-2xl border p-3 flex gap-4 transition-all cursor-pointer active:scale-[0.99] group ${
-                isOferta ? 'zf-oferta-glow' : 'border-[#2a2a2a] hover:border-[#3a3a3a]'
+            className={`relative bg-[#1a1a1a] rounded-2xl border p-3 flex gap-4 transition-all group ${
+                semEstoque ? 'border-[#2a2a2a]' :
+                    isOferta ? 'zf-oferta-glow' : 'border-[#2a2a2a] hover:border-[#3a3a3a]'
             }`}
         >
             {/* Imagem Grande */}
@@ -108,7 +102,7 @@ function ProductCard({ product, onClick }: { product: Product; onClick: () => vo
                     alt={product.nome}
                     fill
                     sizes="(max-width: 640px) 112px, 128px"
-                    className="object-cover group-hover:scale-105 transition-transform duration-300"
+                    className={semEstoque ? 'object-cover opacity-60' : 'object-cover group-hover:scale-105 transition-transform duration-300'}
                     onError={(e) => {
                         (e.currentTarget as HTMLImageElement).src = PLACEHOLDER_IMG;
                     }}
@@ -121,7 +115,7 @@ function ProductCard({ product, onClick }: { product: Product; onClick: () => vo
                     {product.nome}
                 </h3>
                 {/* Tags do Produto */}
-                {(product.tag || product.destaque) && (
+                {!semEstoque && (product.tag || product.destaque) && (
                     <div className="flex gap-1.5 mt-1.5">
                         {isOferta && (
                             <span className="inline-flex items-center gap-1 bg-red-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase tracking-wide">
@@ -160,9 +154,16 @@ function ProductCard({ product, onClick }: { product: Product; onClick: () => vo
                         </span>
                     </div>
                     <button
-                        className="text-xs sm:text-sm font-bold px-4 py-2 rounded-lg bg-[#22c55e] text-white hover:bg-[#1ea34d] transition-colors shadow-lg shadow-green-900/20"
+                        type="button"
+                        disabled={semEstoque}
+                        aria-label={semEstoque ? `${product.nome}: Sem estoque` : `Pedir ${product.nome}`}
+                        onClick={onClick}
+                        className={`shrink-0 text-xs sm:text-sm font-bold px-3 sm:px-4 py-2 rounded-lg ${
+                            semEstoque ? 'bg-[#303030] text-gray-200 cursor-not-allowed' :
+                                'bg-[#22c55e] text-white hover:bg-[#1ea34d] transition-colors shadow-lg shadow-green-900/20 after:absolute after:inset-0 after:rounded-2xl focus-visible:outline-2 focus-visible:outline-offset-2'
+                        }`}
                     >
-                        QUERO ESSA
+                        {semEstoque ? 'Sem estoque' : 'QUERO ESSA'}
                     </button>
                 </div>
             </div>
@@ -175,6 +176,7 @@ function ProductCard({ product, onClick }: { product: Product; onClick: () => vo
 function CompositeCard({ product, onClick }: { product: CompositeProduct; onClick: () => void }) {
     const prices = product.items.map((i: any) => i.preco).filter((p: number) => p > 0);
     const minPrice = prices.length > 0 ? Math.min(...prices) : 0;
+    const semEstoque = product.sem_estoque === true;
 
     const saborLabel =
         product.minimo === product.maximo
@@ -183,11 +185,9 @@ function CompositeCard({ product, onClick }: { product: CompositeProduct; onClic
 
     return (
         <div
-            onClick={onClick}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => e.key === 'Enter' && onClick()}
-            className="bg-[#1a1a1a] rounded-2xl border border-orange-900/50 p-3 flex gap-4 hover:border-orange-700/50 transition-all cursor-pointer active:scale-[0.99] group"
+            className={`relative bg-[#1a1a1a] rounded-2xl border p-3 flex gap-4 transition-all group ${
+                semEstoque ? 'border-[#2a2a2a]' : 'border-orange-900/50 hover:border-orange-700/50'
+            }`}
         >
             {/* Icone */}
             <div className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-xl bg-gradient-to-br from-orange-950/50 to-amber-950/50 flex items-center justify-center shrink-0 border border-orange-800/30">
@@ -211,8 +211,13 @@ function CompositeCard({ product, onClick }: { product: CompositeProduct; onClic
                     <span className="text-base sm:text-lg font-black text-orange-400 leading-none">
                         {minPrice > 0 ? `${fmt(minPrice)}` : 'Ver'}
                     </span>
-                    <button className="text-xs sm:text-sm font-bold text-white bg-[#22c55e] px-4 py-2 rounded-lg hover:bg-[#1ea34d] transition-colors shadow-lg shadow-green-900/20">
-                        MONTAR
+                    <button type="button" disabled={semEstoque} onClick={onClick}
+                        aria-label={semEstoque ? `${product.nome}: Sem estoque` : `Montar ${product.nome}`}
+                        className={`shrink-0 text-xs sm:text-sm font-bold px-3 sm:px-4 py-2 rounded-lg ${
+                            semEstoque ? 'bg-[#303030] text-gray-200 cursor-not-allowed' :
+                                'bg-[#22c55e] text-white hover:bg-[#1ea34d] transition-colors shadow-lg shadow-green-900/20 after:absolute after:inset-0 after:rounded-2xl focus-visible:outline-2 focus-visible:outline-offset-2'
+                        }`}>
+                        {semEstoque ? 'Sem estoque' : 'MONTAR'}
                     </button>
                 </div>
             </div>
@@ -279,6 +284,40 @@ export default function MenuFilter({
     const [editingItemId, setEditingItemId] = useState<string | null>(null);
 
     const { addItem, items } = useCart();
+    const router = useRouter();
+    const lastStockRefresh = useRef(0);
+    const soldOutIds = useMemo(() => new Set(
+        grouped.flatMap(group => group.products).filter(product => product.sem_estoque === true).map(product => Number(product.id))
+    ), [grouped]);
+    const soldOutCompositeIds = useMemo(() => new Set(
+        [...compositeProducts, ...grouped.flatMap(group => group.compositeProducts || [])]
+            .filter(product => product.sem_estoque === true).map(product => Number(product._grupoId))
+    ), [grouped, compositeProducts]);
+    const hasStockShortages = soldOutIds.size > 0 || soldOutCompositeIds.size > 0;
+    const availableUpsells = useMemo(
+        () => upsellProducts.filter(product => !soldOutIds.has(Number(product.id))), [upsellProducts, soldOutIds]
+    );
+
+    useEffect(() => {
+        const refreshKnownShortages = () => {
+            if (document.visibilityState !== 'visible' || Date.now() - lastStockRefresh.current < 60_000) return;
+            lastStockRefresh.current = Date.now();
+            router.refresh();
+        };
+        const refreshAfterCheckout = () => {
+            if (Date.now() - lastStockRefresh.current < 3_000) return;
+            lastStockRefresh.current = Date.now();
+            router.refresh();
+        };
+        const interval = hasStockShortages ? window.setInterval(refreshKnownShortages, 60_000) : null;
+        if (hasStockShortages) document.addEventListener('visibilitychange', refreshKnownShortages);
+        window.addEventListener('refresh-menu-stock', refreshAfterCheckout);
+        return () => {
+            if (interval !== null) window.clearInterval(interval);
+            document.removeEventListener('visibilitychange', refreshKnownShortages);
+            window.removeEventListener('refresh-menu-stock', refreshAfterCheckout);
+        };
+    }, [hasStockShortages, router]);
 
     // ── Escutar evento de edição do carrinho ──────────────────────────────────
     useEffect(() => {
@@ -287,16 +326,24 @@ export default function MenuFilter({
             const item = items.find((i) => i.id === itemId);
             if (!item) return;
 
-            setEditingItemId(itemId);
-
             if (item.isComposite) {
                 const composite = allComposites.find((c: any) => c._grupoId === item.grupoId);
+                if (composite?.sem_estoque === true || soldOutCompositeIds.has(Number(item.grupoId))) {
+                    toast.error('Este produto está sem estoque. Remova do carrinho para continuar.');
+                    return;
+                }
                 if (composite) {
+                    setEditingItemId(itemId);
                     setSelectedComposite({ ...composite, _editingData: item });
                 }
             } else {
-                const product = grouped.flatMap((g) => g.products).find((p) => p.id === item.productId);
+                const product = grouped.flatMap((g) => g.products).find((p) => Number(p.id) === Number(item.productId));
+                if (product?.sem_estoque === true) {
+                    toast.error('Este produto está sem estoque. Remova do carrinho para continuar.');
+                    return;
+                }
                 if (product) {
+                    setEditingItemId(itemId);
                     setSelectedProduct({ ...product, _editingData: item });
                 }
             }
@@ -304,7 +351,7 @@ export default function MenuFilter({
 
         window.addEventListener('edit-cart-item', handleEdit as EventListener);
         return () => window.removeEventListener('edit-cart-item', handleEdit as EventListener);
-    }, [items, allComposites, grouped]);
+    }, [items, allComposites, grouped, soldOutCompositeIds]);
 
     // ── Chips de categoria ─────────────────────
     const categories = useMemo(() => {
@@ -360,7 +407,7 @@ export default function MenuFilter({
     const ofertas = useMemo(() => {
         return grouped
             .flatMap((g) => g.products)
-            .filter((p) => p.tag === 'oferta' && p.disponivel !== false);
+            .filter((p) => p.tag === 'oferta' && p.disponivel !== false && p.sem_estoque !== true);
     }, [grouped]);
 
     const showOfertas = ofertas.length > 0 && !search.trim() && selectedCategory === 'all';
@@ -368,6 +415,7 @@ export default function MenuFilter({
     // ── Handlers ────────────────────────────────────────��─────────────────────
     const handleProductClick = useCallback(
         (product: any) => {
+            if (product.sem_estoque === true || soldOutIds.has(Number(product.id))) return;
             const hasSaborGroups = product.saborGroups && product.saborGroups.length > 0;
             const hasAdditionalGroups = product.additionalGroups && product.additionalGroups.length > 0;
             const hasSizes = (!!product.tamanhos && product.tamanhos !== '[]') || product.descricao?.includes('[[SIZES:');
@@ -386,12 +434,13 @@ export default function MenuFilter({
                 toast.success(`${product.nome} adicionado!`, { duration: 1500 });
             }
         },
-        [addItem]
+        [addItem, soldOutIds]
     );
 
     const handleCompositeClick = useCallback((composite: CompositeProduct) => {
+        if (composite.sem_estoque === true || soldOutCompositeIds.has(Number(composite._grupoId))) return;
         setSelectedComposite(composite);
-    }, []);
+    }, [soldOutCompositeIds]);
 
     const closeProductModal = useCallback(() => {
         setSelectedProduct(null);
@@ -403,21 +452,36 @@ export default function MenuFilter({
         setEditingItemId(null);
     }, []);
 
+    const selectedProductSoldOut = selectedProduct !== null && soldOutIds.has(Number(selectedProduct.id));
+    const selectedCompositeSoldOut = selectedComposite !== null && soldOutCompositeIds.has(Number(selectedComposite._grupoId));
+
+    useEffect(() => {
+        if (!selectedProductSoldOut) return;
+        toast.error('Este produto ficou sem estoque. Escolha outro item.');
+        closeProductModal();
+    }, [selectedProductSoldOut, closeProductModal]);
+
+    useEffect(() => {
+        if (!selectedCompositeSoldOut) return;
+        toast.error('Este produto ficou sem estoque. Escolha outro item.');
+        closeCompositeModal();
+    }, [selectedCompositeSoldOut, closeCompositeModal]);
+
     // ── Render ────────────────────────────────────────────────────────────────
     return (
         <div className="space-y-6">
             {/* Modais */}
-            {selectedProduct && (
+            {selectedProduct && !selectedProductSoldOut && (
                 <MenuProductSelectionModal
                     product={selectedProduct}
                     whatsappNumber={whatsappNumber}
                     empresaNome={empresaNome}
-                    upsellProducts={upsellProducts}
+                    upsellProducts={availableUpsells}
                     onClose={closeProductModal}
                     editingItemId={editingItemId || undefined}
                 />
             )}
-            {selectedComposite && (
+            {selectedComposite && !selectedCompositeSoldOut && (
                 <CompositeProductModal
                     product={selectedComposite}
                     whatsappNumber={whatsappNumber}

@@ -4,6 +4,10 @@ import { revalidatePath } from 'next/cache';
 import { getMe, requireRole } from '@/lib/session-server';
 import { pg } from '@/lib/postgres';
 import type { PoolClient } from 'pg';
+import { normalizeNativeOrderStockItems } from '@/lib/native-order-stock-items';
+import { deductOrderStock } from '@/lib/order-completion-effects';
+import { CheckoutStockError, extendOrderStockReservation, reservePublicOrderStock } from '@/lib/public-checkout-stock';
+import { isControleEstoqueAtivo, type EmpresaEstoqueRow, type PedidoRow } from '@/lib/types/domain';
 import { lockOpenComanda, lockOrderForEdit, syncComandaTotal, syncOrderComanda, withTableOrderTransaction } from '@/lib/table-order-totals';
 import {
   MESA_STATUS,
@@ -284,6 +288,7 @@ export async function updateComanda(
   revalidatePath('/dashboard/expedition');
   revalidatePath('/dashboard');
   revalidatePath('/dashboard/reports');
+  if (data.status === COMANDA_STATUS.PAGA) revalidatePath('/dashboard/insumos');
   return normalizeRecord(result) as Comanda;
 }
 
@@ -298,12 +303,22 @@ async function lockMesa(client: PoolClient, mesaId: number, empresaId: string | 
 
 async function pagarComanda(client: PoolClient, comandaId: number, empresaId: string | number) {
   const comanda = await syncComandaTotal(client, comandaId, empresaId);
-  await client.query(
-    `UPDATE pedidos SET status = $1
-      WHERE comanda_id = $2 AND empresa_id = $3 AND tipo_entrega = 'mesa'
-        AND status NOT IN ($1, $4)`,
-    [ORDER_STATUS.FINALIZADO, comandaId, empresaId, ORDER_STATUS.CANCELADO],
+  const { rows: pedidos } = await client.query<PedidoRow>(
+    `SELECT * FROM pedidos
+      WHERE comanda_id = $1 AND empresa_id = $2 AND tipo_entrega = 'mesa'
+        AND status NOT IN ($3, $4) ORDER BY id FOR UPDATE`,
+    [comandaId, empresaId, ORDER_STATUS.FINALIZADO, ORDER_STATUS.CANCELADO],
   );
+  for (const pedido of pedidos) {
+    // Pedidos novos já reservaram a própria ficha. A baixa e a finalização
+    // pertencem à mesma transação. Pedidos antigos sem reserva não ganham
+    // retroativamente uma baixa ao fechar a mesa.
+    if (pedido.estoque_reservado != null) await deductOrderStock(client, pedido);
+    await client.query(
+      'UPDATE pedidos SET status = $2 WHERE id = $1 AND empresa_id = $3',
+      [pedido.id, ORDER_STATUS.FINALIZADO, empresaId],
+    );
+  }
   return comanda;
 }
 
@@ -406,18 +421,33 @@ export async function getMesasComDetalhes(): Promise<MesaComDetalhes[]> {
 // CRIAR PEDIDO DE MESA
 // ============================================================
 
-export async function createTableOrder(data: {
+interface TableOrderInput {
   comanda_id: number;
   mesa_id: number;
   numero_mesa: number;
   cliente_nome?: string;
   itens: string;
   valor_total: number;
-}): Promise<any> {
+}
+
+export async function submitTableOrder(data: TableOrderInput): Promise<
+  { success: true } | { success: false; error: string }
+> {
+  try {
+    await createTableOrder(data);
+    return { success: true };
+  } catch (error) {
+    // O Next pode ocultar mensagens de exceções de servidor em produção.
+    if (error instanceof CheckoutStockError) return { success: false, error: error.message };
+    throw error;
+  }
+}
+
+export async function createTableOrder(data: TableOrderInput): Promise<any> {
   const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
 
-  const novosItens = JSON.parse(data.itens);
-  if (!Array.isArray(novosItens) || novosItens.length === 0 ||
+  const itensEnviados: unknown = JSON.parse(data.itens);
+  if (!Array.isArray(itensEnviados) || itensEnviados.length === 0 ||
       !Number.isFinite(data.valor_total) || data.valor_total < 0) {
     throw new Error('Itens ou total inválidos');
   }
@@ -425,24 +455,34 @@ export async function createTableOrder(data: {
   const result = await withTableOrderTransaction(async (client) => {
     const comanda = await lockOpenComanda(client, data.comanda_id, user.empresaId);
     if (Number(comanda.mesa_id) !== Number(data.mesa_id)) throw new Error('Comanda não encontrada nesta mesa');
-    const empresaConfig = await client.query('SELECT mesa_pedido_direto FROM empresas WHERE id = $1', [user.empresaId]);
-    const statusNovoPedido = empresaConfig.rows[0]?.mesa_pedido_direto ? ORDER_STATUS.PRONTO : ORDER_STATUS.PENDENTE;
-    const { rows: [existente] } = await client.query(
+    const { rows: [empresa] } = await client.query<EmpresaEstoqueRow & { mesa_pedido_direto?: boolean }>(
+      'SELECT * FROM empresas WHERE id = $1', [user.empresaId],
+    );
+    const usaEstoque = isControleEstoqueAtivo(empresa ?? null);
+    const novosItens = usaEstoque
+      ? await normalizeNativeOrderStockItems(client, user.empresaId, itensEnviados)
+      : itensEnviados;
+    const statusNovoPedido = empresa?.mesa_pedido_direto ? ORDER_STATUS.PRONTO : ORDER_STATUS.PENDENTE;
+    const { rows: [existente] } = await client.query<PedidoRow>(
       `SELECT * FROM pedidos WHERE comanda_id = $1 AND status = $2 AND empresa_id = $3
         AND tipo_entrega = 'mesa' ORDER BY id DESC LIMIT 1 FOR UPDATE`,
       [comanda.id, ORDER_STATUS.PENDENTE, user.empresaId],
     );
 
     let pedido;
-    if (existente) {
+    // Um pedido antigo aceito sem reserva continua intocado. Quando o
+    // controle está ligado, novas linhas entram em outro pedido da comanda.
+    if (existente && (!usaEstoque || existente.estoque_reservado != null)) {
       const itensExistentes = typeof existente.itens === 'string' ? JSON.parse(existente.itens) : existente.itens;
       if (!Array.isArray(itensExistentes)) throw new Error('Não foi possível ler os itens do pedido');
+      const reserva = usaEstoque ? await extendOrderStockReservation(existente, novosItens, client) : null;
       const updated = await client.query(
         `UPDATE pedidos SET itens = $1, valor_total = COALESCE(valor_total, 0) + ROUND($2::numeric, 2)
          WHERE id = $3 RETURNING *`,
         [JSON.stringify([...itensExistentes, ...novosItens]), data.valor_total, existente.id],
       );
       pedido = updated.rows[0];
+      if (reserva !== null) pedido.estoque_reservado = reserva;
     } else {
       const inserted = await client.query(
         `INSERT INTO pedidos (cliente_nome, telefone_cliente, itens, valor_total, status, canal,
@@ -454,6 +494,11 @@ export async function createTableOrder(data: {
           comanda.mesa_id, data.numero_mesa, comanda.id, user.empresaId],
       );
       pedido = inserted.rows[0];
+      if (usaEstoque) {
+        pedido.estoque_reservado = await reservePublicOrderStock({
+          id: pedido.id, empresa_id: user.empresaId, itens: novosItens,
+        }, client);
+      }
     }
     await syncComandaTotal(client, comanda.id, user.empresaId);
     return pedido;
@@ -536,6 +581,7 @@ export async function fecharMesa(mesaId: number): Promise<{ total: number; coman
   revalidatePath('/dashboard/expedition');
   revalidatePath('/dashboard');
   revalidatePath('/dashboard/reports');
+  revalidatePath('/dashboard/insumos');
   return result;
 }
 

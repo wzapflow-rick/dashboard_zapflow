@@ -21,6 +21,9 @@ jest.mock('@/lib/horarios', () => ({
   getStatusLoja: () => ({ aberto: true, proximaAbertura: null }),
 }));
 
+jest.mock('@/lib/public-menu-stock', () => ({ readPublicMenuStockAvailability: jest.fn() }));
+
+import { readPublicMenuStockAvailability } from '@/lib/public-menu-stock';
 import { getPublicMenu } from './public-menu';
 import { pg } from '@/lib/postgres';
 import { getAssinaturaByEmpresaId } from '@/lib/assinaturas';
@@ -75,6 +78,34 @@ describe('getPublicMenu - filtro de disponibilidade', () => {
       if (table === HORARIOS_TABLE) return Promise.resolve([]);
       return Promise.resolve([]);
     });
+  });
+
+  it('marca falta de insumo sem confundir com a disponibilidade manual e libera após reposição', async () => {
+    const stock = jest.mocked(readPublicMenuStockAvailability);
+    mockedRaw.mockResolvedValue([{ id: 99, nome_fantasia: 'Loja teste', controle_estoque: true }]);
+    stock.mockResolvedValueOnce([1, 4]).mockResolvedValueOnce([]);
+    const unavailable = await getPublicMenu('loja-teste');
+    expect(stock).toHaveBeenCalledWith(99, [1, 4]);
+    expect(unavailable).toMatchObject({
+      grouped: [{ products: [{ id: 1, sem_estoque: true }] }, { compositeProducts: [{ id: 4, sem_estoque: true }] }],
+      compositeProducts: [{ id: 4, sem_estoque: true }],
+      upsellProducts: [],
+    });
+    const restocked = await getPublicMenu('loja-teste');
+    expect(restocked).toMatchObject({
+      grouped: [{ products: [{ id: 1, sem_estoque: false }] }, { compositeProducts: [{ id: 4, sem_estoque: false }] }],
+      upsellProducts: [{ id: 1 }, { id: 4 }],
+    });
+    expect(PRODUTOS[0].disponivel).toBe(true);
+    expect(PRODUTOS[1].disponivel).toBe(false);
+  });
+
+  it('não busca reservas se o lojista não ligou o controle de estoque', async () => {
+    const stock = jest.mocked(readPublicMenuStockAvailability);
+    await expect(getPublicMenu('vr-pizza-show')).resolves.toMatchObject({
+      grouped: [{ products: [{ id: 1, sem_estoque: false }] }, expect.anything()],
+    });
+    expect(stock).not.toHaveBeenCalled();
   });
 
   it.each(['start', 'sta', 'parceria', 'pcr'])('exibe a opção de cupom no plano %s', async plano => {

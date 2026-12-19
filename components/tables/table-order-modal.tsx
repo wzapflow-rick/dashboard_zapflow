@@ -7,7 +7,7 @@ import { X, Search, Plus, Minus, ShoppingCart, Check, MessageSquare, ChevronLeft
 import { motion, AnimatePresence } from 'motion/react';
 import { getProducts, getCategories, type Category } from '@/app/actions/products';
 import { getCompositeProducts, type CompositeProduct, type CompositeItem } from '@/app/actions/grupos-slots';
-import { createTableOrder } from '@/app/actions/tables';
+import { submitTableOrder } from '@/app/actions/tables';
 import { toast } from 'sonner';
 import { type MesaComDetalhes, type ComandaComPedidos } from '@/app/actions/tables';
 
@@ -198,7 +198,7 @@ export default function TableOrderModal({
         return baseItem;
       });
 
-      await createTableOrder({
+      const result = await submitTableOrder({
         comanda_id: comanda.id,
         mesa_id: mesa.id,
         numero_mesa: mesa.numero,
@@ -207,6 +207,10 @@ export default function TableOrderModal({
         valor_total: total,
       });
 
+      if (!result.success) {
+        toast.error(result.error);
+        return;
+      }
       toast.success('Pedido enviado para a cozinha!');
       setCart([]);
       setShowCartMobile(false);
