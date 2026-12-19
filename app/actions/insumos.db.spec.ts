@@ -234,7 +234,10 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
             await expect(requirePublicCheckoutStock({ empresa_id: 1, itens: items }))
                 .rejects.toMatchObject({ reason: 'stock_insufficient' });
             await client.query('BEGIN');
-            await applyOrderCompletion(client, { ...order, status: 'finalizado', estoque_reservado: stock } as PedidoRow);
+            await applyOrderCompletion(client, {
+                ...order, status: 'finalizado', estoque_reservado: stock,
+                valor_total: null, criado_em: null, telefone_cliente: null,
+            });
             await client.query("UPDATE pedidos SET status = 'finalizado' WHERE id = 510");
             await client.query('COMMIT');
             expect(Number((await getInsumos()).find(r => r.id === 98)?.quantidade_atual)).toBe(0);
