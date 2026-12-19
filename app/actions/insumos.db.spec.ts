@@ -7,6 +7,7 @@ import { applyOrderCompletion } from '@/lib/order-completion-effects';
 import type { PedidoRow } from '@/lib/types/domain';
 import { adjustInsumo, deleteInsumo, getInsumos, getReceitaDoProduto, getTodasReceitas, saveReceitaDoProduto, upsertInsumo } from './insumos';
 
+jest.unmock('@/lib/validations');
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('@/lib/session-server', () => ({
     getMe: jest.fn(async () => ({ empresaId: 1 })),
@@ -21,12 +22,14 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
     const original = process.env.DATABASE_URL;
     let admin: Client;
     let hasPool = false;
+    let connected = false;
 
     beforeAll(async () => {
         const url = new URL(testUrl!);
         if (!['127.0.0.1', 'localhost'].includes(url.hostname)) throw new Error('Use PostgreSQL descartável local.');
         admin = new Client({ connectionString: url.toString() });
         await admin.connect();
+        connected = true;
         await admin.query(`CREATE SCHEMA ${schema}`);
         url.searchParams.set('options', '-c search_path=' + schema);
         process.env.DATABASE_URL = url.toString();
@@ -50,7 +53,7 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
 
     afterAll(async () => {
         if (hasPool) await getPool().end();
-        if (admin) {
+        if (connected) {
             await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
             await admin.end();
         }
@@ -71,6 +74,9 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
         ]);
         const edit = await upsertInsumo({ ...metadata, id: ingredient.id, nome: 'Farinha editada', quantidade_atual: 10 });
         expect(Number(edit.quantidade_atual)).toBe(13.55);
+        await expect(upsertInsumo({ ...metadata, id: ingredient.id, unidade_medida: 'g' })).rejects.toThrow('unidade mudou');
+        const editWithoutUnit = await upsertInsumo({ ...metadata, id: ingredient.id, unidade_medida: undefined });
+        expect(editWithoutUnit.unidade_medida).toBe('kg');
         await expect(adjustInsumo(ingredient.id, 9, 'ajuste', 10)).rejects.toThrow('estoque mudou');
         const adjusted = await adjustInsumo(ingredient.id, 9, 'ajuste', 13.55);
         expect(Number(adjusted.quantidade_atual)).toBe(9);
