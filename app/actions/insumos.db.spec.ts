@@ -227,12 +227,13 @@ suite('cadastro, receitas e baixas de insumos em PostgreSQL descartável', () =>
         await saveReceitaDoProduto(451, [{ insumo_id: 99, quantidade_necessaria: 2 }]);
 
         const edited = [{ ...before[0], nome: 'QA revisado', observacao: 'sem canudo', subtotal: 10 }];
-        const result = await updateOrderItems(accepted.id, edited, 10, 'trocar a embalagem', before);
+        const { rows: [prior] } = await pg.query<PedidoRow>('SELECT itens FROM pedidos WHERE id = $1', [accepted.id]);
+        const result = await updateOrderItems(accepted.id, edited, 10, 'trocar a embalagem', prior.itens);
         expect(result.order.estoque_reservado).toEqual({ '98': 1 });
         expect(result.order.observacoes).toContain('trocar a embalagem');
 
         await expect(updateOrderItems(accepted.id, [{ ...edited[0], quantidade: 2, subtotal: 20 }], 20,
-            undefined, edited)).rejects.toThrow('sem estoque');
+            undefined, result.order.itens)).rejects.toThrow('sem estoque');
         const { rows: [stored] } = await pg.query<PedidoRow>('SELECT * FROM pedidos WHERE id = $1', [accepted.id]);
         expect(stored.estoque_reservado).toEqual({ '98': 1 });
         expect(Number(stored.valor_total)).toBe(10);
