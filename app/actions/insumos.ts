@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache';
 import { getMe, requireAdmin, requireRole } from '@/lib/session-server';
 import { InsumoSchema } from '@/lib/validations';
 import { pg } from '@/lib/postgres';
+import { releaseAbandonedCheckouts } from '@/lib/abandoned-checkout';
 import { stockFreeForOrder } from '@/lib/order-stock-reservation';
 import { INSUMOS_TABLE } from '@/lib/tables';
 import type { PoolClient } from 'pg';
@@ -81,6 +82,7 @@ export async function getInsumosForManagement(): Promise<Array<Insumo & {
 }>> {
     const { empresaId } = await requireAdmin();
     const rows = await pg.listAll<Insumo>(INSUMOS_TABLE, { where: { empresa_id: empresaId }, sort: '-id' });
+    if (rows.length) await releaseAbandonedCheckouts(Number(empresaId));
     const ids = rows.map(row => Number(row.id)).filter(id => Number.isSafeInteger(id) && id > 0 && id <= 2147483647);
     try {
         const balances = await stockFreeForOrder({ empresa_id: empresaId }, ids);

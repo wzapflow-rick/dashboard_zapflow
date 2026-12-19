@@ -755,6 +755,8 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
     retainedPixAttempt.current = false;
     if (restoredPix && pixStatus?.state === 'approved') clearCart();
     setOrderId(null);
+    setShowCardForm(false);
+    setCardPaymentPending(false);
     setSavedOrderTotal(null);
     setSavedSchedule(null);
     removeCoupon();
@@ -1238,7 +1240,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                             {pixStatus?.state === 'expired' ? 'Este Pix venceu.'
                               : pixStatus?.state === 'cancelled' ? 'Este Pix foi cancelado.'
                               : pixStatus?.state === 'rejected' ? 'Este Pix não foi aprovado.'
-                              : pixStatus?.state === 'order_cancelled' ? 'A loja cancelou este pedido. Não pague o Pix anterior.'
+                              : pixStatus?.state === 'order_cancelled' ? 'Este pedido foi encerrado. Volte ao cardápio e revise o carrinho. Não pague o Pix anterior.'
                               : pixStatus?.state === 'awaiting_expiry' ? 'O código venceu. Aguarde a confirmação do encerramento antes de gerar outro.'
                               : pixStatus?.state === 'not_started' ? 'Nenhum código aparece para este pedido. Você pode pedir o código de novo.'
                               : pixStatus?.state === 'waiting' ? 'Há um Pix pendente para este pedido.'
@@ -1276,6 +1278,7 @@ export default function Cart({ whatsappNumber, empresaNome, empresaId, empresaCi
                           setStep('success');
                           clearCart();
                         }}
+                        onExpired={message => { returnToMenu(); toast.error(message); }}
                         onPendingChange={setCardPaymentPending}
                       />
                     ) : (

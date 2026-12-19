@@ -16,6 +16,7 @@ import { getActivePublicMenuPlan } from '@/lib/public-menu-plan';
 import { HORARIOS_TABLE } from '@/lib/tables';
 import { getStatusLoja, type Horario } from '@/lib/horarios';
 import { isControleEstoqueAtivo } from '@/lib/types/domain';
+import { releaseAbandonedCheckouts } from '@/lib/abandoned-checkout';
 import { readPublicMenuStockAvailability } from '@/lib/public-menu-stock';
 
 // React cache: generateMetadata e a pagina chamam getPublicMenu na mesma
@@ -124,6 +125,7 @@ async function loadPublicMenu(slug: string) {
             p.disponivel !== 'false';
 
         const visibleProducts = todosProdutos.filter(isDisponivel);
+        if (isControleEstoqueAtivo(empresa)) await releaseAbandonedCheckouts(Number(empresaId));
         const outOfStock = new Set(
             isControleEstoqueAtivo(empresa)
                 ? await readPublicMenuStockAvailability(Number(empresaId), visibleProducts.map(product => Number(product.id)))

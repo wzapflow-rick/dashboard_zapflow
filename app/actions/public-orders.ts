@@ -17,6 +17,8 @@ import { findSubmittedOrder, insertSubmittedOrder, orderAttempt } from '@/lib/or
 import { getMe } from '@/lib/session-server';
 import { assertCanMoveOrderWithPix, isPixPaymentApproved } from '@/lib/integrated-pix';
 import { isPixCheckoutKey } from '@/lib/pix-checkout-session';
+import { CARD_NOT_SUBMITTED } from '@/lib/abandoned-checkout-state';
+import { releaseAbandonedCheckouts } from '@/lib/abandoned-checkout';
 import { PIX_NOT_SUBMITTED } from '@/lib/pix-reservation-state';
 import { formatarHorarioPedido } from '@/lib/horarios';
 import { checkPublicOrderHours } from './public-order-hours';
@@ -221,6 +223,10 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
             };
         }
 
+        // A instalação do SQL é separada. Sem ela, versões novas continuam
+        // aceitando pagamentos normalmente, sem criar registros expiráveis incompletos.
+        const expiryAvailable = (isControleEstoqueAtivo(empresa) || pagamentoIntegrado)
+            && await releaseAbandonedCheckouts(Number(data.empresaId));
         const initialHours = await verifyCheckoutHours(data);
         if (!initialHours.success) return initialHours;
 
@@ -342,6 +348,10 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
                 ? 'pagamento_pendente'
                 : (dadosEfetivos.dataAgendamento ? 'agendado' : 'pendente'),
             ...(pixIntegrado ? { status_pagamento: PIX_NOT_SUBMITTED } : {}),
+            ...(pagamentoIntegrado && expiryAvailable ? {
+                status_pagamento: pixIntegrado ? PIX_NOT_SUBMITTED : CARD_NOT_SUBMITTED,
+                pontos_checkout_resgatados: pricing.pointsUsed,
+            } : {}),
             origem: 'cardapio_publico',
             criado_em: new Date().toISOString(),
             endereco_entrega: enderecoCompleto,

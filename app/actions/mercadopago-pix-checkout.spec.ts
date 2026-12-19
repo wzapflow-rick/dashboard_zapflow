@@ -35,6 +35,7 @@ beforeEach(() => {
     (pg.findById as jest.Mock).mockImplementation(async () => ({ ...order }));
     (pg.findOne as jest.Mock).mockResolvedValue({ mp_access_token: 'token-ficticio' });
     (pg.query as jest.Mock).mockImplementation(async (sql: string, args) => {
+        if (sql.includes('zapflash_expire_abandoned_checkout')) return { rows: [] };
         if (sql.includes('UPDATE pedidos SET status_pagamento = $3')) {
             if (order.payment_id !== args[3]) return { rows: [] };
             order.status_pagamento = args[2];
