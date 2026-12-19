@@ -131,7 +131,8 @@ export async function deleteInsumo(id: number | string) {
 export async function getReceitaDoProduto(produtoId: number | string): Promise<ProdutoInsumo[]> {
     const { empresaId } = await requireRole(['admin', 'gerente']);
     const { rows } = await pg.query<ProdutoInsumo>(
-        `SELECT r.id, r.produto_id, r.insumo_id, r.quantidade_necessaria
+        `SELECT r.id, r.produto_id, r.insumo_id,
+                COALESCE(to_jsonb(r)->>'quantidade_necessaria', to_jsonb(r)->>'quantidade_usada')::numeric AS quantidade_necessaria
            FROM produto_insumos r
            JOIN produtos p ON p.id = r.produto_id AND p.empresa_id = $1
            JOIN insumos i ON i.id = r.insumo_id AND i.empresa_id = $1
@@ -144,7 +145,8 @@ export async function getReceitaDoProduto(produtoId: number | string): Promise<P
 export async function getTodasReceitas(): Promise<ProdutoInsumo[]> {
     const { empresaId } = await requireRole(['admin', 'gerente']);
     const { rows } = await pg.query<ProdutoInsumo>(
-        `SELECT r.id, r.produto_id, r.insumo_id, r.quantidade_necessaria
+        `SELECT r.id, r.produto_id, r.insumo_id,
+                COALESCE(to_jsonb(r)->>'quantidade_necessaria', to_jsonb(r)->>'quantidade_usada')::numeric AS quantidade_necessaria
            FROM produto_insumos r
            JOIN produtos p ON p.id = r.produto_id AND p.empresa_id = $1
            JOIN insumos i ON i.id = r.insumo_id AND i.empresa_id = $1
@@ -164,7 +166,7 @@ export async function saveReceitaDoProduto(
     const recipe = insumosList.map(item => {
         const id = positiveId(item.insumo_id);
         const amount = parseQuantity(Number(item.quantidade_necessaria));
-        if (amount <= 0) throw new Error('A quantidade dos insumos deve ser maior que zero.');
+        if (amount < 0.01) throw new Error('A quantidade de cada insumo deve ser de pelo menos 0,01 na unidade cadastrada.');
         return { id, amount };
     });
     if (new Set(recipe.map(row => row.id)).size !== recipe.length) {
@@ -187,11 +189,15 @@ export async function saveReceitaDoProduto(
             const { rows: fields } = await client.query<{ attname: string }>(
                 `SELECT attname FROM pg_attribute
                   WHERE attrelid = 'produto_insumos'::regclass AND attnum > 0 AND NOT attisdropped
-                    AND attname IN ('produtos', 'insumos', 'empresa_id')`,
+                    AND attname IN ('quantidade_necessaria', 'quantidade_usada', 'produtos', 'insumos', 'empresa_id')`,
             );
             const names = new Set(fields.map(row => row.attname));
-            const columns = ['produto_id', 'insumo_id', 'quantidade_necessaria'];
-            const values = ['$1', 'r.id', 'r.amount'];
+            const columns = ['produto_id', 'insumo_id'];
+            const values = ['$1', 'r.id'];
+            for (const field of ['quantidade_necessaria', 'quantidade_usada']) {
+                if (names.has(field)) { columns.push(field); values.push('r.amount'); }
+            }
+            if (columns.length === 2) throw new Error('A quantidade da ficha técnica não está disponível neste banco.');
             if (names.has('produtos')) { columns.push('produtos'); values.push('$1'); }
             if (names.has('insumos')) { columns.push('insumos'); values.push('r.id'); }
             if (names.has('empresa_id')) { columns.push('empresa_id'); values.push('$4'); }
