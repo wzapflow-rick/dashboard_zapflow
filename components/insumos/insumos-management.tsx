@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { AlertCircle, ArrowDownToLine, ChefHat, Package, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import {
-  adjustInsumo, deleteInsumo, getInsumos, getReceitaDoProduto, saveReceitaDoProduto, upsertInsumo,
+  adjustInsumo, deleteInsumo, getInsumosForManagement, getReceitaDoProduto, saveReceitaDoProduto, upsertInsumo,
   type Insumo,
 } from '@/app/actions/insumos';
 import { getProducts } from '@/app/actions/products';
@@ -20,8 +20,10 @@ const formatQty = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 6 });
 const formatCost = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 6 });
 const qty = (value: number | string) => formatQty.format(Number(value));
 const showUnit = (unit: string) => unit === 'L' ? 'L' : (unit || 'un').toLowerCase();
-const status = (item: Insumo) => Number(item.quantidade_atual) <= 0 ? 'Sem estoque' : Number(item.quantidade_atual) <= Number(item.estoque_minimo) ? 'Estoque baixo' : 'Em dia';
-const needsStock = (item: Insumo) => status(item) !== 'Em dia';
+type ManagedInsumo = Insumo & { quantidade_disponivel?: number; quantidade_reservada?: number };
+const available = (item: ManagedInsumo) => item.quantidade_disponivel ?? item.quantidade_atual;
+const status = (item: ManagedInsumo) => Number(available(item)) <= 0 ? 'Sem estoque' : Number(available(item)) <= Number(item.estoque_minimo) ? 'Estoque baixo' : 'Em dia';
+const needsStock = (item: ManagedInsumo) => status(item) !== 'Em dia';
 const normalize = (text: string) => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
 
 function parseDecimal(value: FormDataEntryValue | string | null, optional = false, precision = 2) {
@@ -48,12 +50,12 @@ function Dialog({ title, busy, onClose, children }: { title: string; busy: boole
   </dialog>;
 }
 
-type View = { kind: 'create' } | { kind: 'edit' | 'stock' | 'delete'; item: Insumo } | { kind: 'recipe' };
+type View = { kind: 'create' } | { kind: 'edit' | 'stock' | 'delete'; item: ManagedInsumo } | { kind: 'recipe' };
 type ProductOption = { id: string | number; nome: string };
 type RecipeRow = { id: number; amount: string };
 
 export default function InsumosManagement({ automationEnabled = null }: { automationEnabled?: boolean | null } = {}) {
-  const [items, setItems] = useState<Insumo[]>([]);
+  const [items, setItems] = useState<ManagedInsumo[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [search, setSearch] = useState('');
@@ -68,7 +70,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
   const fetchStock = useCallback(async () => {
     setLoading(true);
     setLoadFailed(false);
-    try { setItems(await getInsumos()); }
+    try { setItems(await getInsumosForManagement()); }
     catch { setLoadFailed(true); }
     finally { setLoading(false); }
   }, []);
@@ -81,10 +83,16 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
     setView(next);
   }
 
-  function saveRow(saved: Insumo) {
+  function saveRow(saved: ManagedInsumo) {
     setItems(previous => previous.some(item => Number(item.id) === Number(saved.id))
       ? previous.map(item => Number(item.id) === Number(saved.id) ? saved : item)
       : [saved, ...previous]);
+  }
+
+  async function reloadLedger() {
+    if (automationEnabled !== true) return;
+    try { setItems(await getInsumosForManagement()); }
+    catch { /* Preserve the completed action, without guessing reserved stock. */ }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -107,6 +115,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
         }
         const saved = await adjustInsumo(Number(view.item.id), value, mode, Number(view.item.quantidade_atual));
         saveRow(saved);
+        await reloadLedger();
         toast.success(mode === 'entrada' ? 'Entrada registrada.' : 'Saldo corrigido.');
       } else {
         const nome = String(data.get('nome') ?? '').trim();
@@ -123,6 +132,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
           estoque_minimo: minimum, custo_por_unidade: cost,
         });
         saveRow(saved);
+        await reloadLedger();
         toast.success(view.kind === 'create' ? 'Insumo cadastrado.' : 'Insumo atualizado.');
       }
       setView(null);
@@ -130,7 +140,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
       if (view.kind === 'stock' && mode === 'ajuste') {
         setError('Não foi possível corrigir. O saldo pode ter mudado. Confira o saldo atualizado antes de tentar de novo.');
         try {
-          const updated = (await getInsumos()).find(item => Number(item.id) === Number(view.item.id));
+          const updated = (await getInsumosForManagement()).find(item => Number(item.id) === Number(view.item.id));
           if (updated) {
             saveRow(updated);
             setView({ kind: 'stock', item: updated });
@@ -165,7 +175,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
       <div>
         <p className="text-sm font-semibold">{automationEnabled === true ? 'Baixa automática ligada' : automationEnabled === false ? 'Baixa automática desligada' : 'Baixa automática'}</p>
         <p className={muted}>{automationEnabled === true
-          ? 'Pedidos usam o saldo das receitas. Se faltar um insumo, o pedido pode ser bloqueado.'
+          ? 'Pedidos usam o saldo disponível. O saldo reservado já está comprometido com outros pedidos.'
           : automationEnabled === false
             ? 'Você pode preparar o estoque e as receitas sem afetar os pedidos. Ligue só depois de conferir os saldos.'
             : 'Confira nas configurações se os pedidos atualizam o estoque.'}</p>
@@ -205,7 +215,17 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
                   <h2 className="break-words font-semibold">{entry.nome}</h2>
                   <span className={'rounded-full px-2 py-0.5 text-xs font-semibold ' + (state === 'Sem estoque' ? 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200' : state === 'Estoque baixo' ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200' : 'bg-emerald-100 text-emerald-900 dark:bg-emerald-950 dark:text-emerald-200')}>{state}</span>
                 </div>
-                <p className={muted + ' mt-1'}><span className="font-semibold text-slate-950 dark:text-white">{qty(entry.quantidade_atual)} {showUnit(entry.unidade_medida)}</span> em estoque{Number(entry.estoque_minimo) > 0 && <> · Mínimo: {qty(entry.estoque_minimo)} {showUnit(entry.unidade_medida)}</>}{Number(entry.custo_por_unidade) > 0 && <> · {formatCost.format(Number(entry.custo_por_unidade))}/{showUnit(entry.unidade_medida)}</>}</p>
+                {entry.quantidade_disponivel !== undefined && entry.quantidade_reservada !== undefined
+                  ? <div className={muted + ' mt-1 flex flex-wrap gap-x-3 gap-y-1'}>
+                      <span className="font-semibold text-slate-950 dark:text-white">Disponível: {qty(entry.quantidade_disponivel)} {showUnit(entry.unidade_medida)}</span>
+                      <span>Físico: {qty(entry.quantidade_atual)} {showUnit(entry.unidade_medida)}</span>
+                      <span>Reservado: {qty(entry.quantidade_reservada)} {showUnit(entry.unidade_medida)}</span>
+                    </div>
+                  : <p className={muted + ' mt-1'}><span className="font-semibold text-slate-950 dark:text-white">{qty(entry.quantidade_atual)} {showUnit(entry.unidade_medida)}</span> {automationEnabled === true ? 'de saldo físico' : 'em estoque'}</p>}
+                {(Number(entry.estoque_minimo) > 0 || Number(entry.custo_por_unidade) > 0) && <p className={muted + ' mt-0.5 flex flex-wrap gap-x-3'}>
+                  {Number(entry.estoque_minimo) > 0 && <span>Mínimo: {qty(entry.estoque_minimo)} {showUnit(entry.unidade_medida)}</span>}
+                  {Number(entry.custo_por_unidade) > 0 && <span>{formatCost.format(Number(entry.custo_por_unidade))}/{showUnit(entry.unidade_medida)}</span>}
+                </p>}
               </div>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 sm:flex sm:shrink-0">
                 <button type="button" aria-label={'Atualizar estoque de ' + entry.nome} className={secondary} onClick={() => open({ kind: 'stock', item: entry })}><ArrowDownToLine className="size-4" /> Atualizar estoque</button>
@@ -226,7 +246,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
     {view && view.kind !== 'recipe' && <Dialog key={view.kind} title={title} busy={busy} onClose={() => setView(null)}>
       <form className="space-y-4" onSubmit={submit}>
         {view.kind === 'stock' && item ? <>
-          <p className={muted}><strong className="text-slate-950 dark:text-white">{item.nome}</strong> · Saldo atual: {qty(item.quantidade_atual)} {unit}</p>
+          <p className={muted}><strong className="text-slate-950 dark:text-white">{item.nome}</strong> · Saldo físico: {qty(item.quantidade_atual)} {unit}</p>
           <fieldset>
             <legend className="mb-2 text-sm font-semibold">O que você quer fazer?</legend>
             <div className="grid grid-cols-2 gap-2">
@@ -237,7 +257,7 @@ export default function InsumosManagement({ automationEnabled = null }: { automa
           <label className="block text-sm font-semibold">{mode === 'entrada' ? 'Quanto chegou' : 'Quanto você contou'} ({unit})
             <input required inputMode="decimal" placeholder={mode === 'entrada' ? 'Ex.: 2,5' : 'Ex.: 10'} value={amount} onChange={e => setAmount(e.target.value)} className={input} />
           </label>
-          <p className={muted}>{Number.isFinite(numberValue) ? 'Saldo previsto: ' + qty((mode === 'entrada' ? Number(item.quantidade_atual) : 0) + numberValue) + ' ' + unit :
+          <p className={muted}>{Number.isFinite(numberValue) ? 'Saldo físico previsto: ' + qty((mode === 'entrada' ? Number(item.quantidade_atual) : 0) + numberValue) + ' ' + unit :
             mode === 'entrada' ? 'A quantidade será somada ao estoque atual.' : 'Use quando a contagem física for diferente do painel.'} Até duas casas decimais.</p>
         </> : view.kind === 'delete' && item ? <p>Excluir <strong>{item.nome}</strong>? Esta ação não pode ser desfeita.</p> : <>
           <label className="block text-sm font-semibold">Nome do insumo<input name="nome" required minLength={2} maxLength={150} placeholder="Ex.: Muçarela" defaultValue={item?.nome} className={input} /></label>

@@ -1,9 +1,9 @@
 import { render, screen, within, fireEvent, waitFor } from '@testing-library/react';
 import InsumosManagement from './insumos-management';
-import { adjustInsumo, getInsumos, getReceitaDoProduto, saveReceitaDoProduto, upsertInsumo } from '@/app/actions/insumos';
+import { adjustInsumo, getInsumosForManagement, getReceitaDoProduto, saveReceitaDoProduto, upsertInsumo } from '@/app/actions/insumos';
 
 jest.mock('@/app/actions/insumos', () => ({
-  getInsumos: jest.fn(), adjustInsumo: jest.fn(), deleteInsumo: jest.fn(), upsertInsumo: jest.fn(),
+  getInsumosForManagement: jest.fn(), adjustInsumo: jest.fn(), deleteInsumo: jest.fn(), upsertInsumo: jest.fn(),
   getReceitaDoProduto: jest.fn(), saveReceitaDoProduto: jest.fn(),
 }));
 jest.mock('@/app/actions/products', () => ({ getProducts: jest.fn(async () => [{ id: 45, nome: 'Combo' }]) }));
@@ -18,7 +18,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   jest.clearAllMocks();
-  jest.mocked(getInsumos).mockResolvedValue([bread, cheese]);
+  jest.mocked(getInsumosForManagement).mockResolvedValue([bread, cheese]);
 });
 async function openStock() {
   render(<InsumosManagement />);
@@ -53,7 +53,7 @@ test('soma entrada e usa saldo retornado pelo servidor', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Atualizar estoque de Pão' }));
   const dialog = within(screen.getByRole('dialog'));
   fireEvent.change(dialog.getByLabelText(/quanto chegou/i), { target: { value: '5' } });
-  expect(dialog.getByText('Saldo previsto: 7 un')).toBeInTheDocument();
+  expect(dialog.getByText('Saldo físico previsto: 7 un')).toBeInTheDocument();
   fireEvent.click(dialog.getByRole('button', { name: 'Confirmar atualização' }));
   expect(await screen.findByText('8 un')).toBeInTheDocument();
   expect(adjustInsumo).toHaveBeenCalledWith(4, 5, 'entrada', 2);
@@ -62,14 +62,14 @@ test('soma entrada e usa saldo retornado pelo servidor', async () => {
 test('mantém correção aberta com saldo atualizado em caso de conflito', async () => {
   await openStock();
   jest.mocked(adjustInsumo).mockRejectedValue(new Error('saldo alterado'));
-  jest.mocked(getInsumos).mockResolvedValue([{ ...bread, quantidade_atual: 1 }, cheese]);
+  jest.mocked(getInsumosForManagement).mockResolvedValue([{ ...bread, quantidade_atual: 1 }, cheese]);
   fireEvent.click(screen.getByRole('button', { name: 'Atualizar estoque de Pão' }));
   const dialog = within(screen.getByRole('dialog'));
   fireEvent.click(dialog.getByRole('radio', { name: 'Corrigir saldo' }));
   fireEvent.change(dialog.getByLabelText(/quanto você contou/i), { target: { value: '0' } });
   fireEvent.click(dialog.getByRole('button', { name: 'Confirmar atualização' }));
   expect(await dialog.findByRole('alert')).toHaveTextContent('O saldo pode ter mudado');
-  await waitFor(() => expect(dialog.getByText(/Saldo atual: 1 un/)).toBeInTheDocument());
+  await waitFor(() => expect(dialog.getByText(/Saldo físico: 1 un/)).toBeInTheDocument());
   expect(adjustInsumo).toHaveBeenCalledWith(4, 0, 'ajuste', 2);
 });
 
@@ -98,4 +98,14 @@ test('não arredonda silenciosamente uma entrada com mais de duas casas', async 
   fireEvent.click(dialog.getByRole('button', { name: 'Confirmar atualização' }));
   expect(dialog.getByRole('alert')).toHaveTextContent('até duas casas decimais');
   expect(adjustInsumo).not.toHaveBeenCalled();
+});
+
+
+test('distingue o saldo físico dos insumos reservados para outros pedidos', async () => {
+  jest.mocked(getInsumosForManagement).mockResolvedValueOnce([{ ...bread, quantidade_disponivel: 0, quantidade_reservada: 2 }, cheese]);
+  render(<InsumosManagement automationEnabled />);
+  expect(await screen.findByText('Disponível: 0 un')).toBeInTheDocument();
+  expect(screen.getByText('Físico: 2 un')).toBeInTheDocument();
+  expect(screen.getByText('Reservado: 2 un')).toBeInTheDocument();
+  expect(screen.getByText('Sem estoque')).toBeInTheDocument();
 });
