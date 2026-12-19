@@ -38,6 +38,14 @@ function parseQuantity(amount: number): number {
     return amount;
 }
 
+function parseStockQuantity(amount: number): number {
+    const value = parseQuantity(amount);
+    if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) {
+        throw new Error('Use até duas casas decimais. Para quantidades menores, use gramas ou mililitros.');
+    }
+    return value;
+}
+
 function stockChanged() {
     revalidatePath('/dashboard/insumos');
     revalidatePath('/dashboard/menu');
@@ -67,6 +75,30 @@ export async function getInsumos(): Promise<Insumo[]> {
     });
 }
 
+export async function getInsumosForManagement(): Promise<Array<Insumo & {
+    quantidade_disponivel?: number;
+    quantidade_reservada?: number;
+}>> {
+    const { empresaId } = await requireAdmin();
+    const rows = await pg.listAll<Insumo>(INSUMOS_TABLE, { where: { empresa_id: empresaId }, sort: '-id' });
+    const ids = rows.map(row => Number(row.id)).filter(id => Number.isSafeInteger(id) && id > 0 && id <= 2147483647);
+    try {
+        const balances = await stockFreeForOrder({ empresa_id: empresaId }, ids);
+        return rows.map(row => {
+            const b = balances.get(Number(row.id));
+            if (!b || !Number.isFinite(b.physical) || !Number.isFinite(b.reservedByOthers)) return row;
+            return {
+                ...row, quantidade_atual: b.physical, quantidade_reservada: b.reservedByOthers,
+                quantidade_disponivel: Math.max(0, Math.round((b.physical - b.reservedByOthers) * 1e6) / 1e6),
+            };
+        });
+    } catch {
+        // O saldo cadastrado ainda é útil; não mostre saldo disponível inventado.
+        console.error('[INSUMOS] Não foi possível detalhar as reservas de estoque');
+        return rows;
+    }
+}
+
 export async function upsertInsumo(insumoData: unknown): Promise<Insumo> {
     const { empresaId } = await requireAdmin();
     const existingId = insumoData && typeof insumoData === 'object' && 'id' in insumoData
@@ -83,6 +115,7 @@ export async function upsertInsumo(insumoData: unknown): Promise<Insumo> {
     if (!validated.success) throw new Error(validated.error.issues.map(issue => issue.message).join(', '));
 
     const { nome, unidade_medida, estoque_minimo, custo_por_unidade, quantidade_atual } = validated.data;
+    if (!updating) parseStockQuantity(quantidade_atual);
     const unit = updating && requestedUnit == null ? null : unidade_medida.trim();
     const values = [empresaId, nome.trim(), unit, estoque_minimo, custo_por_unidade];
     if (!values[1] || unit === '') throw new Error('Informe o nome e a unidade do insumo.');
@@ -173,7 +206,7 @@ export async function saveReceitaDoProduto(
     if (!Array.isArray(insumosList) || insumosList.length > 1000) throw new Error('Ficha técnica inválida.');
     const recipe = insumosList.map(item => {
         const id = positiveId(item.insumo_id);
-        const amount = parseQuantity(Number(item.quantidade_necessaria));
+        const amount = parseStockQuantity(Number(item.quantidade_necessaria));
         if (amount < 0.01) throw new Error('A quantidade de cada insumo deve ser de pelo menos 0,01 na unidade cadastrada.');
         return { id, amount };
     });
@@ -236,7 +269,7 @@ async function applyAdjustment(
 ): Promise<Insumo> {
     const { empresaId } = await requireAdmin();
     const numericId = positiveId(id);
-    const numericQty = parseQuantity(amount);
+    const numericQty = parseStockQuantity(amount);
     if (mode === 'entrada' && numericQty <= 0) throw new Error('Informe uma entrada maior que zero.');
     if (mode === 'ajuste' && numericQty < 0) throw new Error('O saldo não pode ser negativo.');
     if (expectedCurrent !== undefined) parseQuantity(expectedCurrent);

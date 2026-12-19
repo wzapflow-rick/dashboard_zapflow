@@ -362,7 +362,11 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
         const { order, created } = await insertSubmittedOrder(orderPayload, attempt,
             verifyStock || pricing.pointsUsed > 0 || pricing.couponId != null ? async (client, saved) => {
                 if (verifyStock) {
-                    await reservePublicOrderStock({ id: saved.id, empresa_id: dadosEfetivos.empresaId, itens: itensFormatados }, client);
+                    await reservePublicOrderStock({
+                        id: saved.id, empresa_id: dadosEfetivos.empresaId, itens: itensFormatados,
+                        // O pedido segue a decisão de controle tomada neste checkout.
+                        estoque_reservado: {},
+                    }, client);
                 }
                 if (pricing.couponId != null) {
                     // Só o vencedor da inserção idempotente reserva/consome o uso.

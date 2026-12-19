@@ -265,7 +265,8 @@ export async function updateComanda(
     }
     if (data.status && data.status !== COMANDA_STATUS.ABERTA) updates.closed_at = new Date().toISOString();
     if (data.status === COMANDA_STATUS.PAGA) {
-      await pagarComanda(client, id, user.empresaId);
+      const pedidos = await lockPedidosDoFechamento(client, [id], user.empresaId);
+      await pagarComanda(client, id, user.empresaId, pedidos.get(id) ?? []);
     }
     const fields = Object.keys(updates);
     if (!fields.length) return comanda;
@@ -301,14 +302,44 @@ async function lockMesa(client: PoolClient, mesaId: number, empresaId: string | 
   return mesa;
 }
 
-async function pagarComanda(client: PoolClient, comandaId: number, empresaId: string | number) {
-  const comanda = await syncComandaTotal(client, comandaId, empresaId);
+async function lockPedidosDoFechamento(
+  client: PoolClient, comandaIds: number[], empresaId: string | number,
+) {
+  const porComanda = new Map<number, PedidoRow[]>();
+  if (!comandaIds.length) return porComanda;
+
+  // As comandas a fechar já estão travadas. Trave todos os pedidos em
+  // ordem global de ID antes de travar qualquer insumo.
   const { rows: pedidos } = await client.query<PedidoRow>(
     `SELECT * FROM pedidos
-      WHERE comanda_id = $1 AND empresa_id = $2 AND tipo_entrega = 'mesa'
+      WHERE comanda_id = ANY($1::int[]) AND empresa_id = $2 AND tipo_entrega = 'mesa'
         AND status NOT IN ($3, $4) ORDER BY id FOR UPDATE`,
-    [comandaId, empresaId, ORDER_STATUS.FINALIZADO, ORDER_STATUS.CANCELADO],
+    [comandaIds, empresaId, ORDER_STATUS.FINALIZADO, ORDER_STATUS.CANCELADO],
   );
+  const insumos = new Set<number>();
+  for (const pedido of pedidos) {
+    const comandaId = Number(pedido.comanda_id);
+    const grupo = porComanda.get(comandaId) ?? [];
+    grupo.push(pedido);
+    porComanda.set(comandaId, grupo);
+    for (const id of Object.keys(pedido.estoque_reservado ?? {})) insumos.add(Number(id));
+  }
+
+  // Ordenar só os insumos de um pedido permite duas mesas travarem
+  // ingredientes em ordens inversas ao baixar pedidos sucessivos.
+  if (insumos.size) {
+    await client.query(
+      'SELECT id FROM insumos WHERE empresa_id = $1 AND id = ANY($2::int[]) ORDER BY id FOR UPDATE',
+      [empresaId, [...insumos]],
+    );
+  }
+  return porComanda;
+}
+
+async function pagarComanda(
+  client: PoolClient, comandaId: number, empresaId: string | number, pedidos: PedidoRow[],
+) {
+  const comanda = await syncComandaTotal(client, comandaId, empresaId);
   for (const pedido of pedidos) {
     // Pedidos novos já reservaram a própria ficha. A baixa e a finalização
     // pertencem à mesma transação. Pedidos antigos sem reserva não ganham
@@ -470,9 +501,9 @@ export async function createTableOrder(data: TableOrderInput): Promise<any> {
     );
 
     let pedido;
-    // Um pedido antigo aceito sem reserva continua intocado. Quando o
-    // controle está ligado, novas linhas entram em outro pedido da comanda.
-    if (existente && (!usaEstoque || existente.estoque_reservado != null)) {
+    // Não misture linhas acompanhadas e sem reserva no mesmo pedido,
+    // inclusive quando a loja desativa o controle com a comanda aberta.
+    if (existente && usaEstoque === (existente.estoque_reservado != null)) {
       const itensExistentes = typeof existente.itens === 'string' ? JSON.parse(existente.itens) : existente.itens;
       if (!Array.isArray(itensExistentes)) throw new Error('Não foi possível ler os itens do pedido');
       const reserva = usaEstoque ? await extendOrderStockReservation(existente, novosItens, client) : null;
@@ -496,7 +527,9 @@ export async function createTableOrder(data: TableOrderInput): Promise<any> {
       pedido = inserted.rows[0];
       if (usaEstoque) {
         pedido.estoque_reservado = await reservePublicOrderStock({
-          id: pedido.id, empresa_id: user.empresaId, itens: novosItens,
+          // A configuração já foi lida nesta operação; não reavalie o modo
+          // no meio de uma gravação que começou com o estoque ativo.
+          id: pedido.id, empresa_id: user.empresaId, itens: novosItens, estoque_reservado: {},
         }, client);
       }
     }
@@ -562,9 +595,10 @@ export async function fecharMesa(mesaId: number): Promise<{ total: number; coman
       [mesaId, user.empresaId, COMANDA_STATUS.ABERTA],
     );
 
+    const pedidos = await lockPedidosDoFechamento(client, comandas.map((comanda) => comanda.id), user.empresaId);
     let total = centavos(mesa.taxa_entrega);
     for (const comanda of comandas) {
-      const atualizada = await pagarComanda(client, comanda.id, user.empresaId);
+      const atualizada = await pagarComanda(client, comanda.id, user.empresaId, pedidos.get(comanda.id) ?? []);
       total += centavos(atualizada.total);
       await client.query(
         'UPDATE comandas SET status = $1, closed_at = NOW() WHERE id = $2 AND store_id = $3',

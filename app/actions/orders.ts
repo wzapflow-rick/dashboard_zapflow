@@ -25,6 +25,7 @@ import {
 import { RATE_LIMIT } from '@/lib/constants';
 import { getErrorMessage } from '@/lib/errors';
 import { priceEditedOrder } from '@/lib/order-edit-pricing';
+import { hasSameStockInputs } from '@/lib/order-edit-stock';
 import {
     assertCanCancelOrderWithPix, assertCanMoveOrderWithPix, getExpeditionPixStatus,
     isIntegratedPix, isWaitingForPixConfirmation, PixCancellationBlocked, type ExpeditionPixStatus,
@@ -515,9 +516,11 @@ export async function updateOrderItems(
                 throw new Error('O valor previsto mudou. Recarregue o pedido antes de salvar.');
             }
 
-            const reserva = orderData.estoque_reservado != null
-                ? await reservePublicOrderStock({ ...orderData, itens: newItems }, client)
-                : null;
+            const reserva = orderData.estoque_reservado == null
+                ? null
+                : hasSameStockInputs(orderData.itens, newItems)
+                    ? orderData.estoque_reservado
+                    : await reservePublicOrderStock({ ...orderData, itens: newItems }, client);
 
             const nota = observacao
                 ? [orderData.observacoes, `✏️ EDITADO (${new Date().toLocaleString('pt-BR')}): ${observacao}`].filter(Boolean).join('\n')

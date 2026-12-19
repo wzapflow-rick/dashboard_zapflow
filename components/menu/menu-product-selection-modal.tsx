@@ -299,7 +299,7 @@ export default function MenuProductSelectionModal({
         };
 
         if (editingItemId) {
-            updateItem(editingItemId, itemData);
+            updateItem(editingItemId, { ...itemData, quantidade: Number(product._editingData?.quantidade) || 1 });
             toast.success('Item atualizado!');
         } else {
             addItem(itemData);
@@ -314,7 +314,7 @@ export default function MenuProductSelectionModal({
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                className="fixed inset-0 z-[60] flex items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-sm"
+                className={`fixed inset-0 ${editingItemId ? 'z-[110]' : 'z-[60]'} flex items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-sm`}
                 onClick={onClose}
             >
                 <motion.div

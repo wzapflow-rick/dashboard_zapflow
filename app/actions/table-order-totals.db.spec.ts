@@ -1611,6 +1611,44 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await createPublicOrder(input)).toMatchObject({ success: true, recuperado: true });
   });
 
+  test('checkout mantém a reserva quando o controle é desligado durante a gravação', async () => {
+    await prepararCardapio();
+    await pg.query(`
+      CREATE OR REPLACE FUNCTION qa_pause_stock_checkout() RETURNS trigger AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(210840); RETURN NEW; END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER qa_pause_stock_checkout BEFORE INSERT ON pedidos
+      FOR EACH ROW EXECUTE FUNCTION qa_pause_stock_checkout();
+    `);
+    const blocker = await pg.getClient();
+    let submission: ReturnType<typeof createPublicOrder> | undefined;
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_advisory_xact_lock(210840)');
+      submission = createPublicOrder({ ...pedidoComEstoque(), chaveReenvio: randomUUID() });
+      submission.catch(() => undefined);
+      let waiting = false;
+      for (let tries = 0; !waiting && tries < 75; tries++) {
+        const { rows: [row] } = await pg.query<{ waiting: boolean }>(
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event = 'advisory' AND query ILIKE '%INSERT INTO pedidos%') AS waiting",
+        );
+        waiting = row.waiting;
+        if (!waiting) await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(waiting).toBe(true);
+      await blocker.query('UPDATE empresas SET controle_estoque = FALSE WHERE id = 1');
+      await blocker.query('COMMIT');
+      const saved = await submission;
+      if (!saved.success) throw new Error('O checkout de teste não foi aceito');
+      expect(await pg.findById('pedidos', saved.orderId)).toMatchObject({ estoque_reservado: { '101': 3.5 } });
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+      await submission?.catch(() => undefined);
+      await pg.query('DROP TRIGGER qa_pause_stock_checkout ON pedidos');
+    }
+  });
+
   test('loja sem controle de estoque mantém checkout mesmo com insumos zerados', async () => {
     await prepararCardapio();
     await pg.query('UPDATE empresas SET controle_estoque = FALSE WHERE id = 1; UPDATE insumos SET quantidade_atual = 0 WHERE id = 101');

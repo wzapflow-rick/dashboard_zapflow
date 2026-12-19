@@ -551,3 +551,28 @@ test('o cartão usa a mesma chave do pedido para o formulário e para confirmar 
     expect(getCheckoutCardOrderState).toHaveBeenCalledWith(88, checkoutKey);
     expect(screen.getByText('Pedido Recebido!')).toBeInTheDocument();
 });
+
+
+test('falta de estoque volta ao carrinho com aviso persistente sem cobrar nem apagar os itens', async () => {
+    jest.clearAllMocks();
+    (createPublicOrder as jest.Mock).mockResolvedValue({ success: false, reason: 'stock_insufficient', message: 'A loja está sem estoque para parte deste pedido.' });
+    const refresh = jest.fn();
+    window.addEventListener('refresh-menu-stock', refresh);
+    try {
+        await act(async () => { render(<Cart empresaId={1} empresaNome="Loja QA" whatsappNumber="" aceitaDelivery={false} />); });
+        await click(/Ver meu pedido/);
+        await click('CONTINUAR');
+        fireEvent.change(screen.getByPlaceholderText('Seu nome'), { target: { value: 'Cliente QA' } });
+        fireEvent.change(screen.getByPlaceholderText('WhatsApp (com DDD)'), { target: { value: '11900000000' } });
+        await click('IR PARA PAGAMENTO');
+        await click(/CONFIRMAR R\$ 25,00/);
+        expect(screen.getByRole('alert')).toHaveTextContent('sem estoque');
+        expect(screen.getByRole('button', { name: 'Remover Item QA' })).toBeInTheDocument();
+        expect(screen.getByText('Item QA')).toBeInTheDocument();
+        expect(createPayment).not.toHaveBeenCalled();
+        expect(mockCart.clearCart).not.toHaveBeenCalled();
+        expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+        window.removeEventListener('refresh-menu-stock', refresh);
+    }
+});
