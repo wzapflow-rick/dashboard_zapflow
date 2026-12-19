@@ -6,8 +6,8 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Image as ImageIcon, Plus, Check, PackageOpen, Trash2, Ruler, Sparkles } from 'lucide-react';
 import Image from 'next/image';
+import Link from 'next/link';
 import { type Category } from '@/app/actions/products';
-import { type Insumo } from '@/app/actions/insumos';
 import { CurrencyInput } from '@/components/ui/currency-input';
 import { MobileDrawer } from '@/components/ui/mobile-drawer';
 import { toast } from 'sonner';
@@ -21,17 +21,13 @@ interface SizeOption {
     preco: number;
 }
 
-const EMPTY_PRODUCT_INSUMOS: { insumo_id: number; quantidade_necessaria: number }[] = [];
-
 interface ProductFormModalProps {
     isOpen: boolean;
     onClose: () => void;
     editingProduct: any;
     categories: Category[];
-    insumosList: Insumo[];
-    productInsumos?: { insumo_id: number; quantidade_necessaria: number }[];
     allProducts?: any[];
-    onSubmit: (formData: FormData, isCreatingCategory: boolean, selectedInsumos: { insumo_id: string, quantidade_necessaria: number }[]) => Promise<void>;
+    onSubmit: (formData: FormData, isCreatingCategory: boolean) => Promise<void>;
 }
 
 export default function ProductFormModal({
@@ -39,23 +35,16 @@ export default function ProductFormModal({
     onClose,
     editingProduct,
     categories,
-    insumosList,
-    productInsumos = EMPTY_PRODUCT_INSUMOS,
     allProducts = [],
     onSubmit
 }: ProductFormModalProps) {
     const [isCreatingCategory, setIsCreatingCategory] = useState(false);
-    const [user, setUser] = useState<any>(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [imagePreview, setImagePreview] = useState<string | null>(null);
 
     // Sizes State
     const [hasSizes, setHasSizes] = useState(false);
     const [sizes, setSizes] = useState<SizeOption[]>([]);
-
-    // Insumos State
-    const [usaInsumos, setUsaInsumos] = useState(false);
-    const [selectedInsumos, setSelectedInsumos] = useState<{ insumo_id: number, quantidade_necessaria: number }[]>([]);
 
     // Recommendations State
     const [selectedRecommendations, setSelectedRecommendations] = useState<number[]>([]);
@@ -80,12 +69,6 @@ export default function ProductFormModal({
             gruposMarcados.includes(id) ? gruposMarcados.filter((g) => g !== id) : [...gruposMarcados, id]
         );
     };
-
-    useEffect(() => {
-        import('@/app/actions/auth').then(({ getMe }) => {
-            getMe().then(setUser);
-        });
-    }, []);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -199,14 +182,6 @@ export default function ProductFormModal({
             setHasSizes(false);
         }
 
-        if (productInsumos && productInsumos.length > 0) {
-            setUsaInsumos(true);
-            setSelectedInsumos(productInsumos);
-        } else {
-            setUsaInsumos(false);
-            setSelectedInsumos([]);
-        }
-
         // Load recommendations
         if (editingProduct?.recomendacoes) {
             try {
@@ -230,7 +205,7 @@ export default function ProductFormModal({
         return () => {
             toast.dismiss();
         };
-    }, [isOpen, editingProduct, productInsumos]);
+    }, [isOpen, editingProduct]);
 
     if (!isOpen) return null;
 
@@ -290,11 +265,7 @@ export default function ProductFormModal({
         }
 
         try {
-            await onSubmit(
-                formData,
-                isCreatingCategory,
-                usaInsumos ? selectedInsumos.map(i => ({ ...i, insumo_id: String(i.insumo_id) })) : []
-            );
+            await onSubmit(formData, isCreatingCategory);
         } finally {
             setIsSubmitting(false);
         }
@@ -312,22 +283,6 @@ export default function ProductFormModal({
 
     const removeSize = (index: number) => {
         setSizes(sizes.filter((_, i) => i !== index));
-    };
-
-    const addInsumo = (insumoId: number) => {
-        if (!insumoId) return;
-        if (selectedInsumos.find(i => i.insumo_id === insumoId)) return;
-        setSelectedInsumos([...selectedInsumos, { insumo_id: insumoId, quantidade_necessaria: 0 }]);
-    };
-
-    const updateInsumoQty = (insumoId: number, qty: number) => {
-        setSelectedInsumos(selectedInsumos.map(i =>
-            i.insumo_id === insumoId ? { ...i, quantidade_necessaria: qty } : i
-        ));
-    };
-
-    const removeInsumo = (insumoId: number) => {
-        setSelectedInsumos(selectedInsumos.filter(i => i.insumo_id !== insumoId));
     };
 
     return (
@@ -691,92 +646,10 @@ export default function ProductFormModal({
                             )}
                         </fieldset>
 
-                        {/* Insumos Section */}
-                        {user?.controle_estoque && (
-                            <div className="pt-4 border-t border-slate-100 dark:border-zinc-800/60">
-                                <label className="flex items-center gap-3 cursor-pointer group mb-4">
-                                    <div className={`relative w-10 h-6 rounded-full transition-colors ${usaInsumos ? 'bg-primary' : 'bg-slate-200 dark:bg-zinc-700'}`}>
-                                        <div className={`absolute left-1 top-1 w-4 h-4 rounded-full bg-white transition-transform ${usaInsumos ? 'translate-x-4' : 'translate-x-0'}`} />
-                                        <input
-                                            type="checkbox"
-                                            className="hidden"
-                                            checked={usaInsumos}
-                                            onChange={(e) => setUsaInsumos(e.target.checked)}
-                                        />
-                                    </div>
-                                    <div>
-                                        <div className="text-sm font-bold text-slate-900 dark:text-white group-hover:text-primary transition-colors">Usa Insumos / Ficha Técnica?</div>
-                                        <div className="text-[10px] sm:text-xs text-slate-500 dark:text-slate-400">Faz a baixa automática de estoque a cada pedido finalizado.</div>
-                                    </div>
-                                </label>
-
-                                <AnimatePresence>
-                                    {usaInsumos && (
-                                        <motion.div
-                                            initial={{ height: 0, opacity: 0 }}
-                                            animate={{ height: 'auto', opacity: 1 }}
-                                            exit={{ height: 0, opacity: 0 }}
-                                            className="overflow-hidden"
-                                        >
-                                            <div className="bg-slate-50 dark:bg-zinc-800 rounded-xl p-4 border border-slate-100 dark:border-zinc-700 space-y-4">
-                                                <div className="flex gap-2">
-                                                    <select
-                                                        id="insumoSelector"
-                                                        className="flex-1 px-3 py-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 rounded-lg text-sm outline-none focus:ring-2 focus:ring-primary/20 text-slate-700 dark:text-slate-300"
-                                                        defaultValue=""
-                                                    >
-                                                        <option value="" disabled>Selecione um insumo...</option>
-                                                        {insumosList.filter(i => !selectedInsumos.find(s => s.insumo_id === i.id)).map(insumo => (
-                                                            <option key={insumo.id} value={insumo.id}>{insumo.nome} ({insumo.unidade_medida})</option>
-                                                        ))}
-                                                    </select>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            const select = document.getElementById('insumoSelector') as HTMLSelectElement;
-                                                            if (select.value) addInsumo(Number(select.value));
-                                                        }}
-                                                        className="px-4 py-2 bg-primary text-white rounded-lg text-sm font-bold hover:bg-primary/90 transition-colors"
-                                                    >
-                                                        Adicionar
-                                                    </button>
-                                                </div>
-
-                                                <div className="space-y-2">
-                                                    {selectedInsumos.map((item, idx) => {
-                                                        const insumo = insumosList.find(i => i.id === item.insumo_id);
-                                                        return (
-                                                            <div key={idx} className="flex items-center gap-3 bg-white dark:bg-zinc-900 p-2 rounded-lg border border-slate-100 dark:border-zinc-700">
-                                                                <div className="flex-1 min-w-0">
-                                                                    <div className="text-xs font-bold text-slate-700 dark:text-slate-300 truncate">{insumo?.nome}</div>
-                                                                    <div className="text-[10px] text-slate-500">Unidade: {insumo?.unidade_medida}</div>
-                                                                </div>
-                                                                <div className="flex items-center gap-2">
-                                                                    <input
-                                                                        type="number"
-                                                                        step="0.001"
-                                                                        value={item.quantidade_necessaria}
-                                                                        onChange={(e) => updateInsumoQty(item.insumo_id, Number(e.target.value))}
-                                                                        className="w-20 px-2 py-1 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded text-xs outline-none focus:ring-2 focus:ring-primary/20 dark:text-white"
-                                                                        placeholder="Qtd"
-                                                                    />
-                                                                    <button
-                                                                        type="button"
-                                                                        onClick={() => removeInsumo(item.insumo_id)}
-                                                                        className="p-1.5 text-slate-400 hover:text-red-500 transition-colors"
-                                                                    >
-                                                                        <Trash2 className="size-3.5" />
-                                                                    </button>
-                                                                </div>
-                                                            </div>
-                                                        );
-                                                    })}
-                                                </div>
-                                            </div>
-                                        </motion.div>
-                                    )}
-                                </AnimatePresence>
-                            </div>
+                        {editingProduct && (
+                            <p className="border-t border-slate-200 pt-3 text-sm text-slate-600 dark:border-zinc-800 dark:text-zinc-400">
+                                A ficha técnica fica em <Link href="/dashboard/insumos" className="font-semibold underline">Insumos</Link>. Salve as alterações no produto antes de sair.
+                            </p>
                         )}
 
                         <div className="flex gap-3 pt-4 shrink-0">

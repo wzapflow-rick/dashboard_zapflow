@@ -7,7 +7,6 @@ import { Search, Plus, Edit3, Trash2, Filter, X, Check, Sparkles, Folder, ImageP
 import { cn } from '@/lib/utils';
 import { motion, AnimatePresence } from 'motion/react';
 import { type Category } from '@/app/actions/products';
-import { getReceitaDoProduto, getTodasReceitas, type Insumo } from '@/app/actions/insumos';
 import { toast } from 'sonner';
 import dynamic from 'next/dynamic';
 import ProductTable from '@/components/menu/product-table';
@@ -72,40 +71,22 @@ export default function MenuManagement({ hideCategoryButton }: { hideCategoryBut
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<any>(null);
-  const [editingProductInsumos, setEditingProductInsumos] = useState<{ insumo_id: number; quantidade_necessaria: number }[]>([]);
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
   const [isImageImportOpen, setIsImageImportOpen] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Category | null>(null);
 
-  const handleEditInit = async (product: any) => {
-    // Abrir o modal IMEDIATAMENTE com os dados básicos do produto
+  const handleEditInit = (product: any) => {
     setEditingProduct(product);
-    setEditingProductInsumos([]); // Limpa receita anterior
     setIsModalOpen(true);
-    
-    // Carregar a receita em segundo plano
-    try {
-      const receita = await getReceitaDoProduto(product.id);
-      setEditingProductInsumos(
-        (receita || []).map((r) => ({
-          insumo_id: Number(r.insumo_id),
-          quantidade_necessaria: Number(r.quantidade_necessaria),
-        })),
-      );
-    } catch (error) {
-      console.error('Erro ao carregar receita:', error);
-      // Não bloqueia o usuário
-    }
   };
 
-  const handleSaveProduct = async (formData: FormData, isCreatingCategory: boolean, selectedInsumos?: { insumo_id: string | number; quantidade_necessaria: number }[]) => {
+  const handleSaveProduct = async (formData: FormData, isCreatingCategory: boolean) => {
     try {
       const savedProduct = await saveProduct(
         formData,
         editingProduct,
-        isCreatingCategory,
-        selectedInsumos
+        isCreatingCategory
       );
 
       if (editingProduct) {
@@ -188,7 +169,7 @@ export default function MenuManagement({ hideCategoryButton }: { hideCategoryBut
           )}
           <button
             id="btn-novo-produto"
-            onClick={() => { setEditingProduct(null); setEditingProductInsumos([]); setIsModalOpen(true); }}
+            onClick={() => { setEditingProduct(null); setIsModalOpen(true); }}
             className="bg-brand hover:bg-brand-hover text-slate-950 px-5 py-2.5 rounded-lg text-sm font-semibold shadow-lg shadow-brand/20 flex items-center gap-2 transition-all active:scale-95"
           >
             <Plus className="size-4" />
@@ -353,11 +334,9 @@ export default function MenuManagement({ hideCategoryButton }: { hideCategoryBut
         <ProductFormModal
           key={`product-modal-${categories.length}-${categories.map(c => c.id).join(',')}`}
           isOpen={isModalOpen}
-          onClose={() => { setIsModalOpen(false); setEditingProduct(null); setEditingProductInsumos([]); }}
+          onClose={() => { setIsModalOpen(false); setEditingProduct(null); }}
           editingProduct={editingProduct}
           categories={categories}
-          insumosList={insumosList}
-          productInsumos={editingProductInsumos}
           allProducts={products}
           onSubmit={handleSaveProduct}
         />

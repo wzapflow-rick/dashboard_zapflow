@@ -52,7 +52,7 @@ type View = { kind: 'create' } | { kind: 'edit' | 'stock' | 'delete'; item: Insu
 type ProductOption = { id: string | number; nome: string };
 type RecipeRow = { id: number; amount: string };
 
-export default function InsumosManagement() {
+export default function InsumosManagement({ automationEnabled = null }: { automationEnabled?: boolean | null } = {}) {
   const [items, setItems] = useState<Insumo[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -138,7 +138,6 @@ export default function InsumosManagement() {
         } catch { /* Keep the original feedback and form open. */ }
       } else {
         setError(view.kind === 'delete' ? 'Não foi possível excluir. Insumos usados em receitas ou com movimentações não podem ser excluídos.' :
-          view.kind === 'edit' ? 'Não foi possível salvar. Se você alterou a unidade, confira se o insumo já tem saldo ou é usado em receitas.' :
           'Não foi possível salvar. Confira os dados e tente novamente.');
       }
     } finally { pending.current = false; setBusy(false); }
@@ -161,6 +160,18 @@ export default function InsumosManagement() {
       </div>
       <button type="button" className={primary} onClick={() => open({ kind: 'create' })}><Plus className="size-4" /> Cadastrar insumo</button>
     </header>
+
+    <div className={card + ' flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between'}>
+      <div>
+        <p className="text-sm font-semibold">{automationEnabled === true ? 'Baixa automática ligada' : automationEnabled === false ? 'Baixa automática desligada' : 'Baixa automática'}</p>
+        <p className={muted}>{automationEnabled === true
+          ? 'Pedidos usam o saldo das receitas. Se faltar um insumo, o pedido pode ser bloqueado.'
+          : automationEnabled === false
+            ? 'Você pode preparar o estoque e as receitas sem afetar os pedidos. Ligue só depois de conferir os saldos.'
+            : 'Confira nas configurações se os pedidos atualizam o estoque.'}</p>
+      </div>
+      <Link href="/dashboard/settings?section=generalRules" className={secondary + ' shrink-0'}>Regras de estoque</Link>
+    </div>
 
     <section aria-label="Estoque atual" className={card}>
       <div className="space-y-3 border-b border-slate-200 p-3 sm:p-4 dark:border-zinc-800">
@@ -231,10 +242,13 @@ export default function InsumosManagement() {
         </> : view.kind === 'delete' && item ? <p>Excluir <strong>{item.nome}</strong>? Esta ação não pode ser desfeita.</p> : <>
           <label className="block text-sm font-semibold">Nome do insumo<input name="nome" required minLength={2} maxLength={150} placeholder="Ex.: Muçarela" defaultValue={item?.nome} className={input} /></label>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="block text-sm font-semibold">Unidade de medida<select name="unit" className={input} defaultValue={item?.unidade_medida || 'UN'}>
-              {item?.unidade_medida && !units[item.unidade_medida] && <option value={item.unidade_medida}>{item.unidade_medida}</option>}
+            {item ? <label className="block text-sm font-semibold">Unidade de medida
+              <input name="unit" type="hidden" value={item.unidade_medida} />
+              <input readOnly type="text" value={units[item.unidade_medida] || item.unidade_medida} className={input + ' bg-slate-50 dark:bg-zinc-800'} />
+              <span className={muted}>A unidade fica fixa para manter saldo e receitas corretos.</span>
+            </label> : <label className="block text-sm font-semibold">Unidade de medida<select name="unit" className={input} defaultValue="UN">
               {Object.entries(units).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-            </select></label>
+            </select></label>}
             {!item && <label className="block text-sm font-semibold">Já tem em estoque? <span className={muted}>(opcional)</span><input name="initial" inputMode="decimal" placeholder="0" className={input} /></label>}
           </div>
           <details open={item ? true : undefined} className="rounded-lg border border-slate-200 p-3 dark:border-zinc-800">

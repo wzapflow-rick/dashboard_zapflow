@@ -11,7 +11,7 @@ import {
   deleteCategory,
   type Category
 } from '@/app/actions/products';
-import { getInsumos, getReceitaDoProduto, getTodasReceitas, type Insumo } from '@/app/actions/insumos';
+import { getInsumos, getTodasReceitas, type Insumo } from '@/app/actions/insumos';
 import { toast } from 'sonner';
 
 export function useMenuData() {
@@ -25,16 +25,17 @@ export function useMenuData() {
   const fetchData = useCallback(async () => {
     try {
       setLoading(true);
-      const [productsData, categoriesData, insumosData, receitasData] = await Promise.all([
-        getProducts(),
-        getCategories(),
-        getInsumos(),
-        getTodasReceitas()
-      ]);
+      const [productsData, categoriesData] = await Promise.all([getProducts(), getCategories()]);
       setProducts(productsData);
       setCategories(categoriesData);
-      setInsumosList(insumosData);
-      setProductRecipes(receitasData);
+      // O estoque é opcional para o catálogo e não bloqueia editar produtos.
+      void Promise.all([getInsumos(), getTodasReceitas()]).then(([insumosData, receitasData]) => {
+        setInsumosList(insumosData);
+        setProductRecipes(receitasData);
+      }).catch(() => {
+        setInsumosList([]);
+        setProductRecipes([]);
+      });
     } catch (error) {
       console.error('Erro ao buscar dados:', error);
       toast.error('Erro ao carregar dados do banco de dados.');

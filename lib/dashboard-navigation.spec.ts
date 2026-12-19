@@ -7,7 +7,7 @@ function itemNames(items: ReturnType<typeof getDashboardNavigation>['main']) {
 }
 
 describe('getDashboardNavigation', () => {
-  it('keeps all admin routes except inventory when inventory control is disabled', () => {
+  it('shows inventory setup without requiring automatic stock control', () => {
     const { main, management } = getDashboardNavigation({ role: 'admin', controle_estoque: false, planFeatures: getPlanAccess('elite').features });
 
     expect(itemNames(main)).toEqual([
@@ -18,6 +18,7 @@ describe('getDashboardNavigation', () => {
       'Inteligência',
       'Clientes',
       'Marketing',
+      'Insumos',
     ]);
     expect(itemNames(management)).toEqual([
       'Avaliações',
