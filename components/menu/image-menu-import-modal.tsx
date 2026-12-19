@@ -847,7 +847,6 @@ export default function ImageMenuImportModal({
           onClose={() => { setIsProductFormOpen(false); setEditingProduct(null); }}
           editingProduct={editingProduct}
           categories={categories}
-          insumosList={[]}
           allProducts={products}
           onSubmit={async (formData, isCreatingCategory) => saveProductForm(formData, isCreatingCategory)}
         />

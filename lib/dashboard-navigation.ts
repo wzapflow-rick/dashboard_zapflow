@@ -62,7 +62,7 @@ const dashboardMobileNavigationItems = [
 
 function canAccessItem(item: DashboardNavigationItem, user?: DashboardNavigationUser | null) {
   if (item.href === DASHBOARD_INSIGHTS_PATH && !canAccessDashboardInsights(user?.role)) return false;
-  if (item.name === 'Insumos' && !user?.controle_estoque) return false;
+  if (item.href === '/dashboard/insumos' && user?.role !== 'admin') return false;
   if (item.feature && !user?.planFeatures?.[item.feature]) return false;
   if (user?.role && user.role !== 'admin') return item.roles.includes(user.role);
   return true;
