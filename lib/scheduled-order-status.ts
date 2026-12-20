@@ -1,3 +1,4 @@
+import { assertCanMoveOrderWithCard, isWaitingForCardConfirmation } from '@/lib/integrated-card';
 import { pg } from '@/lib/postgres';
 import type { PedidoRow } from '@/lib/types/domain';
 import { EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
@@ -12,11 +13,7 @@ function requiresScheduleRelease(status: string) {
 }
 
 export function isUnpaidScheduledCard(order: PedidoRow) {
-  return order.data_agendamento != null
-    && order.origem === 'cardapio_publico'
-    && (order.forma_pagamento || order.tipo_pagamento) === 'cartao'
-    && order.status === 'pagamento_pendente'
-    && order.status_pagamento !== 'aprovado';
+  return order.data_agendamento != null && isWaitingForCardConfirmation(order);
 }
 
 export function needsScheduleGuard(order: PedidoRow, next: string) {
@@ -25,6 +22,7 @@ export function needsScheduleGuard(order: PedidoRow, next: string) {
 
 export async function moveReleasedScheduledOrder(order: PedidoRow, next: string) {
   if (isUnpaidScheduledCard(order)) throw new Error(SCHEDULED_PAYMENT_PENDING_MESSAGE);
+  assertCanMoveOrderWithCard(order, next);
   const { rows: [saved] } = await pg.query<PedidoRow>(
     `UPDATE pedidos SET status = $3
       WHERE id = $1 AND empresa_id = $2 AND status = $4 AND status NOT IN ('cancelado', 'finalizado')
