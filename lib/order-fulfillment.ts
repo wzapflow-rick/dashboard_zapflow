@@ -1,5 +1,5 @@
 export const ORDER_COMPLETION_MESSAGE = 'Não foi possível registrar a conclusão. O pedido não foi finalizado.';
-export const DRIVER_REQUIRED_MESSAGE = 'Atribua um entregador ativo antes de despachar.';
+export const DRIVER_INVALID_MESSAGE = 'O entregador vinculado não está disponível. Remova ou troque o vínculo e tente novamente.';
 export const ORDER_NOT_READY_MESSAGE = 'Finalize o preparo antes de despachar o pedido.';
 export const ORDER_CHANGED_MESSAGE = 'O pedido mudou. Confira o status e tente novamente.';
 export const TABLE_CLOSE_MESSAGE = 'Finalize o pedido de mesa pelo fechamento da comanda.';

@@ -144,14 +144,26 @@ test('o card em preparo ainda não oferece despachar', async () => {
     expect(screen.queryByRole('button', { name: 'Saiu para Entrega' })).not.toBeInTheDocument();
 });
 
-test('delivery pronto só habilita saída após atribuir entregador', async () => {
+test('delivery pronto sai mesmo sem cadastro ou seleção de entregador', async () => {
+    const { getAvailableDrivers, assignDriverToOrder } = jest.requireMock('@/app/actions/drivers');
+    getAvailableDrivers.mockResolvedValueOnce([]);
+    let move: ReturnType<typeof renderOrder>;
+    await act(async () => { move = renderOrder({ status: 'pronto', tipo_entrega: 'delivery' }, 'pronto'); });
+    expect(screen.getByRole('button', { name: 'Atribuir entregador (opcional)' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Saiu para Entrega' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Saiu para Entrega' }));
+    expect(move!).toHaveBeenCalledWith(7, 'pronto');
+    expect(assignDriverToOrder).not.toHaveBeenCalled();
+});
+
+test('atribuir entregador continua disponível antes do despacho', async () => {
     const { getAvailableDrivers, assignDriverToOrder } = jest.requireMock('@/app/actions/drivers');
     getAvailableDrivers.mockResolvedValueOnce([{ id: 9, veiculo: 'Moto', nome: 'Joana' }]);
     assignDriverToOrder.mockResolvedValueOnce({ success: true });
     let move: ReturnType<typeof renderOrder>;
     await act(async () => { move = renderOrder({ status: 'pronto', tipo_entrega: 'delivery' }, 'pronto'); });
-    expect(screen.getByRole('button', { name: 'Saiu para Entrega' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Atribuir entregador' }));
+    expect(screen.getByRole('button', { name: 'Saiu para Entrega' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: /Atribuir entregador/ }));
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Moto - Joana' })); });
     expect(assignDriverToOrder).toHaveBeenCalledWith(7, 9);
     fireEvent.click(screen.getByRole('button', { name: 'Saiu para Entrega' }));
@@ -160,7 +172,7 @@ test('delivery pronto só habilita saída após atribuir entregador', async () =
 
 test('retirada pronta não exige entregador; mesa direciona para a comanda', () => {
     const move = renderOrder({ status: 'pronto', tipo_entrega: 'retirada' }, 'pronto');
-    expect(screen.queryByRole('button', { name: 'Atribuir entregador' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Atribuir entregador/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Confirmar Retirada' }));
     expect(move).toHaveBeenCalledWith(7, 'pronto');
     renderOrder({ status: 'pronto', tipo_entrega: 'mesa' }, 'pronto');
