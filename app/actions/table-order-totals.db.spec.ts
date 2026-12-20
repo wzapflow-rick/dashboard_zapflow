@@ -19,7 +19,8 @@ import { getAverageRatings } from './ratings';
 import { getCoupons, upsertCoupon, validateCoupon } from './coupons';
 import { getMyPublicMenuLink } from './menu-disclosure';
 import { assignDemoMenuSlug, resolvePublicMenuCompany } from '@/lib/public-menu-company';
-import { getMe } from '@/lib/session-server';
+import { getMe, requireRole } from '@/lib/session-server';
+import { getKitchenOrders, moveKitchenOrder } from './kitchen-orders';
 import { getExpeditionCacheScope, toCachedExpeditionOrder } from '@/lib/expedition-cache';
 import { buildExpeditionReceipt } from '@/lib/expedition-receipt';
 import { requireAdminSession } from '@/lib/admin-session';
@@ -730,6 +731,30 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect((await getOrders()).find(order => order.id === 109)?.empresa_nome).toBeNull();
   });
 
+  test('cozinha recebe só preparo da própria loja, sem alterar o quadro do titular', async () => {
+    await pg.query(`INSERT INTO pedidos
+        (id, empresa_id, status, itens, cliente_nome, telefone_cliente, endereco_entrega, valor_total, observacoes)
+      VALUES (109, 1, 'pendente', '[{"nome":"Hambúrguer","quantidade":2,"preco":30}]',
+        'Nome Privado', '11987654321', 'Rua Privada 10', 60, 'Sem cebola; telefone 11987654321'),
+        (110, 2, 'pendente', '[]', 'Outra loja', NULL, NULL, 0, NULL)`);
+    const user = { empresaId: 1, role: 'cozinheiro' } as NonNullable<Awaited<ReturnType<typeof getMe>>>;
+    const scope = getExpeditionCacheScope(user);
+    jest.mocked(getMe).mockResolvedValueOnce(user);
+    const [order, ...others] = (await getKitchenOrders(scope))!;
+    expect(order).toMatchObject({ id: 109, notes: ['Sem cebola'], items: [{ name: 'Hambúrguer', quantity: 2 }] });
+    expect(others.some(o => o.id === 110)).toBe(false);
+    expect(JSON.stringify(order)).not.toMatch(/Nome Privado|11987654321|Rua Privada|valor_total|preco/);
+    jest.mocked(getMe).mockResolvedValueOnce(user);
+    await expect(getOrders(scope)).rejects.toThrow('Failed to fetch orders');
+    jest.mocked(getMe).mockResolvedValueOnce(user);
+    await expect(moveKitchenOrder(scope, 109, 'entrega' as never)).resolves.toMatchObject({ ok: false });
+    jest.mocked(getMe).mockResolvedValueOnce(user);
+    jest.mocked(requireRole).mockResolvedValueOnce(user).mockResolvedValueOnce(user);
+    await expect(moveKitchenOrder(scope, 109, 'preparando')).resolves.toEqual({ ok: true });
+    jest.mocked(getMe).mockResolvedValueOnce({ ...user, role: 'admin' });
+    expect((await getOrders()).find(order => order.id === 109)).toMatchObject({ telefone_cliente: '11987654321' });
+  });
+
   test('Expedição e cópia offline preservam o instante original do pedido', async () => {
     await pg.query(`INSERT INTO pedidos (id, empresa_id, valor_total, criado_em)
       VALUES (109, 1, 42, '2026-12-06 22:15:00-03'), (110, 1, 42, NULL)`);
@@ -1322,6 +1347,8 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await verificarEstoqueDoPedido(id)).toMatchObject({ hasEnough: false, shortages:
       [expect.objectContaining({ insumoId: 101, necessario: 10, disponivel: 9 })],
     });
+    await expect(updateOrderStatus(id, 'preparando')).rejects.toThrow('sem estoque');
+    expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'pendente' });
     await pg.query('UPDATE insumos SET quantidade_atual = 20 WHERE id = 101');
     await updateOrderStatus(id, 'preparando');
     await updateOrderStatus(id, 'pronto');
@@ -1332,6 +1359,28 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await updateOrderStatusByDriver(id, 'finalizado')).toEqual({ success: true });
     expect(await pg.findById('insumos', 101)).toMatchObject({ quantidade_atual: '10.00' });
     expect(await pg.findById('insumos', 102)).toMatchObject({ quantidade_atual: '30.00' });
+  });
+
+  test('preparo de pedidos antigos concorre pelo saldo e reserva só uma vez', async () => {
+    await prepararCardapio();
+    const item = [{ id: 42, produto: 'Combo', quantidade: 1 }];
+    await pg.query(`
+      UPDATE produto_insumos SET quantidade_usada = 12 WHERE produto_id = 42 AND insumo_id = 101;
+      UPDATE insumos SET quantidade_atual = 20 WHERE id = 101;
+    `);
+    const { rows } = await pg.query<{ id: number }>(`
+      INSERT INTO pedidos (empresa_id, status, tipo_entrega, itens)
+      VALUES (1, 'pendente', 'retirada', $1::jsonb), (1, 'pendente', 'retirada', $1::jsonb) RETURNING id
+    `, [JSON.stringify(item)]);
+    const outcomes = await Promise.allSettled(rows.map(({ id }) => updateOrderStatus(id, 'preparando')));
+    expect(outcomes.filter(outcome => outcome.status === 'fulfilled')).toHaveLength(1);
+    const rejected = outcomes.find(outcome => outcome.status === 'rejected');
+    expect(rejected).toMatchObject({ reason: expect.objectContaining({ message: expect.stringContaining('sem estoque') }) });
+    const saved = await Promise.all(rows.map(({ id }) => pg.findById('pedidos', id)));
+    expect(saved).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'preparando', estoque_reservado: { 101: 12 } }),
+      expect.objectContaining({ status: 'pendente', estoque_reservado: null }),
+    ]));
   });
 
   test('composto distingue ID de sabor e ID de adicional mesmo quando os números coincidem', async () => {
@@ -2055,7 +2104,7 @@ suite('totais de pedidos em PostgreSQL', () => {
     const session = jest.requireMock('@/lib/session-server');
     session.requireRole.mockRejectedValueOnce(new Error('Sem sessão'));
     expect(await checkExpeditionPix(id)).toEqual({ state: 'unavailable' });
-    expect(session.requireRole).toHaveBeenCalledWith(['admin', 'gerente', 'atendente', 'cozinheiro']);
+    expect(session.requireRole).toHaveBeenCalledWith(['admin', 'gerente', 'atendente']);
     session.requireRole.mockResolvedValueOnce({ empresaId: 2 });
     expect(await checkExpeditionPix(id)).toEqual({ state: 'unavailable' });
     expect(await checkExpeditionPix(-1)).toEqual({ state: 'unavailable' });
@@ -2479,6 +2528,28 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect((await getOrders()).find(p => p.id === id)).toMatchObject({ status: 'agendado', agendamento_liberado: false });
     expect(await getPendingOrderIds()).not.toContain(id);
     await expect(updateOrderStatus(id, 'entrega')).rejects.toThrow('Aguarde o horário agendado');
+  });
+
+  test('cartão online imediato só entra nos pedidos novos após aprovação; cartão externo segue direto', async () => {
+    const { rows: [online] } = await pg.query<{ id: number }>(`
+      INSERT INTO pedidos (empresa_id, status, status_pagamento, forma_pagamento, origem, payment_id, criado_em)
+      VALUES (1, 'pagamento_pendente', 'pendente', 'cartao', 'cardapio_publico', '550016', NOW()) RETURNING id`);
+    const { rows: [external] } = await pg.query<{ id: number }>(`
+      INSERT INTO pedidos (empresa_id, status, forma_pagamento, origem, criado_em)
+      VALUES (1, 'pendente', 'cartao', 'cardapio_publico', NOW()) RETURNING id`);
+
+    const before = await getOrders();
+    expect(before.find(o => o.id === online.id)).toMatchObject({ aguarda_cartao_online: true, cartao_online_aprovado: false });
+    expect(before.find(o => o.id === external.id)).toMatchObject({ aguarda_cartao_online: false, cartao_online_aprovado: false });
+    expect(await getPendingOrderIds()).toContain(external.id);
+    expect(await getPendingOrderIds()).not.toContain(online.id);
+    await expect(updateOrderStatus(online.id, 'pendente')).rejects.toThrow('confirmação do cartão pelo Mercado Pago');
+    await expect(updateOrderStatusPublic(online.id, 'pendente')).rejects.toThrow('confirmação do cartão pelo Mercado Pago');
+    await expect(updateOrderStatus(external.id, 'preparando')).resolves.toMatchObject({ status: 'preparando' });
+
+    expect(await confirmPublicOrderPayment(online.id, 1, '550016')).toBe(true);
+    expect(await getPendingOrderIds()).toContain(online.id);
+    expect((await getOrders()).find(o => o.id === online.id)).toMatchObject({ aguarda_cartao_online: false, cartao_online_aprovado: true });
   });
 
   test('cartão confirmado cedo também fica agendado; cartão ainda não pago não é liberado', async () => {

@@ -31,7 +31,7 @@ function increment(map: Map<string, number>, key: string, value: number) {
 
 export async function getSalesReport(startDate: string, endDate: string) {
     const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
     if (!isReportDate(startDate) || !isReportDate(endDate) || startDate > endDate) {
         throw new Error('Período inválido.');
     }
@@ -120,7 +120,7 @@ export async function getSalesReport(startDate: string, endDate: string) {
 
 export async function getMonthlyComparison() {
     const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
     const today = reportDateKey();
     const currentMonth = new Date(`${today.slice(0, 7)}-01T00:00:00Z`);

@@ -34,7 +34,7 @@ export interface Driver {
 export async function getDrivers() {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const data = await pg.list(ENTREGADORES_TABLE, {
             where: { empresa_id: user.empresaId },
@@ -51,7 +51,7 @@ export async function getDrivers() {
 export async function getAvailableDrivers() {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const data = await pg.list(ENTREGADORES_TABLE, {
             where: { empresa_id: user.empresaId },
@@ -74,7 +74,7 @@ export async function getAvailableDrivers() {
 export async function createDriver(data: Omit<Driver, 'id' | 'empresa_id'>) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const payload = {
             ...data,
@@ -98,11 +98,28 @@ export async function createDriver(data: Omit<Driver, 'id' | 'empresa_id'>) {
 export async function updateDriver(id: number, data: Partial<Driver>) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const { id: _, empresa_id, ...updateData } = data as any;
 
-        const result = await pg.update(ENTREGADORES_TABLE, { id, ...updateData });
+        const result = await withDriverWorkTransaction(async client => {
+            const { rowCount } = await client.query(
+                `SELECT id FROM "${ENTREGADORES_TABLE}" WHERE id = $1 AND empresa_id = $2 FOR UPDATE`,
+                [id, user.empresaId],
+            );
+            if (!rowCount) throw new Error('Entregador não encontrado');
+            // Somente colunas do formulário de cadastro, sem aceitar identificadores enviados.
+            const fields = ['nome', 'telefone', 'email', 'veiculo', 'placa', 'foto_url', 'status',
+                'comissao_por_entrega', 'entregas_hoje', 'entregas_total', 'avaliacao', 'ativo']
+                .filter(field => Object.hasOwn(updateData, field));
+            if (!fields.length) throw new Error('Não há dados para atualizar');
+            const set = fields.map((field, index) => `"${field}" = $${index + 3}`).join(', ');
+            const { rows } = await client.query(
+                `UPDATE "${ENTREGADORES_TABLE}" SET ${set} WHERE id = $1 AND empresa_id = $2 RETURNING *`,
+                [id, user.empresaId, ...fields.map(field => updateData[field])],
+            );
+            return rows[0];
+        });
 
         revalidatePath('/dashboard/settings');
         return result;
@@ -114,7 +131,12 @@ export async function updateDriver(id: number, data: Partial<Driver>) {
 
 export async function deleteDriver(id: number) {
     try {
-        await pg.delete(ENTREGADORES_TABLE, id);
+        const user = await getMe();
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
+        const { rows } = await pg.query(
+            `DELETE FROM "${ENTREGADORES_TABLE}" WHERE id = $1 AND empresa_id = $2 RETURNING id`, [id, user.empresaId],
+        );
+        if (!rows.length) throw new Error('Entregador não encontrado');
 
         revalidatePath('/dashboard/settings');
         return { success: true };
@@ -138,7 +160,7 @@ export async function updateDriverStatus(id: number, status: Driver['status']) {
 export async function assignDriverToOrder(orderId: number, driverId: number | null) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const changed = await withDriverWorkTransaction(async client => {
             const order = await lockDriverOrder(client, orderId, user.empresaId);
@@ -175,8 +197,10 @@ export async function assignDriverToOrder(orderId: number, driverId: number | nu
 
 export async function getDriverDeliveryHistory(driverId: number, limit = 50) {
     try {
+        const user = await getMe();
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
         const data = await pg.list(HISTORICO_ENTREGAS_TABLE, {
-            where: { entregador_id: driverId },
+            where: { entregador_id: driverId, empresa_id: user.empresaId },
             sort: '-entregue_em',
             limit,
         });
@@ -190,7 +214,7 @@ export async function getDriverDeliveryHistory(driverId: number, limit = 50) {
 export async function getAllDeliveries(limit = 200) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         console.log('[getAllDeliveries] Buscando pedidos com entregador...');
 
@@ -287,7 +311,7 @@ ${instruction}`;
 export async function getDriverStats(driverId: number) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         // Query para filtro complexo
         const orders = await pg.raw(`
@@ -310,7 +334,7 @@ export async function getDriverStats(driverId: number) {
 export async function resetDailyDeliveries() {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const data = await pg.list(ENTREGADORES_TABLE, {
             where: { empresa_id: user.empresaId },

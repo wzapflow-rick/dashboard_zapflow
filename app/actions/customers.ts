@@ -36,7 +36,7 @@ const CUSTOMER_WINDOW_MS = 60 * 1000;
 export async function getCustomers() {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const [clientsData, ordersData, pointsData, recentPurchases] = await Promise.all([
             pg.list<ClienteRow>(CLIENTES_TABLE, {
@@ -131,7 +131,7 @@ export async function getCustomers() {
 export async function getCustomerHistory(phone: string) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const identity = customerPhoneIdentity(phone);
         if (!identity) return [];
@@ -151,7 +151,7 @@ export async function getCustomerHistory(phone: string) {
 export async function upsertCustomer(customerData: unknown) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const validated = CustomerUpsertSchema.safeParse(customerData);
         if (!validated.success) {

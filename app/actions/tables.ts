@@ -76,7 +76,7 @@ export interface ComandaComPedidos extends Comanda {
 export async function getMesas(): Promise<Mesa[]> {
   try {
     const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
     const data = await pg.list('mesas', {
       where: { store_id: user.empresaId },
@@ -94,7 +94,7 @@ export async function getMesas(): Promise<Mesa[]> {
 export async function getMesaById(id: number): Promise<Mesa | null> {
   try {
     const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
     const mesa = await pg.findById('mesas', id) as any;
     if (!mesa) return null;
@@ -190,7 +190,7 @@ export async function deleteMesa(id: number): Promise<void> {
 export async function getComandasByMesa(mesaId: number): Promise<Comanda[]> {
   try {
     const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
     const data = await pg.list('comandas', {
       where: { mesa_id: mesaId, store_id: user.empresaId },
@@ -208,7 +208,7 @@ export async function getComandasByMesa(mesaId: number): Promise<Comanda[]> {
 export async function getComandasAbertas(): Promise<Comanda[]> {
   try {
     const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
     const data = await pg.query(
       `SELECT * FROM comandas WHERE store_id = $1 AND status = $2 ORDER BY id DESC LIMIT 100`,
@@ -364,7 +364,7 @@ function centavos(valor: unknown) {
 export async function getMesasComDetalhes(): Promise<MesaComDetalhes[]> {
   try {
     const user = await getMe();
-    if (!user?.empresaId) throw new Error('Não autorizado');
+    if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
     const mesasData = await pg.query(
       `SELECT * FROM mesas WHERE store_id = $1 ORDER BY numero ASC LIMIT 100`,
@@ -475,7 +475,7 @@ export async function submitTableOrder(data: TableOrderInput): Promise<
 }
 
 export async function createTableOrder(data: TableOrderInput): Promise<any> {
-  const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
+  const user = await requireRole(['admin', 'gerente', 'atendente']);
 
   const itensEnviados: unknown = JSON.parse(data.itens);
   if (!Array.isArray(itensEnviados) || itensEnviados.length === 0 ||

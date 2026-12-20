@@ -26,7 +26,7 @@ function checkApiKey() {
  *   - "011999999999"           -> 5511999999999  (zero de operadora removido)
  * Retorna null quando nao ha digitos suficientes para um numero valido.
  */
-function normalizeBrazilPhone(phone: string): string | null {
+export function normalizeBrazilPhone(phone: string): string | null {
     let cleaned = (phone || '').replace(/\D/g, '');
     if (!cleaned) return null;
 
@@ -68,11 +68,11 @@ const RETRYABLE_STATUS = new Set([502, 503]);
 
 type EvoSendResult = { ok: boolean; status: number; result: any; rawText: string; error: string | null };
 
-async function evoSendText(instanceName: string, number: string, text: string): Promise<EvoSendResult> {
+async function evoSendText(instanceName: string, number: string, text: string, maxAttempts = SEND_MAX_ATTEMPTS): Promise<EvoSendResult> {
     const url = `${EVO_API_URL}/message/sendText/${instanceName}`;
     let last: EvoSendResult = { ok: false, status: 0, result: null, rawText: '', error: 'sem resposta' };
 
-    for (let attempt = 1; attempt <= SEND_MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
         let retryable = false;
@@ -108,7 +108,7 @@ async function evoSendText(instanceName: string, number: string, text: string): 
             clearTimeout(timer);
         }
 
-        if (!retryable || attempt === SEND_MAX_ATTEMPTS) break;
+        if (!retryable || attempt === maxAttempts) break;
         console.warn('[WhatsApp] Nova tentativa de envio:', { attempt, status: last.status });
         await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
     }
@@ -128,7 +128,8 @@ function extractEvoError(send: EvoSendResult): string {
  */
 export async function sendWhatsAppMessageDetailed(
     phone: string,
-    message: string
+    message: string,
+    options?: { singleAttempt?: boolean },
 ): Promise<{ success: boolean; status: number; error: string | null }> {
     if (!EVO_API_KEY) {
         const error = 'EVOLUTION_API_KEY nao configurada';
@@ -145,7 +146,7 @@ export async function sendWhatsAppMessageDetailed(
         }
         const formattedPhone = `${normalized}@s.whatsapp.net`;
 
-        const send = await evoSendText(EVO_INSTANCE, formattedPhone, message);
+        const send = await evoSendText(EVO_INSTANCE, formattedPhone, message, options?.singleAttempt ? 1 : undefined);
         const { result, rawText } = send;
         const response = { ok: send.ok, status: send.status };
         console.log('[WhatsApp] Status do envio:', response.status);
