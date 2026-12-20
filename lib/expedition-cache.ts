@@ -26,6 +26,8 @@ export function toCachedExpeditionOrder(order: OrderWithClient): CachedOrder {
     aguarda_confirmacao_pix: order.aguarda_confirmacao_pix,
     status_pix_expedicao: order.status_pix_expedicao,
     aguarda_cartao_agendado: order.aguarda_cartao_agendado,
+    aguarda_cartao_online: order.aguarda_cartao_online,
+    cartao_online_aprovado: order.cartao_online_aprovado,
     nome_cliente: order.nome_cliente,
     telefone_cliente: order.telefone_cliente,
     criado_em: order.criado_em,

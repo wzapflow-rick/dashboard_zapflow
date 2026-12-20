@@ -15,6 +15,7 @@ import { CheckoutLoyaltyUnavailable, hasCompanyLoyalty } from '@/lib/loyalty-acc
 import { moveReleasedScheduledOrder, needsScheduleGuard } from '@/lib/scheduled-order-status';
 import { findSubmittedOrder, insertSubmittedOrder, orderAttempt } from '@/lib/order-retry';
 import { getMe } from '@/lib/session-server';
+import { assertCanMoveOrderWithCard } from '@/lib/integrated-card';
 import { assertCanMoveOrderWithPix, isPixPaymentApproved } from '@/lib/integrated-pix';
 import { isPixCheckoutKey } from '@/lib/pix-checkout-session';
 import { CARD_NOT_SUBMITTED } from '@/lib/abandoned-checkout-state';
@@ -542,6 +543,7 @@ export async function updateOrderStatusPublic(orderId: number, status: string) {
             throw new Error('Pedido nao encontrado');
         }
         assertCanMoveOrderWithPix(order, status);
+        if (!needsScheduleGuard(order, status)) assertCanMoveOrderWithCard(order, status);
         if (status === 'cancelado') await cancelDriverOrder(orderId, user.empresaId);
         else if (needsScheduleGuard(order, status)) await moveReleasedScheduledOrder(order, status);
         else await updateOpenOrderStatus(order, status);

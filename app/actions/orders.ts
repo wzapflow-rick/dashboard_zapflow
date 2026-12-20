@@ -1,5 +1,6 @@
 'use server';
 
+import { assertCanMoveOrderWithCard, isIntegratedCardApproved, isWaitingForCardConfirmation } from '@/lib/integrated-card';
 import { customerPhoneIdentity } from '@/lib/customer-phone';
 import { randomUUID } from 'node:crypto';
 import { revalidatePath } from 'next/cache';
@@ -73,6 +74,8 @@ export interface OrderWithClient {
     aguarda_confirmacao_pix: boolean;
     status_pix_expedicao: ExpeditionPixStatus | null;
     aguarda_cartao_agendado: boolean;
+    aguarda_cartao_online?: boolean;
+    cartao_online_aprovado?: boolean;
     data_agendamento: string | null;
     agendamento_liberado: boolean;
     entregador_id: PedidoRow['entregador_id'];
@@ -122,14 +125,8 @@ export async function getPendingOrderIds(): Promise<number[] | null> {
             [user.empresaId]
         );
 
-        return rows.filter(order => {
-            if (isWaitingForPixConfirmation(order)) return false;
-            // Pedido legado com cobrança de cartão vinculada, mas ainda não aprovada.
-            // Cartão pago na entrega não tem ID do provedor e continua elegível.
-            return !(order.origem === 'cardapio_publico'
-                && (order.forma_pagamento || order.tipo_pagamento) === 'cartao'
-                && order.payment_id && order.status_pagamento !== 'aprovado');
-        }).map(order => Number(order.id));
+        return rows.filter(order => !isWaitingForPixConfirmation(order) && !isWaitingForCardConfirmation(order))
+            .map(order => Number(order.id));
     } catch (error) {
         console.error('[Orders] Erro ao buscar pedidos pendentes:', error);
         return null; // Não confundir uma falha com uma lista vazia bem-sucedida.
@@ -199,6 +196,8 @@ export async function getOrders(expeditionCacheScope?: string): Promise<OrderWit
                 data_agendamento: order.horario_agendado,
                 agendamento_liberado: order.agendamento_liberado,
                 aguarda_cartao_agendado: isUnpaidScheduledCard(order),
+                aguarda_cartao_online: isWaitingForCardConfirmation(order),
+                cartao_online_aprovado: isIntegratedCardApproved(order),
                 valor_total: order.valor_total,
                 subtotal: order.subtotal ?? null,
                 taxa_entrega: order.taxa_entrega ?? null,
@@ -326,6 +325,7 @@ export async function updateOrderStatus(id: number, status: string, motivo?: str
         }
 
         assertCanMoveOrderWithPix(orderData, status);
+        if (!needsScheduleGuard(orderData, status)) assertCanMoveOrderWithCard(orderData, status);
 
         const result = (status === 'pronto' || status === 'entrega' || status === 'finalizado')
             ? await moveOrderFulfillment(orderData, status)

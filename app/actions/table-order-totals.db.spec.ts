@@ -2481,6 +2481,28 @@ suite('totais de pedidos em PostgreSQL', () => {
     await expect(updateOrderStatus(id, 'entrega')).rejects.toThrow('Aguarde o horário agendado');
   });
 
+  test('cartão online imediato só entra nos pedidos novos após aprovação; cartão externo segue direto', async () => {
+    const { rows: [online] } = await pg.query<{ id: number }>(`
+      INSERT INTO pedidos (empresa_id, status, status_pagamento, forma_pagamento, origem, payment_id, criado_em)
+      VALUES (1, 'pagamento_pendente', 'pendente', 'cartao', 'cardapio_publico', '550016', NOW()) RETURNING id`);
+    const { rows: [external] } = await pg.query<{ id: number }>(`
+      INSERT INTO pedidos (empresa_id, status, forma_pagamento, origem, criado_em)
+      VALUES (1, 'pendente', 'cartao', 'cardapio_publico', NOW()) RETURNING id`);
+
+    const before = await getOrders();
+    expect(before.find(o => o.id === online.id)).toMatchObject({ aguarda_cartao_online: true, cartao_online_aprovado: false });
+    expect(before.find(o => o.id === external.id)).toMatchObject({ aguarda_cartao_online: false, cartao_online_aprovado: false });
+    expect(await getPendingOrderIds()).toContain(external.id);
+    expect(await getPendingOrderIds()).not.toContain(online.id);
+    await expect(updateOrderStatus(online.id, 'pendente')).rejects.toThrow('confirmação do cartão pelo Mercado Pago');
+    await expect(updateOrderStatusPublic(online.id, 'pendente')).rejects.toThrow('confirmação do cartão pelo Mercado Pago');
+    await expect(updateOrderStatus(external.id, 'preparando')).resolves.toMatchObject({ status: 'preparando' });
+
+    expect(await confirmPublicOrderPayment(online.id, 1, '550016')).toBe(true);
+    expect(await getPendingOrderIds()).toContain(online.id);
+    expect((await getOrders()).find(o => o.id === online.id)).toMatchObject({ aguarda_cartao_online: false, cartao_online_aprovado: true });
+  });
+
   test('cartão confirmado cedo também fica agendado; cartão ainda não pago não é liberado', async () => {
     const early = await criarAgendado({ method: 'cartao' });
     const late = await criarAgendado({ method: 'cartao', futuro: false });

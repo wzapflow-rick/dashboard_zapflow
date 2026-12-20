@@ -331,6 +331,8 @@ export interface CachedOrder extends Partial<Pick<OrderWithClient,
   aguarda_confirmacao_pix?: boolean;
   status_pix_expedicao?: ExpeditionPixStatus | null;
   aguarda_cartao_agendado?: boolean;
+  aguarda_cartao_online?: boolean;
+  cartao_online_aprovado?: boolean;
   tipo_entrega?: string;
   endereco_entrega?: string;
   bairro_entrega?: string;

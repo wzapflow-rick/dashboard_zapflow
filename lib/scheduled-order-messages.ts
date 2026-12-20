@@ -1,3 +1,4 @@
+import { CARD_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-card';
 import { formatExpeditionScheduledAt } from '@/lib/expedition-order-time';
 import { PIX_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-pix';
 
@@ -10,6 +11,7 @@ type ScheduledOrderSnapshot = {
   agendamento_liberado?: boolean;
   aguarda_confirmacao_pix?: boolean;
   aguarda_cartao_agendado?: boolean;
+  aguarda_cartao_online?: boolean;
 };
 
 export function scheduledOrderMoveError(order: ScheduledOrderSnapshot): string | null {
@@ -18,6 +20,7 @@ export function scheduledOrderMoveError(order: ScheduledOrderSnapshot): string |
   }
   if (order.aguarda_confirmacao_pix) return PIX_AWAITING_PROVIDER_MESSAGE;
   if (order.aguarda_cartao_agendado) return SCHEDULED_PAYMENT_PENDING_MESSAGE;
+  if (order.aguarda_cartao_online) return CARD_AWAITING_PROVIDER_MESSAGE;
   return null;
 }
 

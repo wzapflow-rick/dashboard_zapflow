@@ -23,6 +23,7 @@ import { useActionFeedback } from '@/components/ui/action-feedback';
 import { ContextualBanner } from '@/components/ui/contextual-banner';
 import { getOnboardingStatus, type OnboardingStatus } from '@/app/actions/onboarding-status';
 import { PAYMENT_SETTINGS_URL } from '@/lib/payment-setup-status';
+import { CARD_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-card';
 import { PIX_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-pix';
 import { EARLY_SCHEDULE_MESSAGE, scheduledOrderMoveError, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
 
@@ -306,7 +307,7 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
       showSuccess(releasingSchedule ? 'Pedido agendado liberado' : statusMessages[nextStatus] || 'Status atualizado');
     } catch (err) {
       console.error('Erro ao mover pedido:', err);
-      showError(err instanceof Error && [PIX_AWAITING_PROVIDER_MESSAGE, EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE,
+      showError(err instanceof Error && [PIX_AWAITING_PROVIDER_MESSAGE, CARD_AWAITING_PROVIDER_MESSAGE, EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE,
         DRIVER_INVALID_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_NOT_READY_MESSAGE, ORDER_CHANGED_MESSAGE].some(message => err.message.startsWith(message))
         ? err.message
         : 'Erro ao mover pedido');

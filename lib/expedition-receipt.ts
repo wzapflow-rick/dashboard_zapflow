@@ -19,6 +19,8 @@ type ExpeditionReceiptOrder = Partial<Pick<PedidoRow,
     status_pix_expedicao?: ExpeditionPixStatus | null;
     aguarda_confirmacao_pix?: boolean;
     aguarda_cartao_agendado?: boolean;
+    aguarda_cartao_online?: boolean;
+    cartao_online_aprovado?: boolean;
 };
 
 const methods = new Map([['dinheiro', 'Dinheiro'], ['pix', 'Pix'], ['cartao', 'Cartão'], ['debito', 'Débito'], ['credito', 'Crédito']]);
