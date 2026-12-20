@@ -420,7 +420,7 @@ suite('totais de pedidos em PostgreSQL', () => {
     await updateOrderStatus(id, 'finalizado');
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'finalizado', entregador_id: null });
     expect(await pg.raw('SELECT pedido_id FROM historico_entregas WHERE pedido_id = $1', [id])).toEqual([]);
-    expect(await pg.raw('SELECT id FROM comissoes_entregadores')).toEqual([]);
+    expect(await pg.raw('SELECT entregador_id FROM comissoes_entregadores')).toEqual([]);
     expect(jest.mocked(sendOrderStatusMessage).mock.calls.map(call => call[2])).toEqual(['entrega', 'finalizado']);
   });
 
