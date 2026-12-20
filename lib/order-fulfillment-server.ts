@@ -8,7 +8,7 @@ import { assertCanMoveOrderWithPix } from '@/lib/integrated-pix';
 import { isUnpaidScheduledCard, SCHEDULE_ALLOWS_OPERATION } from '@/lib/scheduled-order-status';
 import { EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
 import {
-  DRIVER_REQUIRED_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, TABLE_CLOSE_MESSAGE,
+  DRIVER_INVALID_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, TABLE_CLOSE_MESSAGE,
   getOrderFulfillment, isOrderOnRoute,
 } from '@/lib/order-fulfillment';
 
@@ -56,7 +56,6 @@ async function persistOrderFulfillment(order: PedidoRow, next: FulfillmentStatus
   if (next === 'pronto' && order.status !== 'preparando') throw new Error(ORDER_CHANGED_MESSAGE);
   if (next === 'entrega') {
     if (fulfillment !== 'delivery' || order.status !== 'pronto') throw new Error(ORDER_NOT_READY_MESSAGE);
-    if (!order.entregador_id) throw new Error(DRIVER_REQUIRED_MESSAGE);
   }
   if (next === 'finalizado') {
     if (fulfillment === 'mesa') throw new Error(TABLE_CLOSE_MESSAGE);
@@ -74,22 +73,28 @@ async function persistOrderFulfillment(order: PedidoRow, next: FulfillmentStatus
         AND status_pagamento IS NOT DISTINCT FROM $5
         AND tipo_entrega IS NOT DISTINCT FROM $6
         AND ($7::int IS NULL OR entregador_id = $7)
-        AND (($3 <> 'entrega' AND $7 IS NULL) OR EXISTS (
+        AND ($3 <> 'entrega' OR entregador_id IS NOT DISTINCT FROM $8::int)
+        AND (($7 IS NULL AND ($3 <> 'entrega' OR entregador_id IS NULL)) OR EXISTS (
           SELECT 1 FROM entregadores d
           WHERE d.id = pedidos.entregador_id AND d.empresa_id = pedidos.empresa_id
             AND ($3 <> 'entrega' OR d.ativo IS TRUE)
         ))
       RETURNING *`,
-    [order.id, order.empresa_id, next, order.status, order.status_pagamento ?? null, order.tipo_entrega ?? null, driverId ?? null],
+    [order.id, order.empresa_id, next, order.status, order.status_pagamento ?? null, order.tipo_entrega ?? null, driverId ?? null, order.entregador_id ?? null],
   );
 
   if (!saved) {
     if (next === 'entrega') {
-      const { rows: [current] } = await query<{ status: string }>(
-        'SELECT status FROM pedidos WHERE id = $1 AND empresa_id = $2',
-        [order.id, order.empresa_id],
+      const { rows: [invalidAssignment] } = await query(
+        `SELECT 1 FROM pedidos p
+          WHERE p.id = $1 AND p.empresa_id = $2 AND p.status = 'pronto'
+            AND p.entregador_id = $3::int AND NOT EXISTS (
+              SELECT 1 FROM entregadores d
+               WHERE d.id = p.entregador_id AND d.empresa_id = p.empresa_id AND d.ativo IS TRUE
+            )`,
+        [order.id, order.empresa_id, order.entregador_id ?? null],
       );
-      if (current?.status === 'pronto') throw new Error(DRIVER_REQUIRED_MESSAGE);
+      if (invalidAssignment) throw new Error(DRIVER_INVALID_MESSAGE);
     }
     throw new Error(ORDER_CHANGED_MESSAGE);
   }

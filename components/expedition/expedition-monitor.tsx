@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Printer, RefreshCw, CloudOff, Cloud, Keyboard } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import { KanbanColumn } from '@/components/expedition/kanban-column';
-import { DRIVER_REQUIRED_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, getOrderFulfillment, isOrderOnRoute, nextExpeditionStatus } from '@/lib/order-fulfillment';
+import { DRIVER_INVALID_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, getOrderFulfillment, isOrderOnRoute, nextExpeditionStatus } from '@/lib/order-fulfillment';
 import { cancelOrderFromExpedition, getOrders, updateOrderStatus, verificarEstoqueDoPedido, type FaltaInsumo } from '@/app/actions/orders';
 import { checkExpeditionPix } from '@/app/actions/mercadopago';
 // O ticket precisa estar carregado junto com o painel para abrir mesmo sem rede.
@@ -253,10 +253,6 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
     if (!currentOrder) return;
     const nextStatus = nextExpeditionStatus(currentStatus, getOrderFulfillment(currentOrder));
     if (!nextStatus) return;
-    if (nextStatus === 'entrega' && !currentOrder.entregador_id) {
-      showError(DRIVER_REQUIRED_MESSAGE);
-      return;
-    }
     const blocked = scheduledOrderMoveError(currentOrder);
     if (blocked) {
       showError(blocked);
@@ -311,7 +307,7 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
     } catch (err) {
       console.error('Erro ao mover pedido:', err);
       showError(err instanceof Error && [PIX_AWAITING_PROVIDER_MESSAGE, EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE,
-        DRIVER_REQUIRED_MESSAGE, ORDER_NOT_READY_MESSAGE, ORDER_CHANGED_MESSAGE].some(message => err.message.startsWith(message))
+        DRIVER_INVALID_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_NOT_READY_MESSAGE, ORDER_CHANGED_MESSAGE].some(message => err.message.startsWith(message))
         ? err.message
         : 'Erro ao mover pedido');
       loadOrders();

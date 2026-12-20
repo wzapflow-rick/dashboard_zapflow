@@ -392,7 +392,6 @@ suite('totais de pedidos em PostgreSQL', () => {
     await updateOrderStatus(id, 'pronto');
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'pronto', entregador_id: null });
     expect(sendOrderStatusMessage).toHaveBeenNthCalledWith(1, '11900000000', id, 'pronto', 1, 'delivery');
-    await expect(updateOrderStatus(id, 'entrega')).rejects.toThrow('Atribua um entregador');
     await expect(updateOrderStatus(id, 'finalizado')).rejects.toThrow('O pedido mudou');
     expect(sendOrderStatusMessage).toHaveBeenCalledTimes(1);
 
@@ -410,6 +409,21 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'finalizado' });
   });
 
+  test('delivery sem entregador despacha uma vez, tem rastreio e conclui sem comissão', async () => {
+    const id = await criarPedidoExpedicao('delivery', 'pronto');
+    const outcomes = await Promise.allSettled([updateOrderStatus(id, 'entrega'), updateOrderStatus(id, 'entrega')]);
+    expect(outcomes.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'entrega', entregador_id: null });
+    const { token_rastreio: token } = (await pg.findById('pedidos', id))!;
+    const response = await trackOrder(new Request('http://localhost'), { params: Promise.resolve({ orderId: String(token) }) });
+    expect(await response.json()).toMatchObject({ status: 'entrega', tem_entregador: false, entregador_nome: null });
+    await updateOrderStatus(id, 'finalizado');
+    expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'finalizado', entregador_id: null });
+    expect(await pg.raw('SELECT pedido_id FROM historico_entregas WHERE pedido_id = $1', [id])).toEqual([]);
+    expect(await pg.raw('SELECT id FROM comissoes_entregadores')).toEqual([]);
+    expect(jest.mocked(sendOrderStatusMessage).mock.calls.map(call => call[2])).toEqual(['entrega', 'finalizado']);
+  });
+
   test('vínculo de despache precisa ser de um entregador ativo da loja', async () => {
     const id = await criarPedidoExpedicao('delivery', 'pronto');
     await pg.query("INSERT INTO entregadores (id, empresa_id, ativo, status) VALUES (8, 2, TRUE, 'disponivel'), (9, 1, FALSE, 'disponivel')");
@@ -417,7 +431,7 @@ suite('totais de pedidos em PostgreSQL', () => {
     await expect(assignDriverToOrder(id, 8)).rejects.toThrow('Erro ao atribuir entregador');
     for (const driverId of [8, 9]) {
       await pg.query('UPDATE pedidos SET entregador_id = $2 WHERE id = $1', [id, driverId]);
-      await expect(updateOrderStatus(id, 'entrega')).rejects.toThrow('Atribua um entregador');
+      await expect(updateOrderStatus(id, 'entrega')).rejects.toThrow('O entregador vinculado não está disponível');
       expect(await pg.findById('pedidos', id)).toMatchObject({ status: 'pronto' });
     }
     expect(sendOrderStatusMessage).not.toHaveBeenCalled();

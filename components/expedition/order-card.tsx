@@ -8,7 +8,7 @@ import { getAvailableDrivers, assignDriverToOrder, Driver } from '@/app/actions/
 import { AddExtraValueModal } from './add-extra-value-modal';
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { PIX_AWAITING_PROVIDER_MESSAGE, pixCancellationError, type ExpeditionPixStatus } from '@/lib/integrated-pix';
-import { DRIVER_REQUIRED_MESSAGE, getOrderFulfillment } from '@/lib/order-fulfillment';
+import { getOrderFulfillment } from '@/lib/order-fulfillment';
 import { formatarHorarioPedido } from '@/lib/horarios';
 import { EARLY_SCHEDULE_MESSAGE, scheduledOrderMoveError } from '@/lib/scheduled-order-messages';
 
@@ -137,7 +137,7 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
         && !['finalizado', 'cancelado'].includes(columnId));
     const cancelBlock = pixCancellationError(pixStatus);
     const canCancel = Boolean(onCancelOrder && !cancelBlock && !['finalizado', 'cancelado'].includes(columnId));
-    const dispatchBlocked = columnId === 'pronto' && isDelivery && (!selectedDriver || assigning);
+    const dispatchBlocked = columnId === 'pronto' && isDelivery && assigning;
     const podeLiberar = columnId === 'agendado' && !blockedMove;
 
     // Calcular tempo decorrido desde a criacao do pedido
@@ -396,7 +396,7 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                                 "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors",
                                 selectedDriver
                                     ? "bg-green-50 dark:bg-green-900/30 border border-green-200 dark:border-green-800 text-green-700 dark:text-green-400"
-                                    : "bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-400"
+                                    : "bg-slate-100 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-slate-300"
                             )}
                         >
                             <span className="flex items-center gap-2">
@@ -409,7 +409,7 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                                     ? 'Atribuindo...'
                                     : selectedDriver
                                         ? drivers.find(d => d.id === selectedDriver)?.nome || order.entregador_nome || 'Entregador atribuído'
-                                        : 'Atribuir entregador'}
+                                        : 'Atribuir entregador (opcional)'}
                             </span>
                             <ChevronDown className={cn("size-4 transition-transform", showDriverDropdown && "rotate-180")} />
                         </button>
@@ -595,7 +595,7 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                         <button
                             onClick={() => onMoveOrder(order.id, order.status)}
                             disabled={!!blockedMove || dispatchBlocked}
-                            title={blockedMove || (dispatchBlocked ? DRIVER_REQUIRED_MESSAGE : undefined)}
+                            title={blockedMove || (dispatchBlocked ? 'Salvando entregador...' : undefined)}
                             className={`${canCancel && onEditOrder && (columnId === 'pendente' || columnId === 'preparando') ? 'col-span-3' : canCancel || (onEditOrder && (columnId === 'pendente' || columnId === 'preparando')) ? 'col-span-4' : 'col-span-5'} h-11 bg-primary text-white text-sm font-bold rounded uppercase tracking-wider hover:opacity-90 transition-all shadow-sm hover:shadow-primary/25 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50`}
                         >
                             {columnId === 'pendente' ? 'Mover para Preparando' :
@@ -603,9 +603,6 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                                 columnId === 'pronto' && isDelivery ? 'Saiu para Entrega' :
                                 fulfillment === 'retirada' ? 'Confirmar Retirada' : 'Confirmar Entrega'}
                         </button>
-                    )}
-                    {dispatchBlocked && !assigning && (
-                        <p className="col-span-7 text-xs text-slate-600 dark:text-slate-300">{DRIVER_REQUIRED_MESSAGE}</p>
                     )}
                 </div>
             )}
