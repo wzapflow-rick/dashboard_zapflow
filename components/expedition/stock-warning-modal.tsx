@@ -10,7 +10,8 @@ const formatQuantity = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 4
 interface StockWarningModalProps {
     isOpen: boolean;
     onClose: () => void;
-    onConfirm: () => void;
+    canReplenish: boolean;
+    onEdit?: () => void;
     shortages: FaltaInsumo[];
     orderId: number;
     cliente: {
@@ -19,7 +20,7 @@ interface StockWarningModalProps {
     } | null;
 }
 
-export default function StockWarningModal({ isOpen, onClose, onConfirm, shortages, orderId, cliente }: StockWarningModalProps) {
+export default function StockWarningModal({ isOpen, onClose, canReplenish, onEdit, shortages, orderId, cliente }: StockWarningModalProps) {
     if (!isOpen) return null;
 
     const handleWhatsApp = () => {
@@ -94,24 +95,25 @@ export default function StockWarningModal({ isOpen, onClose, onConfirm, shortage
                         <div className="flex items-start gap-3 p-4 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-700 rounded-2xl text-left">
                             <AlertCircle className="size-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                             <p className="text-xs text-amber-700 dark:text-amber-300 leading-relaxed font-medium">
-                                Avançar para preparo não repõe os insumos. Se ainda faltar saldo na baixa, a finalização pode ser bloqueada.
+                                {canReplenish || onEdit
+                                    ? 'O pedido fica na etapa atual. Reponha o insumo ou ajuste o pedido antes de começar o preparo.'
+                                    : 'O pedido ficou na etapa atual. Peça ao responsável da loja para repor o insumo ou ajustar o pedido.'}
                             </p>
                         </div>
                     </div>
 
                     <div className="p-6 bg-slate-50 dark:bg-zinc-800 border-t border-slate-100 dark:border-zinc-700 flex flex-col gap-3 sm:flex-row">
-                        <button
-                            onClick={onClose}
-                            className="flex-1 px-4 py-3 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-slate-300 font-bold rounded-xl hover:bg-slate-50 dark:hover:bg-zinc-800 transition-all text-sm uppercase tracking-wider"
-                        >
-                            Cancelar
+                        <button type="button" onClick={onClose} className="flex-1 px-3 py-3 rounded-xl border text-sm font-bold">
+                            Voltar ao pedido
                         </button>
-                        <button
-                            type="button" onClick={onConfirm}
-                            className="flex-1 px-4 py-3 bg-red-600 text-white font-bold rounded-xl hover:bg-red-700 transition-all shadow-lg shadow-red-600/20 text-sm uppercase tracking-wider"
-                        >
-                            Avançar para preparo
-                        </button>
+                        {onEdit && <button type="button" onClick={onEdit} className="flex-1 px-3 py-3 rounded-xl border text-sm font-bold">
+                            Editar pedido
+                        </button>}
+                        {canReplenish && <a href="/dashboard/insumos" target="_blank" rel="noopener noreferrer"
+                            className="flex-1 px-3 py-3 rounded-xl bg-blue-700 text-white text-center text-sm font-bold"
+                            aria-label="Repor insumo (abre em outra aba)">
+                            Repor insumo
+                        </a>}
                     </div>
                 </motion.div>
             </div>

@@ -5,7 +5,7 @@ import { Search, Printer, RefreshCw, CloudOff, Cloud, Keyboard } from 'lucide-re
 import dynamic from 'next/dynamic';
 import { KanbanColumn } from '@/components/expedition/kanban-column';
 import { DRIVER_INVALID_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_CHANGED_MESSAGE, ORDER_NOT_READY_MESSAGE, getOrderFulfillment, isOrderOnRoute, nextExpeditionStatus } from '@/lib/order-fulfillment';
-import { cancelOrderFromExpedition, getOrders, updateOrderStatus, verificarEstoqueDoPedido, type FaltaInsumo } from '@/app/actions/orders';
+import { cancelOrderFromExpedition, getOrders, prepareOrderFromExpedition, updateOrderStatus, verificarEstoqueDoPedido, type FaltaInsumo } from '@/app/actions/orders';
 import { checkExpeditionPix } from '@/app/actions/mercadopago';
 // O ticket precisa estar carregado junto com o painel para abrir mesmo sem rede.
 import PrintModal from '@/components/expedition/print-modal';
@@ -23,6 +23,7 @@ import { useActionFeedback } from '@/components/ui/action-feedback';
 import { ContextualBanner } from '@/components/ui/contextual-banner';
 import { getOnboardingStatus, type OnboardingStatus } from '@/app/actions/onboarding-status';
 import { PAYMENT_SETTINGS_URL } from '@/lib/payment-setup-status';
+import { CARD_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-card';
 import { PIX_AWAITING_PROVIDER_MESSAGE } from '@/lib/integrated-pix';
 import { EARLY_SCHEDULE_MESSAGE, scheduledOrderMoveError, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
 
@@ -82,7 +83,8 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
   const [isStockModalOpen, setIsStockModalOpen] = useState(false);
   const [stockShortages, setStockShortages] = useState<FaltaInsumo[]>([]);
   const [stockClient, setStockClient] = useState<{ nome: string, telefone: string } | null>(null);
-  const [pendingMove, setPendingMove] = useState<{ id: number, nextStatus: string } | null>(null);
+  const [stockOrderId, setStockOrderId] = useState<number | null>(null);
+  const [stockPermissions, setStockPermissions] = useState({ canReplenish: false, canEdit: false });
   const [isOrderCreatorOpen, setIsOrderCreatorOpen] = useState(false);
   const [isDetailsOpen, setIsDetailsOpen] = useState(false);
   const [selectedOrderForDetails, setSelectedOrderForDetails] = useState<any>(null);
@@ -264,27 +266,28 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
       playNotificationSound();
     }
 
-    // VALIDAÇÃO DE ESTOQUE: Se estiver indo para "preparando"
-    if (nextStatus === 'preparando') {
-      try {
-        const validation = await verificarEstoqueDoPedido(orderId);
-        if (!validation.hasEnough) {
-          setStockShortages(validation.shortages);
-          setStockClient(
-            validation.cliente
-              ? { nome: validation.cliente.nome ?? '', telefone: validation.cliente.telefone ?? '' }
-              : null,
-          );
-          setPendingMove({ id: orderId, nextStatus });
-          setIsStockModalOpen(true);
-          return;
-        }
-      } catch (err) {
-        console.error('Erro ao validar estoque:', err);
-      }
-    }
+    if (nextStatus === 'preparando' && !(await checkPreparationStock(orderId))) return;
 
     await executeMove(orderId, nextStatus, currentStatus === 'agendado');
+  };
+
+  const checkPreparationStock = async (orderId: number) => {
+    try {
+      const validation = await verificarEstoqueDoPedido(orderId);
+      if (validation.ok && validation.hasEnough) return true;
+      if (validation.ok) {
+        setStockShortages(validation.shortages);
+        setStockClient(validation.cliente ? { nome: validation.cliente.nome ?? '', telefone: validation.cliente.telefone ?? '' } : null);
+        setStockPermissions({ canReplenish: validation.canReplenish, canEdit: validation.canEdit });
+        setStockOrderId(orderId);
+        setIsStockModalOpen(true);
+        return false;
+      }
+    } catch (err) {
+      console.error('Erro ao validar estoque:', err);
+    }
+    showError('Não foi possível conferir os insumos. Tente novamente antes de preparar.');
+    return false;
   };
 
   const executeMove = async (orderId: number, nextStatus: string, releasingSchedule = false) => {
@@ -299,14 +302,27 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
 
     try {
       // Só mostra o pedido na próxima coluna após a confirmação do servidor.
-      await updateOrderStatus(orderId, nextStatus);
+      if (nextStatus === 'preparando') {
+        const result = await prepareOrderFromExpedition(orderId);
+        if (!result.ok) {
+          if (result.reason === 'stock_unavailable') {
+            showError('Não foi possível conferir os insumos. Tente novamente antes de preparar.');
+          } else if (await checkPreparationStock(orderId)) {
+            showError('O estoque mudou durante a atualização. Tente novamente.');
+          }
+          void loadOrders();
+          return;
+        }
+      } else {
+        await updateOrderStatus(orderId, nextStatus);
+      }
       setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: nextStatus } : o));
 
       // Feedback visual flutuante
       showSuccess(releasingSchedule ? 'Pedido agendado liberado' : statusMessages[nextStatus] || 'Status atualizado');
     } catch (err) {
       console.error('Erro ao mover pedido:', err);
-      showError(err instanceof Error && [PIX_AWAITING_PROVIDER_MESSAGE, EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE,
+      showError(err instanceof Error && [PIX_AWAITING_PROVIDER_MESSAGE, CARD_AWAITING_PROVIDER_MESSAGE, EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE,
         DRIVER_INVALID_MESSAGE, ORDER_COMPLETION_MESSAGE, ORDER_NOT_READY_MESSAGE, ORDER_CHANGED_MESSAGE].some(message => err.message.startsWith(message))
         ? err.message
         : 'Erro ao mover pedido');
@@ -634,22 +650,23 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
         />
       )}
 
-      {isStockModalOpen && (
+      {isStockModalOpen && stockOrderId != null && (
         <StockWarningModal
           isOpen={isStockModalOpen}
           onClose={() => {
             setIsStockModalOpen(false);
-            setPendingMove(null);
+            setStockOrderId(null);
           }}
-          onConfirm={() => {
-            if (pendingMove) {
-              executeMove(pendingMove.id, pendingMove.nextStatus);
-            }
+          canReplenish={stockPermissions.canReplenish}
+          onEdit={stockPermissions.canEdit ? () => {
+            const order = orders.find(o => o.id === stockOrderId);
             setIsStockModalOpen(false);
-            setPendingMove(null);
-          }}
+            setStockOrderId(null);
+            if (order && ['pendente', 'preparando'].includes(order.status)) openEditModal(order);
+            else showError('O pedido mudou. Recarregue o quadro e tente novamente.');
+          } : undefined}
           shortages={stockShortages}
-          orderId={pendingMove?.id || 0}
+          orderId={stockOrderId}
           cliente={stockClient}
         />
       )}

@@ -348,6 +348,12 @@ export function OrderCard({ order, columnId, onOpenPrintModal, onMoveOrder, onRe
                 </div>
             </div>
 
+            {order.cartao_online_aprovado && (
+                <p className="rounded-lg bg-green-50 px-3 py-2 text-sm font-semibold text-green-800 dark:bg-green-950 dark:text-green-200">
+                    Cartão online: aprovado pelo Mercado Pago
+                </p>
+            )}
+
             {pixCopy && (
                 <div className={cn(
                     'rounded-md px-2.5 py-1.5 text-xs',

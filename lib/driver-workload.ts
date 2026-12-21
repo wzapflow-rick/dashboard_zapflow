@@ -1,3 +1,4 @@
+import { assertCanMoveOrderWithCard } from '@/lib/integrated-card';
 import type { PoolClient } from 'pg';
 import { assertCanCancelOrderWithPix } from '@/lib/integrated-pix';
 import { pg } from '@/lib/postgres';
@@ -78,6 +79,7 @@ export async function cancelDriverOrder(orderId: number, empresaId: Id, motivo?:
 
 // Uma aba antiga não pode reabrir um pedido terminal e repetir a conclusão.
 export async function updateOpenOrderStatus(order: PedidoRow, next: string) {
+  assertCanMoveOrderWithCard(order, next);
   const { rows: [updated] } = await pg.query<PedidoRow>(
     `UPDATE pedidos SET status = $3 WHERE id = $1 AND empresa_id = $2
        AND status = $4 AND status NOT IN ('finalizado', 'cancelado')

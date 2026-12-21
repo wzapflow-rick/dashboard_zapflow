@@ -233,3 +233,16 @@ test.each(['delivery', 'retirada', 'mesa'])('Ver detalhes consulta o pedido fina
     expect(print).not.toHaveBeenCalled();
     expect(select).not.toHaveBeenCalled();
 });
+
+test('cartão online imediato aguarda Mercado Pago sem confirmação manual', () => {
+    renderOrder({ forma_pagamento: 'cartao', aguarda_cartao_online: true });
+    expect(screen.getByText('Aguardando confirmação do cartão pelo Mercado Pago.')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Confirmar Pagamento' })).not.toBeInTheDocument();
+});
+
+test('cartão fora do ZapFlash já aparece em Novos Pedidos, sem status de aprovação', () => {
+    renderOrder({ forma_pagamento: 'cartao', status: 'pendente' }, 'pendente');
+    expect(screen.getByRole('button', { name: 'Mover para Preparando' })).toBeEnabled();
+    expect(screen.queryByText(/Mercado Pago/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Confirmar Pagamento' })).not.toBeInTheDocument();
+});

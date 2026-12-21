@@ -1,5 +1,6 @@
 'use server';
 
+import { assertCanMoveOrderWithCard, isIntegratedCardApproved, isWaitingForCardConfirmation } from '@/lib/integrated-card';
 import { customerPhoneIdentity } from '@/lib/customer-phone';
 import { randomUUID } from 'node:crypto';
 import { revalidatePath } from 'next/cache';
@@ -39,12 +40,15 @@ import {
   type PedidoRow,
   parsePedidoItens,
 } from '@/lib/types/domain';
-import { readReservedUsage, stockFreeForOrder } from '@/lib/order-stock-reservation';
+import { readReservedUsage, roundReservation, stockFreeForOrder } from '@/lib/order-stock-reservation';
 import { CheckoutStockError, reservePublicOrderStock } from '@/lib/public-checkout-stock';
+import type { PoolClient } from 'pg';
+import { EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
 import { collectOrderStock } from '@/lib/order-completion-effects';
 import { normalizeNativeOrderStockItems } from '@/lib/native-order-stock-items';
 import { ORDER_CREATED_INSTANT } from '@/lib/order-date-sql';
 import { getExpeditionCacheScope } from '@/lib/expedition-cache';
+import { isKitchenReadyForWork, nextKitchenStatus } from '@/lib/kitchen-orders';
 import { MANUAL_ORDER_CHANNEL } from '@/lib/expedition-item-components';
 import { getExpeditionOrderOrigin, type ExpeditionOrderOrigin } from '@/lib/expedition-order-origin';
 
@@ -73,6 +77,8 @@ export interface OrderWithClient {
     aguarda_confirmacao_pix: boolean;
     status_pix_expedicao: ExpeditionPixStatus | null;
     aguarda_cartao_agendado: boolean;
+    aguarda_cartao_online?: boolean;
+    cartao_online_aprovado?: boolean;
     data_agendamento: string | null;
     agendamento_liberado: boolean;
     entregador_id: PedidoRow['entregador_id'];
@@ -122,14 +128,8 @@ export async function getPendingOrderIds(): Promise<number[] | null> {
             [user.empresaId]
         );
 
-        return rows.filter(order => {
-            if (isWaitingForPixConfirmation(order)) return false;
-            // Pedido legado com cobrança de cartão vinculada, mas ainda não aprovada.
-            // Cartão pago na entrega não tem ID do provedor e continua elegível.
-            return !(order.origem === 'cardapio_publico'
-                && (order.forma_pagamento || order.tipo_pagamento) === 'cartao'
-                && order.payment_id && order.status_pagamento !== 'aprovado');
-        }).map(order => Number(order.id));
+        return rows.filter(order => !isWaitingForPixConfirmation(order) && !isWaitingForCardConfirmation(order))
+            .map(order => Number(order.id));
     } catch (error) {
         console.error('[Orders] Erro ao buscar pedidos pendentes:', error);
         return null; // Não confundir uma falha com uma lista vazia bem-sucedida.
@@ -139,7 +139,7 @@ export async function getPendingOrderIds(): Promise<number[] | null> {
 export async function getOrders(expeditionCacheScope?: string): Promise<OrderWithClient[]> {
     try {
         const user = await getMe();
-        if (!user?.empresaId || (expeditionCacheScope !== undefined &&
+        if (!user?.empresaId || user.role === 'cozinheiro' || (expeditionCacheScope !== undefined &&
             expeditionCacheScope !== getExpeditionCacheScope(user))) throw new Error('Não autorizado');
 
         const { rows: orders } = await pg.query<PedidoRow & {
@@ -199,6 +199,8 @@ export async function getOrders(expeditionCacheScope?: string): Promise<OrderWit
                 data_agendamento: order.horario_agendado,
                 agendamento_liberado: order.agendamento_liberado,
                 aguarda_cartao_agendado: isUnpaidScheduledCard(order),
+                aguarda_cartao_online: isWaitingForCardConfirmation(order),
+                cartao_online_aprovado: isIntegratedCardApproved(order),
                 valor_total: order.valor_total,
                 subtotal: order.subtotal ?? null,
                 taxa_entrega: order.taxa_entrega ?? null,
@@ -246,7 +248,7 @@ export async function createManualOrder(data: {
     valor_total: number;
 }) {
     try {
-        const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
+        const user = await requireRole(['admin', 'gerente', 'atendente']);
 
         const attempt = orderAttempt(Number(user.empresaId), data.chaveReenvio, {
             canal: MANUAL_ORDER_CHANNEL,
@@ -305,6 +307,10 @@ export async function updateOrderStatus(id: number, status: string, motivo?: str
             throw new Error(`Dados inválidos: ${errorMsg}`);
         }
 
+        if (user.role === 'cozinheiro' && status !== 'preparando' && status !== 'pronto') {
+            throw new Error('Ação indisponível para a cozinha.');
+        }
+
         const now = Date.now();
         const attemptKey = `${user.empresaId}:order_update`;
         const attempt = orderUpdateAttempts.get(attemptKey);
@@ -325,9 +331,18 @@ export async function updateOrderStatus(id: number, status: string, motivo?: str
             throw new Error('Acesso negado: Pedido não pertence a esta empresa');
         }
 
+        if (user.role === 'cozinheiro' &&
+            (!isKitchenReadyForWork(orderData) || nextKitchenStatus(orderData.status) !== status)) {
+            throw new Error('Ação indisponível para a cozinha.');
+        }
         assertCanMoveOrderWithPix(orderData, status);
+        if (!needsScheduleGuard(orderData, status)) assertCanMoveOrderWithCard(orderData, status);
 
-        const result = (status === 'pronto' || status === 'entrega' || status === 'finalizado')
+        const stockGuardEnabled = status === 'preparando' &&
+            isControleEstoqueAtivo(await pg.findById<EmpresaEstoqueRow>('empresas', user.empresaId) ?? null);
+        const result = stockGuardEnabled
+            ? await prepareWithStock(orderData, user.empresaId)
+            : (status === 'pronto' || status === 'entrega' || status === 'finalizado')
             ? await moveOrderFulfillment(orderData, status)
             : orderData.tipo_entrega === 'mesa' && orderData.comanda_id != null
             ? await withTableOrderTransaction(async (client) => {
@@ -370,11 +385,21 @@ export async function updateOrderStatus(id: number, status: string, motivo?: str
         revalidatePath('/dashboard/customers');
         if (status === 'finalizado') revalidatePath('/dashboard/insumos');
         if (orderData.tipo_entrega === 'mesa') revalidatePath('/dashboard/mesas');
-        return result;
+        return user.role === 'cozinheiro' ? { id, status } : result;
     } catch (error) {
-        if (error instanceof PixCancellationBlocked) throw error;
+        if (error instanceof PixCancellationBlocked || error instanceof CheckoutStockError) throw error;
         console.error('API Error:', error);
         throw new Error(getErrorMessage(error, 'Failed to update order status'));
+    }
+}
+
+export async function prepareOrderFromExpedition(id: number) {
+    try {
+        await updateOrderStatus(id, 'preparando');
+        return { ok: true } as const;
+    } catch (error) {
+        if (error instanceof CheckoutStockError) return { ok: false, reason: error.reason } as const;
+        throw error;
     }
 }
 
@@ -388,52 +413,84 @@ export async function cancelOrderFromExpedition(id: number, motivo: string) {
     }
 }
 
+async function preparationStock(order: PedidoRow, client?: PoolClient) {
+    const required = readReservedUsage(order.estoque_reservado)
+        ?? roundReservation(await collectOrderStock(order, client, true));
+    const shortages: FaltaInsumo[] = [];
+    if (required.size) {
+        const ids = [...required.keys()];
+        const available = await stockFreeForOrder(order, ids, client);
+        const query = 'SELECT id, nome, unidade_medida FROM insumos WHERE empresa_id = $1 AND id = ANY($2::int[]) ORDER BY id';
+        type Ingredient = { id: number; nome: string; unidade_medida: string };
+        const params = [order.empresa_id, ids];
+        const { rows } = client ? await client.query<Ingredient>(query, params) : await pg.query<Ingredient>(query, params);
+        const ingredients = new Map(rows.map(row => [Number(row.id), row]));
+        for (const [insumoId, necessario] of required) {
+            const balance = available.get(insumoId);
+            const disponivel = balance ? Math.max(0, balance.physical - balance.reservedByOthers) : 0;
+            const ingredient = ingredients.get(insumoId);
+            if (necessario - disponivel > 1e-8 || !ingredient) {
+                shortages.push({ insumoId, nome: ingredient?.nome ?? 'Insumo indisponível',
+                    necessario, disponivel, faltando: Math.max(0, necessario - disponivel),
+                    unidade: ingredient?.unidade_medida ?? '' });
+            }
+        }
+    }
+    return { required, shortages };
+}
+
+async function prepareWithStock(previous: PedidoRow, empresaId: PedidoRow['empresa_id']) {
+    return withTableOrderTransaction(async (client) => {
+        const order = await lockOrderForEdit(client, previous.id, empresaId);
+        if (order.status !== previous.status || order.status_pagamento !== previous.status_pagamento
+            || ['cancelado', 'finalizado'].includes(order.status)) {
+            throw new Error('O pedido mudou. Confira o status e tente novamente.');
+        }
+        assertCanMoveOrderWithPix(order, 'preparando');
+        if (isUnpaidScheduledCard(order)) throw new Error(SCHEDULED_PAYMENT_PENDING_MESSAGE);
+        assertCanMoveOrderWithCard(order, 'preparando');
+        const { required, shortages } = await preparationStock(order, client);
+        if (shortages.length) throw new CheckoutStockError('stock_insufficient');
+
+        // Insumos e pedido ficam travados até gravar a reserva e a etapa juntos.
+        const snapshot = order.estoque_reservado ?? (required.size ? Object.fromEntries(required) : null);
+        const guard = needsScheduleGuard(order, 'preparando') ? ` AND ${SCHEDULE_ALLOWS_OPERATION}` : '';
+        const { rows: [saved] } = await client.query<PedidoRow>(
+            `UPDATE pedidos SET status = 'preparando', estoque_reservado = $3::jsonb
+             WHERE id = $1 AND empresa_id = $2${guard} RETURNING *`,
+            [order.id, empresaId, snapshot == null ? null : JSON.stringify(snapshot)],
+        );
+        if (!saved) throw new Error(EARLY_SCHEDULE_MESSAGE);
+        await syncOrderComanda(client, saved);
+        return saved;
+    });
+}
+
 export async function verificarEstoqueDoPedido(orderId: number) {
     try {
-        const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
-
+        const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
         const order = await pg.findById<PedidoRow>(PEDIDOS_TABLE, orderId);
         if (!order || Number(order.empresa_id) !== Number(user.empresaId)) {
             throw new Error('Pedido não encontrado ou acesso negado');
         }
-        const required = readReservedUsage(order.estoque_reservado) ?? await collectOrderStock(order);
-        const shortages: FaltaInsumo[] = [];
-        if (required.size) {
-            const ids = [...required.keys()];
-            const [available, { rows }] = await Promise.all([
-                stockFreeForOrder(order, ids),
-                pg.query<{ id: number; nome: string; unidade_medida: string }>(
-                    'SELECT id, nome, unidade_medida FROM insumos WHERE empresa_id = $1 AND id = ANY($2::int[]) ORDER BY id',
-                    [user.empresaId, ids],
-                ),
-            ]);
-            for (const row of rows) {
-                const necessario = required.get(row.id) ?? 0;
-                const balance = available.get(row.id);
-                const disponivel = Math.max(0, balance ? balance.physical - balance.reservedByOthers : 0);
-                if (necessario > disponivel) {
-                    shortages.push({ insumoId: row.id, nome: row.nome, necessario, disponivel,
-                        faltando: necessario - disponivel, unidade: row.unidade_medida });
-                }
-            }
-        }
-
+        const enabled = isControleEstoqueAtivo(await pg.findById<EmpresaEstoqueRow>('empresas', user.empresaId) ?? null);
+        const { shortages } = enabled ? await preparationStock(order) : { shortages: [] };
         return {
-            hasEnough: shortages.length === 0,
-            shortages,
-            cliente: { nome: order.cliente_nome, telefone: order.telefone_cliente }
-        };
+            ok: true, hasEnough: shortages.length === 0, shortages,
+            canReplenish: user.role === 'admin',
+            canEdit: user.role !== 'cozinheiro',
+            cliente: user.role === 'cozinheiro' ? null : { nome: order.cliente_nome, telefone: order.telefone_cliente },
+        } as const;
     } catch (error) {
         console.error('Erro ao verificar estoque do pedido:', error);
-        return { hasEnough: true, shortages: [] };
+        return { ok: false, hasEnough: false } as const;
     }
 }
 
 export async function getOrderById(id: number) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         const order = await pg.findById<PedidoRow>(PEDIDOS_TABLE, id);
 
@@ -451,7 +508,7 @@ export async function getOrderById(id: number) {
 export async function getOrdersForReport(startDate: string, endDate: string) {
     try {
         const user = await getMe();
-        if (!user?.empresaId) throw new Error('Não autorizado');
+        if (!user?.empresaId || user.role === 'cozinheiro') throw new Error('Não autorizado');
 
         // Para filtros de data complexos, usamos raw query
         const data = await pg.raw<PedidoRow>(`
@@ -556,7 +613,7 @@ export async function updateOrderItems(
  */
 export async function addExtraValueToOrder(orderId: number, nome: string, valor: number) {
     try {
-        const user = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
+        const user = await requireRole(['admin', 'gerente', 'atendente']);
         if (!nome?.trim()) throw new Error('Nome do item é obrigatório');
         const centavos = Math.round(valor * 100);
         if (!Number.isSafeInteger(centavos) || centavos <= 0) {

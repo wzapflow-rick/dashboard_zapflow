@@ -263,7 +263,7 @@ type ExpeditionPixCheckResult = {
 // Both checkout and Expedition reconcile the same charge using GET only.
 export async function checkExpeditionPix(orderId: number): Promise<ExpeditionPixCheckResult> {
     try {
-        const { empresaId } = await requireRole(['admin', 'gerente', 'atendente', 'cozinheiro']);
+        const { empresaId } = await requireRole(['admin', 'gerente', 'atendente']);
         if (!empresaId || !Number.isSafeInteger(orderId) || orderId <= 0) return { state: 'unavailable' };
         const readOrder = async () => {
             const { rows: [order] } = await pg.query<PedidoData>(

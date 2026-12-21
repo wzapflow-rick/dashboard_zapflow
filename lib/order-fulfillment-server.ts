@@ -1,3 +1,4 @@
+import { assertCanMoveOrderWithCard } from '@/lib/integrated-card';
 import { applyOrderCompletion } from '@/lib/order-completion-effects';
 import { sendOrderStatusMessage } from '@/lib/whatsapp';
 import type { PoolClient, QueryResultRow } from 'pg';
@@ -43,6 +44,7 @@ async function persistOrderFulfillment(order: PedidoRow, next: FulfillmentStatus
     client ? client.query<T>(sql, values) : pg.query<T>(sql, values);
   assertCanMoveOrderWithPix(order, next);
   if (isUnpaidScheduledCard(order)) throw new Error(SCHEDULED_PAYMENT_PENDING_MESSAGE);
+  assertCanMoveOrderWithCard(order, next);
 
   if (order.data_agendamento != null || order.status === 'agendado') {
     const { rows: [clock] } = await query<{ allowed: boolean }>(

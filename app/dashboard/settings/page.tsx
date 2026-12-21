@@ -12,6 +12,7 @@ import { TimeInput } from '@/components/ui/time-input';
 
 import { getMe } from '@/app/actions/auth';
 import { getCompanyDetails, updateCompany } from '@/app/actions/company';
+import { getLowStockWhatsApp, setLowStockWhatsApp } from '@/app/actions/low-stock-settings';
 import { getDeliveryRates, upsertDeliveryRate, deleteDeliveryRate, saveDeliveryRatesBatch } from '@/app/actions/delivery';
 import { changePassword } from '@/app/actions/security';
 import { getHorariosFuncionamento, saveHorariosFuncionamento, HorarioItem } from '@/app/actions/horarios';
@@ -72,6 +73,8 @@ export default function SettingsPage() {
   const [loading, setLoading] = React.useState(true);
   const [valorEmbalagem, setValorEmbalagem] = React.useState<number>(0);
   const [inventoryControlEnabled, setInventoryControlEnabled] = React.useState(false);
+  const [savingStockAlert, setSavingStockAlert] = React.useState(false);
+  const [stockAlertPhone, setStockAlertPhone] = React.useState<string | null>(null);
   const [paymentIntegrationEnabled, setPaymentIntegrationEnabled] = React.useState(true);
   const [notifyOrderWhatsappEnabled, setNotifyOrderWhatsappEnabled] = React.useState(false);
   const [savingOrderNotify, setSavingOrderNotify] = React.useState(false);
@@ -106,14 +109,16 @@ export default function SettingsPage() {
   React.useEffect(() => {
     async function loadData() {
       try {
-        const [compData, rates, hoursRes, botConfigData, linkCardapio] = await Promise.all([
+        const [compData, rates, hoursRes, botConfigData, linkCardapio, stockAlertConfig] = await Promise.all([
           getCompanyDetails(),
           getDeliveryRates(),
           getHorariosFuncionamento(),
           getBotConfig(),
-          getCardapioLink()
+          getCardapioLink(),
+          getLowStockWhatsApp(),
         ]);
         setCompany(compData);
+        setStockAlertPhone(stockAlertConfig?.phone ?? null);
         // Normaliza os dados dos bairros para garantir que os campos sejam strings validas
         // A coluna no banco e 'taxa', mas o frontend usa 'valor_taxa'
         const normalizedRates = (rates || []).map((r: any) => ({
@@ -484,11 +489,12 @@ export default function SettingsPage() {
       }
 
       if (activeSection === 'generalRules') {
-        await updateCompany({
+        const saved = await updateCompany({
           cobra_embalagem: packagingFeeEnabled,
           valor_embalagem: valorEmbalagem,
           controle_estoque: inventoryControlEnabled
         });
+        if (saved) setCompany((prev: any) => ({ ...prev, controle_estoque: saved.controle_estoque }));
         toast.success('Regras gerais atualizadas com sucesso!');
         return;
       }
@@ -571,6 +577,20 @@ export default function SettingsPage() {
       toast.error(err.message || 'Não foi possível atualizar a configuração.');
     } finally {
       setSavingPaymentIntegration(false);
+    }
+  };
+
+  const handleStockAlert = async (enabled: boolean) => {
+    if (savingStockAlert) return;
+    setSavingStockAlert(true);
+    try {
+      const saved = await setLowStockWhatsApp(enabled, stockAlertPhone ?? undefined);
+      setCompany((prev: any) => ({ ...prev, notificar_insumo_whatsapp: saved.enabled }));
+      toast.success(enabled ? 'Avisos de estoque baixo ativados.' : 'Avisos de estoque baixo desativados.');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Não foi possível salvar este aviso.');
+    } finally {
+      setSavingStockAlert(false);
     }
   };
 
@@ -1300,6 +1320,35 @@ export default function SettingsPage() {
                         <div className="w-11 h-6 bg-slate-200 dark:bg-zinc-600 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
                       </label>
                     </div>
+                    {typeof company?.notificar_insumo_whatsapp === 'boolean' && stockAlertPhone !== null && (
+                      <div className="space-y-2 border-t border-slate-200 pt-4 dark:border-zinc-700">
+                        <label htmlFor="stock-alert-phone" className="block font-bold">WhatsApp do responsável pelo estoque</label>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Pode ser diferente do telefone do cardápio. Um aviso quando o saldo físico atingir o mínimo. O próximo aviso só sai depois da reposição.
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            id="stock-alert-phone"
+                            type="tel"
+                            className="rounded-lg border bg-transparent px-3 py-2"
+                            placeholder="DDD + número"
+                            value={stockAlertPhone}
+                            onChange={(e) => setStockAlertPhone(e.target.value)}
+                            maxLength={25}
+                          />
+                          <button type="button" className="rounded-lg bg-primary px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                            disabled={savingStockAlert || !company.controle_estoque || !stockAlertPhone.trim()}
+                            onClick={() => void handleStockAlert(true)}>
+                            {company.notificar_insumo_whatsapp ? 'Salvar número' : 'Ativar aviso'}
+                          </button>
+                          {company.notificar_insumo_whatsapp && (
+                            <button type="button" className="rounded-lg border px-3 py-2 text-sm" disabled={savingStockAlert}
+                              onClick={() => void handleStockAlert(false)}>Desativar aviso</button>
+                          )}
+                        </div>
+                        {!company.controle_estoque && <p className="text-xs">Ative e salve o controle de estoque primeiro.</p>}
+                      </div>
+                    )}
                   </div>
 
                   <div className="p-6 bg-slate-50 dark:bg-zinc-800 rounded-2xl border border-slate-100 dark:border-zinc-700 space-y-6">
