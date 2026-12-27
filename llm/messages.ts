@@ -1,4 +1,5 @@
 import { formatarHorarioPedido } from '@/lib/horarios';
+import { formatExpeditionScheduledAt } from '@/lib/expedition-order-time';
 // Mensagens do WhatsApp - ZapFlash
 // Edite as mensagens abaixo conforme necessário
 
@@ -170,6 +171,8 @@ export function getOwnerNewOrderMessage(params: {
   itens?: string;
   pagamento?: string;
   observacoes?: string;
+  agendadoPara?: string | null;
+  pagamentoConfirmado?: boolean;
 }): string {
   const {
     orderId,
@@ -181,24 +184,38 @@ export function getOwnerNewOrderMessage(params: {
     itens,
     pagamento,
     observacoes,
+    agendadoPara,
+    pagamentoConfirmado,
   } = params;
 
   const totalFmt = total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
   const tipoEntrega = isDelivery ? '🛵 Entrega' : '🏪 Retirada no local';
 
-  let msg = `🔔 *Novo pedido recebido!*\n\n`;
+  const agendado = agendadoPara != null;
+  const horario = agendado ? formatExpeditionScheduledAt(agendadoPara) : null;
+  let msg = agendado ? `📅 *Novo pedido agendado!*\n\n` : `🔔 *Novo pedido recebido!*\n\n`;
   msg += `📋 *Pedido #${orderId}*\n`;
   msg += `👤 *Cliente:* ${clienteNome || 'Não informado'}\n`;
   if (clienteTelefone) msg += `📱 *Telefone:* ${clienteTelefone}\n`;
   msg += `\n${tipoEntrega}\n`;
+  if (agendado) msg += `🕐 *${isDelivery ? 'Entrega agendada' : 'Retirada agendada'}:* ${horario || 'Confira o horário na Expedição'}\n`;
   if (isDelivery && endereco) msg += `📍 *Endereço:* ${endereco}\n`;
 
   if (itens && itens.trim()) {
     msg += `\n🧾 *Itens:*\n${itens}\n`;
   }
 
-  if (pagamento) msg += `\n💳 *Pagamento:* ${pagamento}\n`;
-  if (observacoes && observacoes.trim()) msg += `📝 *Obs.:* ${observacoes}\n`;
+  const statusPagamento = agendado && pagamentoConfirmado !== undefined
+    ? (pagamentoConfirmado ? ' (confirmado)' : ' (a confirmar pela loja)') : '';
+  if (pagamento) msg += `\n💳 *Pagamento:* ${pagamento}${statusPagamento}\n`;
+  // O checkout grava o dia/horário e endereço nas observações para outros consumidores.
+  // No aviso de agendamento eles já aparecem acima; não repita as linhas geradas.
+  const obs = agendado && observacoes
+    ? observacoes.split('\n').filter(line =>
+        !(horario && line === `📅 Agendado para: ${horario}`) &&
+        !(isDelivery && endereco && line === `📍 Endereço: ${endereco}`)).join('\n')
+    : observacoes;
+  if (obs && obs.trim()) msg += `📝 *Obs.:* ${obs}\n`;
 
   msg += `\n💰 *Total: ${totalFmt}*`;
 

@@ -1,4 +1,5 @@
 import { pg } from '@/lib/postgres';
+import { sendOwnerNewOrderMessage } from '@/lib/whatsapp';
 import { confirmPublicOrderPayment } from '@/lib/order-payment-confirmation';
 import { createPublicOrder, hasPixPaymentConfirmation, updateOrderStatusPublic } from './public-orders';
 import { updateOrderStatus } from './orders';
@@ -150,4 +151,27 @@ test('o cliente não recebe confirmação pelo status do Kanban; depois da aprov
     expect(await hasPixPaymentConfirmation(7, '95df2ec8-85eb-4773-8e6f-ecb6ee5d3a20')).toBe(true);
     await updateOrderStatus(7, 'preparando');
     expect(query).toHaveBeenCalledWith(expect.stringContaining('UPDATE pedidos SET status'), [7, 1, 'preparando', 'pendente', expect.any(String)]);
+});
+
+test.each(['pix', 'cartao'] as const)('pagamento integrado %s confirma e avisa uma única vez com dados do agendamento', async (forma_pagamento) => {
+    find.mockResolvedValue({ id: 1, notificar_pedido_whatsapp: true, telefone_loja: '11911111111' });
+    const saved = { ...publicPix, forma_pagamento, status: 'agendado', status_pagamento: 'aprovado', horario_agendado: '2026-12-28 09:00:00',
+        cliente_nome: 'Cliente QA', telefone_cliente: '11900000000', tipo_entrega: 'delivery', endereco_entrega: 'Rua QA, 10',
+        itens: JSON.stringify([{ nome: 'Combo', quantidade: 2, preco: 25 }]), valor_total: 50, observacoes: 'Sem cebola' };
+    query.mockResolvedValueOnce({ rows: [saved] }).mockResolvedValueOnce({ rows: [] });
+    expect(await confirmPublicOrderPayment(7, 1, '001')).toBe(true);
+    expect(await confirmPublicOrderPayment(7, 1, '001')).toBe(false);
+    expect(sendOwnerNewOrderMessage).toHaveBeenCalledTimes(1);
+    expect(sendOwnerNewOrderMessage).toHaveBeenCalledWith(expect.objectContaining({
+        ownerPhone: '11911111111', orderId: 7, agendadoPara: saved.horario_agendado,
+        pagamentoConfirmado: true, isDelivery: true, endereco: 'Rua QA, 10', total: 50,
+        pagamento: forma_pagamento === 'pix' ? 'PIX' : 'Cartão', observacoes: 'Sem cebola',
+        itens: [{ nome: 'Combo', quantidade: 2, preco: 25 }],
+    }));
+});
+
+test('confirmação tardia de agendamento cancelado não envia aviso ao lojista', async () => {
+    query.mockResolvedValue({ rows: [{ ...publicPix, status: 'cancelado', horario_agendado: '2026-12-28 09:00:00' }] });
+    expect(await confirmPublicOrderPayment(7, 1)).toBe(true);
+    expect(sendOwnerNewOrderMessage).not.toHaveBeenCalled();
 });

@@ -90,6 +90,9 @@ export async function confirmPublicOrderPayment(orderId: number, scopedEmpresaId
           itens,
           pagamento: pagamentoLabel[formaPagamento] || formaPagamento,
           observacoes: String(order.observacoes || ''),
+          agendadoPara: order.horario_agendado != null || order.status === 'agendado'
+            ? String(order.horario_agendado || '') : null,
+          pagamentoConfirmado: true,
         }).catch((error) => console.error('[OrderPayment] Falha no WhatsApp de novo pedido ao lojista:', error)),
       );
     }
