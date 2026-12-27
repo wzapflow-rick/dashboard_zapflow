@@ -46,7 +46,7 @@ import type { PoolClient } from 'pg';
 import { EARLY_SCHEDULE_MESSAGE, SCHEDULED_PAYMENT_PENDING_MESSAGE } from '@/lib/scheduled-order-messages';
 import { collectOrderStock } from '@/lib/order-completion-effects';
 import { normalizeNativeOrderStockItems } from '@/lib/native-order-stock-items';
-import { ORDER_CREATED_INSTANT } from '@/lib/order-date-sql';
+import { EXPEDITION_ORDER_IS_OLD, ORDER_CREATED_INSTANT } from '@/lib/order-date-sql';
 import { getExpeditionCacheScope } from '@/lib/expedition-cache';
 import { isKitchenReadyForWork, nextKitchenStatus } from '@/lib/kitchen-orders';
 import { MANUAL_ORDER_CHANNEL } from '@/lib/expedition-item-components';
@@ -81,6 +81,7 @@ export interface OrderWithClient {
     cartao_online_aprovado?: boolean;
     data_agendamento: string | null;
     agendamento_liberado: boolean;
+    antigo_expedicao?: boolean;
     entregador_id: PedidoRow['entregador_id'];
     itens: PedidoRow['itens'];
     cupom_id: PedidoRow['cupom_id'];
@@ -123,7 +124,7 @@ export async function getPendingOrderIds(): Promise<number[] | null> {
         const rows = await pg.raw<PendingPayment>(
             `SELECT id, origem, forma_pagamento, tipo_pagamento, status, status_pagamento, payment_id
              FROM "${PEDIDOS_TABLE}"
-             WHERE empresa_id = $1 AND status = 'pendente' AND ${SCHEDULE_ALLOWS_OPERATION}
+             WHERE empresa_id = $1 AND status = 'pendente' AND ${SCHEDULE_ALLOWS_OPERATION} AND NOT ${EXPEDITION_ORDER_IS_OLD}
              ORDER BY id DESC`,
             [user.empresaId]
         );
@@ -143,13 +144,14 @@ export async function getOrders(expeditionCacheScope?: string): Promise<OrderWit
             expeditionCacheScope !== getExpeditionCacheScope(user))) throw new Error('Não autorizado');
 
         const { rows: orders } = await pg.query<PedidoRow & {
-            horario_agendado: string | null; agendamento_liberado: boolean; criado_instante: Date | null; ticket_empresa_nome: string | null;
+            horario_agendado: string | null; agendamento_liberado: boolean; antigo_expedicao: boolean; criado_instante: Date | null; ticket_empresa_nome: string | null;
         }>(
             `SELECT p.*, p.data_agendamento::text AS horario_agendado,
                ${SCHEDULE_ALLOWS_OPERATION} AS agendamento_liberado,
                ${ORDER_CREATED_INSTANT} AS criado_instante,
+               ${EXPEDITION_ORDER_IS_OLD} AS antigo_expedicao,
                (SELECT NULLIF(BTRIM(e.nome_fantasia), '') FROM empresas e WHERE e.id = $1) AS ticket_empresa_nome
-             FROM pedidos p WHERE p.empresa_id = $1 ORDER BY p.id DESC LIMIT 1000`,
+             FROM pedidos p WHERE p.empresa_id = $1 ORDER BY antigo_expedicao ASC, p.id DESC LIMIT 1000`,
             [user.empresaId],
         );
 
@@ -198,6 +200,7 @@ export async function getOrders(expeditionCacheScope?: string): Promise<OrderWit
                     ? 'agendado' : order.status,
                 data_agendamento: order.horario_agendado,
                 agendamento_liberado: order.agendamento_liberado,
+                antigo_expedicao: order.antigo_expedicao,
                 aguarda_cartao_agendado: isUnpaidScheduledCard(order),
                 aguarda_cartao_online: isWaitingForCardConfirmation(order),
                 cartao_online_aprovado: isIntegratedCardApproved(order),

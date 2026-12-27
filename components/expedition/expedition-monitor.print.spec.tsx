@@ -361,3 +361,26 @@ test('detalhes abertos acompanham a confirmação e não reutilizam o estado ant
   expect(await screen.findByText('Live: confirmado')).toBeInTheDocument();
   expect(screen.queryByText('Indisponível')).not.toBeInTheDocument();
 });
+
+test('pedidos antigos ficam em consulta separada sem perder status e podem ser pesquisados', async () => {
+  jest.mocked(getOrders).mockResolvedValueOnce([
+    { id: 101, status: 'agendado', nome_cliente: 'Agendamento QA antigo', antigo_expedicao: true },
+    { id: 102, status: 'finalizado', nome_cliente: 'Concluído QA antigo', antigo_expedicao: true },
+    { id: 103, status: 'agendado', nome_cliente: 'Agendamento QA futuro', antigo_expedicao: false },
+    { id: 104, status: 'pendente', nome_cliente: 'Pedido QA recente', antigo_expedicao: false },
+  ] as never);
+  render(<ExpeditionMonitor cacheScope="loja-qa" />);
+  expect(await screen.findByRole('button', { name: 'Pedido QA recente' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Agendamento QA futuro' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Agendamento QA antigo' })).not.toBeInTheDocument();
+  expect(screen.getByText(/1 antigo.*conferência/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Ver antigos (2)' }));
+  expect(screen.getByRole('button', { name: 'Agendamento QA antigo' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Concluído QA antigo' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Pedido QA recente' })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByPlaceholderText('Buscar pedido...'), { target: { value: 'Agendamento' } });
+  expect(screen.queryByRole('button', { name: 'Concluído QA antigo' })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Voltar à expedição' }));
+  expect(screen.getByRole('button', { name: 'Agendamento QA futuro' })).toBeInTheDocument();
+  expect(updateOrderStatus).not.toHaveBeenCalled();
+});
