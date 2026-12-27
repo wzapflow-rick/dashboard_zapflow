@@ -140,7 +140,6 @@ export default function DashboardLayout({
           {user && (
             <TrialWarningBanner 
               plano={planAccess.plan} 
-              dataInicio={user.dataInicio || user.created_at} 
               empresaId={user.empresaId} 
             />
           )}

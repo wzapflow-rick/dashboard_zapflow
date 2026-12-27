@@ -460,11 +460,11 @@ Aos 40 pedidos, o painel avisa sobre a renovação opcional. Por R$ 29,90 você 
 Boas vendas!
 — Equipe ZapFlash` : `🎉 Bem-vindo ao ZapFlash, ${nome}!
 
-Sua conta TRIAL foi criada com sucesso — você tem 7 dias GRÁTIS para testar tudo! 🚀
+Sua conta TRIAL foi criada com sucesso — você tem 30 dias GRÁTIS para testar tudo! 🚀
 
 📦 Plano: Parceria (Trial)
 📧 E-mail: ${email}
-⏰ Período: 7 dias grátis
+⏰ Período: 30 dias grátis
 
 🔗 Acesse seu painel:
 ${BASE_URL}
@@ -473,7 +473,7 @@ Agora é só configurar seu cardápio e começar a receber pedidos direto no Wha
 
 💡 Dica rápida: comece criando suas categorias e adicionando seus produtos no menu "Cardápio" — isso já deixa sua loja pronta para vender.
 
-Após os 7 dias, você pode assinar o plano Start por apenas R$ 29,90/mês para continuar usando.
+Após os 30 dias, você pode assinar o plano Start por apenas R$ 29,90/mês para continuar usando.
 
 Qualquer dúvida, estamos por aqui para te ajudar 🤝
 Boas vendas!
