@@ -2472,6 +2472,29 @@ suite('totais de pedidos em PostgreSQL', () => {
     expect(await getPendingOrderIds()).toEqual([87, 86, 83, 81]);
   });
 
+  test('expedição separa pedidos após 96 horas, preserva agendamentos futuros, mesas e dados financeiros', async () => {
+    await pg.query(`
+      INSERT INTO pedidos (id, empresa_id, status, tipo_entrega, forma_pagamento, status_pagamento, criado_em, data_agendamento)
+      VALUES
+        (101, 1, 'agendado', 'delivery', 'pix', 'aprovado', NOW() - INTERVAL '36 days', (NOW() AT TIME ZONE 'America/Sao_Paulo') - INTERVAL '36 days'),
+        (102, 1, 'agendado', 'delivery', 'dinheiro', NULL, NOW() - INTERVAL '8 days', (NOW() AT TIME ZONE 'America/Sao_Paulo') + INTERVAL '1 day'),
+        (103, 1, 'pendente', 'delivery', 'dinheiro', NULL, NOW() - INTERVAL '97 hours', NULL),
+        (104, 1, 'pendente', 'delivery', 'dinheiro', NULL, NOW() - INTERVAL '95 hours', NULL),
+        (105, 1, 'pagamento_pendente', 'delivery', 'pix', 'pending', NOW() - INTERVAL '5 days', NULL),
+        (106, 1, 'finalizado', 'retirada', 'dinheiro', NULL, NOW() - INTERVAL '5 days', NULL),
+        (107, 1, 'pendente', 'mesa', 'dinheiro', NULL, NOW() - INTERVAL '5 days', NULL),
+        (108, 1, 'agendado', 'delivery', 'dinheiro', NULL, NOW() - INTERVAL '8 days', (NOW() AT TIME ZONE 'America/Sao_Paulo') - INTERVAL '2 days'),
+        (109, 2, 'agendado', 'delivery', 'dinheiro', NULL, NOW() - INTERVAL '5 days', NULL)
+    `);
+    const orders = await getOrders();
+    expect(orders.filter(o => o.antigo_expedicao).map(o => o.id)).toEqual([106, 105, 103, 101]);
+    expect(orders.filter(o => !o.antigo_expedicao).map(o => o.id)).toEqual([108, 107, 104, 102]);
+    expect(await getPendingOrderIds()).toEqual([107, 104]);
+    expect(await pg.findById('pedidos', 101)).toMatchObject({ status: 'agendado', status_pagamento: 'aprovado' });
+    expect(await pg.findById('pedidos', 105)).toMatchObject({ status: 'pagamento_pendente', status_pagamento: 'pending' });
+    expect(toCachedExpeditionOrder(orders.find(o => o.id === 101)!)).toMatchObject({ antigo_expedicao: true });
+  });
+
   test('confirma pagamentos separadamente por loja', async () => {
     const pedidoA = await criarAgendado();
     const pedidoB = await criarAgendado();

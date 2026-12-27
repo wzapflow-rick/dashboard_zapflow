@@ -75,6 +75,7 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
   const [boardState, setBoardState] = useState<BoardLoadState>('loading');
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [showOldOrders, setShowOldOrders] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
   const [printOrderId, setPrintOrderId] = useState<number | null>(null);
   const isPrintModalOpen = printOrderId != null;
@@ -135,7 +136,7 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
       // Novos pedidos são avisados pelo cabeçalho, inclusive nesta tela.
       // Aqui avisamos só a liberação de agendamentos entre duas leituras do servidor.
       const previous = previousOnlineSchedules.current;
-      const schedules = new Map(data.filter(order => order.status === 'agendado')
+      const schedules = new Map(data.filter(order => order.status === 'agendado' && !order.antigo_expedicao)
         .map(order => [order.id, !scheduledOrderMoveError(order)]));
       previousOnlineSchedules.current = schedules;
       const dueCount = [...schedules].filter(([id, due]) => due && previous?.get(id) === false).length;
@@ -212,11 +213,16 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
     }
   }, [isOnline, pendingCount, forceSync, loadOrders]);
 
+  // Separar apenas a visualização, sem finalizar/cancelar ou apagar pedidos.
+  const oldOrders = orders.filter(order => order.antigo_expedicao === true);
+  const unresolvedOldCount = oldOrders.filter(order => !['cancelado', 'finalizado'].includes(order.status)).length;
+
   // Filtra pedidos pela busca
   const filteredOrders = React.useMemo(() => {
     const query = searchQuery.toLowerCase().trim();
     return orders.filter(order => {
       if (!columns.some(column => belongsToColumn(order.status, column.id))) return false;
+      if ((order.antigo_expedicao === true) !== showOldOrders) return false;
       if (!query) return true;
       const clienteName = (order.nome_cliente || order.cliente_nome || '').toLowerCase();
       const clientePhone = (order.telefone_cliente || order.cliente_telefone || '').toLowerCase();
@@ -232,7 +238,7 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
         mesa.includes(query)
       );
     });
-  }, [orders, searchQuery]);
+  }, [orders, searchQuery, showOldOrders]);
 
   const visibleSelection = filteredOrders.find(order => order.id === selectedOrderId);
 
@@ -590,6 +596,19 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
           </button>
         </div>
       )}
+      {hasBoard && (oldOrders.length > 0 || showOldOrders) && (
+        <div className="mx-4 my-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-slate-200 sm:mx-8">
+          <p role="status">
+            {showOldOrders ? 'Pedidos antigos: a situação original é mantida.' : 'Pedidos com pelo menos 4 dias ficam fora do quadro atual.'}
+            {unresolvedOldCount > 0 && <span className="ml-1 font-semibold text-amber-800 dark:text-amber-300">{unresolvedOldCount} antigo(s) ainda precisa(m) de conferência.</span>}
+          </p>
+          <button type="button" aria-pressed={showOldOrders}
+            onClick={() => { setShowOldOrders(!showOldOrders); setSelectedOrderId(null); }}
+            className="rounded-md bg-slate-200 px-3 py-1.5 font-semibold text-slate-900 dark:bg-zinc-700 dark:text-white">
+            {showOldOrders ? 'Voltar à expedição' : `Ver antigos (${oldOrders.length})`}
+          </button>
+        </div>
+      )}
       {boardState === 'loading' && (
         <p role="status" className="px-4 py-4 text-sm text-slate-600 sm:px-8 dark:text-slate-300">Carregando pedidos…</p>
       )}
@@ -597,7 +616,7 @@ export default function ExpeditionMonitor({ cacheScope }: { cacheScope: string }
         <p role="status" className="px-4 py-4 text-sm text-slate-600 sm:px-8 dark:text-slate-300">Nenhum pedido no quadro.</p>
       )}
       {hasBoard && orders.length > 0 && filteredOrders.length === 0 && (
-        <p role="status" className="px-4 py-4 text-sm text-slate-600 sm:px-8 dark:text-slate-300">Nenhum pedido corresponde à busca.</p>
+        <p role="status" className="px-4 py-4 text-sm text-slate-600 sm:px-8 dark:text-slate-300">{searchQuery.trim() ? 'Nenhum pedido corresponde à busca.' : showOldOrders ? 'Nenhum pedido antigo.' : 'Nenhum pedido no quadro atual.'}</p>
       )}
 
       {hasBoard && <div

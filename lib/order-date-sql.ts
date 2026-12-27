@@ -5,3 +5,12 @@ export const ORDER_CREATED_INSTANT = `(CASE WHEN pg_typeof(criado_em) = 'timesta
     ELSE criado_em::timestamptz END)`;
 
 export const ORDER_DAY_IN_BRASILIA = `(${ORDER_CREATED_INSTANT} AT TIME ZONE 'America/Sao_Paulo')::date`;
+
+// Retenção visual de quatro dias: um agendamento futuro não envelhece antes
+// do horário combinado. Não altera status nem exclui registros.
+export const EXPEDITION_ORDER_IS_OLD = `(CASE
+    WHEN tipo_entrega = 'mesa' AND status NOT IN ('finalizado', 'cancelado') THEN FALSE
+    ELSE COALESCE(
+      GREATEST(${ORDER_CREATED_INSTANT}, data_agendamento AT TIME ZONE 'America/Sao_Paulo')
+        <= CURRENT_TIMESTAMP - INTERVAL '96 hours', FALSE)
+    END)`;

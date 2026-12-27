@@ -23,6 +23,7 @@ export function toCachedExpeditionOrder(order: OrderWithClient): CachedOrder {
     entregador_id: order.entregador_id,
     data_agendamento: order.data_agendamento,
     agendamento_liberado: order.agendamento_liberado,
+    antigo_expedicao: order.antigo_expedicao,
     aguarda_confirmacao_pix: order.aguarda_confirmacao_pix,
     status_pix_expedicao: order.status_pix_expedicao,
     aguarda_cartao_agendado: order.aguarda_cartao_agendado,
