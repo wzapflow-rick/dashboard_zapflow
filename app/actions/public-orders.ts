@@ -7,6 +7,7 @@ import { isOrderQuotaUnavailable } from '@/lib/order-quota';
 import { findCustomerByPhone, saveCustomerByPhone } from '@/lib/customer-records';
 import { notifyNewOrder } from '@/lib/push';
 import { revalidatePath } from 'next/cache';
+import { after } from 'next/server';
 import { sendOrderCreatedMessage, sendOrderStatusMessage, sendOwnerNewOrderMessage } from '@/lib/whatsapp';
 import { cancelDriverOrder, updateOpenOrderStatus } from '@/lib/driver-workload';
 import { pg } from '@/lib/postgres';
@@ -421,8 +422,12 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
         // Pedidos com pagamento integrado ficam visíveis em "Aguardando pagamento".
         // O lojista só é avisado depois que a confirmação do pagamento chegar.
         if (!aguardaPagamento) {
-            notifyOwnerNewOrder(dadosEfetivos, order.id, itensFormatados, enderecoCompleto)
+            const avisarDono = () => notifyOwnerNewOrder(dadosEfetivos, order.id, itensFormatados, enderecoCompleto)
                 .catch(err => console.error('Erro ao notificar dono sobre novo pedido:', err));
+            // Protege o envio agendado do encerramento da função serverless,
+            // sem esperar a Evolution no checkout do cliente.
+            if (orderPayload.status === 'agendado') after(avisarDono);
+            else void avisarDono();
 
             if (orderPayload.status !== 'agendado') notifyNewOrder(Number(dadosEfetivos.empresaId), {
                 id: order.id,
@@ -474,7 +479,7 @@ export async function createPublicOrder(data: CreatePublicOrderData) {
  * - Remetente: numero central da ZapFlash (zapflow_ativacao)
  */
 async function notifyOwnerNewOrder(
-    data: Pick<CreatePublicOrderData, 'empresaId' | 'clienteNome' | 'clienteTelefone' | 'tipoEntrega' | 'total' | 'formaPagamento' | 'observacoes'>,
+    data: Pick<CreatePublicOrderData, 'empresaId' | 'clienteNome' | 'clienteTelefone' | 'tipoEntrega' | 'total' | 'formaPagamento' | 'observacoes' | 'dataAgendamento'>,
     orderId: number,
     itensFormatados: any[],
     enderecoCompleto: string,
@@ -504,6 +509,8 @@ async function notifyOwnerNewOrder(
             itens: itensFormatados,
             pagamento: pagamentoLabel[data.formaPagamento] || data.formaPagamento,
             observacoes: data.observacoes,
+            agendadoPara: data.dataAgendamento,
+            pagamentoConfirmado: false,
         });
     } catch (err) {
         console.error('[notifyOwnerNewOrder] Falha:', err);

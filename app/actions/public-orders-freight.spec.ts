@@ -1,4 +1,5 @@
 import { pg } from '@/lib/postgres';
+import { after } from 'next/server';
 import { notifyNewOrder } from '@/lib/push';
 import { sendOrderCreatedMessage, sendOrderStatusMessage, sendOwnerNewOrderMessage } from '@/lib/whatsapp';
 import { calculateDeliveryFee, geocodeAddress } from './delivery';
@@ -8,6 +9,7 @@ import { calculatePublicOrderPricing } from './public-order-pricing';
 jest.mock('@/lib/postgres', () => ({
   pg: { findById: jest.fn(), findOne: jest.fn(), listAll: jest.fn(), list: jest.fn(), query: jest.fn(), create: jest.fn(), update: jest.fn(), getClient: jest.fn() },
 }));
+jest.mock('next/server', () => ({ after: jest.fn() }));
 jest.mock('@/lib/push', () => ({ notifyNewOrder: jest.fn() }));
 jest.mock('@/lib/whatsapp', () => ({
   sendOrderStatusMessage: jest.fn(async () => {}),
@@ -182,7 +184,33 @@ describe('horários do checkout público', () => {
     }));
   });
 
+  test('pedido agendado externo avisa o lojista depois da resposta com data, itens e modalidade', async () => {
+    find.mockResolvedValue({ ...company, notificar_pedido_whatsapp: true, telefone_loja: '11911111111' });
+    (pg.listAll as jest.Mock).mockResolvedValue(friday);
+    await expect(createPublicOrder({ ...pickup, dataAgendamento: opening, observacoes: 'Sem cebola' })).resolves.toMatchObject({ success: true });
+    expect(after).toHaveBeenCalledTimes(1);
+    expect(sendOwnerNewOrderMessage).not.toHaveBeenCalled();
+    const callback = (after as jest.Mock).mock.calls[0][0];
+    await callback();
+    expect(sendOwnerNewOrderMessage).toHaveBeenCalledTimes(1);
+    expect(sendOwnerNewOrderMessage).toHaveBeenCalledWith(expect.objectContaining({
+      ownerPhone: '11911111111', orderId: 17, total: 40, agendadoPara: opening,
+      isDelivery: false, pagamento: 'Dinheiro', pagamentoConfirmado: false, observacoes: 'Sem cebola',
+      itens: [expect.objectContaining({ nome: 'Combo', quantidade: 1 })],
+    }));
+    expect(notifyNewOrder).not.toHaveBeenCalled();
+  });
+
+  test('pedido agendado respeita a preferência de WhatsApp desativada', async () => {
+    find.mockResolvedValue({ ...company, notificar_pedido_whatsapp: false, telefone_loja: '11911111111' });
+    (pg.listAll as jest.Mock).mockResolvedValue(friday);
+    await createPublicOrder({ ...pickup, dataAgendamento: opening });
+    await (after as jest.Mock).mock.calls[0][0]();
+    expect(sendOwnerNewOrderMessage).not.toHaveBeenCalled();
+  });
+
   test('mesmo com Pix integrado, salva a data sem liberar preparo', async () => {
+    find.mockResolvedValue({ ...company, notificar_pedido_whatsapp: true, telefone_loja: '11911111111' });
     (pg.listAll as jest.Mock).mockResolvedValue(friday);
     expect(await createPublicOrder({ ...data, taxaEntrega: 8, total: 48, dataAgendamento: opening })).toMatchObject({
       success: true, dataAgendamento: opening,
@@ -191,6 +219,8 @@ describe('horários do checkout público', () => {
       status: 'pagamento_pendente', data_agendamento: opening,
       observacoes: expect.stringMatching(/Agendado para:.*\n.*Endereço:/),
     }));
+    expect(after).not.toHaveBeenCalled();
+    expect(sendOwnerNewOrderMessage).not.toHaveBeenCalled();
   });
 
   test('lojista fecha durante a checagem de preço: não confirma um pedido imediato', async () => {

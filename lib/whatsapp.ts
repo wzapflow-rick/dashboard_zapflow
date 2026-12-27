@@ -246,6 +246,8 @@ export async function sendOwnerNewOrderMessage(params: {
     itens?: any[];
     pagamento?: string;
     observacoes?: string;
+    agendadoPara?: string | null;
+    pagamentoConfirmado?: boolean;
 }): Promise<boolean> {
     const itensFormatados = params.itens ? formatItensForWhatsApp(params.itens) : '';
     const message = getOwnerNewOrderMessage({
@@ -258,6 +260,8 @@ export async function sendOwnerNewOrderMessage(params: {
         itens: itensFormatados,
         pagamento: params.pagamento,
         observacoes: params.observacoes,
+        agendadoPara: params.agendadoPara,
+        pagamentoConfirmado: params.pagamentoConfirmado,
     });
 
     // Sempre pela instancia central (numero da ZapFlash)
