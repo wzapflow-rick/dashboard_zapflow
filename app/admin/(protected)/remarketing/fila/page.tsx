@@ -11,10 +11,11 @@ import {
   type RemarketingFilaItem,
 } from '@/app/actions/remarketing';
 import { cn } from '@/lib/utils';
+import { podeTentarEnvio, precisaRevisarEnvio } from '@/lib/remarketing-fila-estado';
 
 const STATUS_CONFIG = {
   pendente: { label: 'Pendente', color: 'yellow', icon: Clock },
-  enviando: { label: 'Enviando', color: 'blue', icon: RefreshCw },
+  enviando: { label: 'Em envio / revisão', color: 'blue', icon: RefreshCw },
   enviado: { label: 'Enviado', color: 'green', icon: CheckCircle2 },
   erro: { label: 'Erro', color: 'red', icon: XCircle },
   cancelado: { label: 'Cancelado', color: 'slate', icon: X },
@@ -57,7 +58,8 @@ export default function FilaPage() {
     if (!confirm('Cancelar este disparo?')) return;
     const key = `cancel-${item.id}`;
     setActionLoading(key, true);
-    await cancelarFilaItem(item.id);
+    const resultado = await cancelarFilaItem(item.id);
+    if (!resultado.success) alert(resultado.error || 'Não foi possível cancelar.');
     await loadFila(pagination.page);
     setActionLoading(key, false);
   };
@@ -75,7 +77,7 @@ export default function FilaPage() {
   };
 
   const handleProcessarTodos = async () => {
-    const pendentes = fila.filter(f => f.status === 'pendente');
+    const pendentes = fila.filter(f => f.status === 'pendente' && podeTentarEnvio(f));
     if (pendentes.length === 0) {
       alert('Nenhum item pendente na fila');
       return;
@@ -213,7 +215,7 @@ export default function FilaPage() {
         >
           <option value="">Todos os status</option>
           <option value="pendente">Pendente</option>
-          <option value="enviando">Enviando</option>
+          <option value="enviando">Em envio / revisão</option>
           <option value="enviado">Enviado</option>
           <option value="erro">Erro</option>
           <option value="cancelado">Cancelado</option>
@@ -265,7 +267,7 @@ export default function FilaPage() {
                           "px-2.5 py-0.5 rounded-lg text-xs font-medium",
                           statusClasses.bg, statusClasses.text
                         )}>
-                          {statusConfig.label}
+                          {precisaRevisarEnvio(item) ? 'Em envio / revisão' : statusConfig.label}
                         </span>
                         {item.categoria_nome && (
                           <span className="px-2.5 py-0.5 rounded-lg text-xs font-medium bg-purple-500/10 text-purple-400">
@@ -281,6 +283,11 @@ export default function FilaPage() {
                         {item.conteudo_final}
                       </p>
                       
+                      {precisaRevisarEnvio(item) && (
+                        <p className="mt-2 text-xs text-amber-400" role="status">
+                          Resultado não confirmado. Consulte o WhatsApp antes de criar outro disparo.
+                        </p>
+                      )}
                       {item.erro && (
                         <div className="mt-2 p-2 rounded-lg bg-red-500/10 border border-red-500/20">
                           <p className="text-sm text-red-400 flex items-center gap-1.5">
@@ -306,7 +313,7 @@ export default function FilaPage() {
                     </div>
                     
                     {/* Actions */}
-                    {item.status === 'pendente' && (
+                    {item.status === 'pendente' && podeTentarEnvio(item) && (
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => handleEnviarAgora(item)}
@@ -334,7 +341,7 @@ export default function FilaPage() {
                         </button>
                       </div>
                     )}
-                    {item.status === 'erro' && (
+                    {item.status === 'erro' && podeTentarEnvio(item) && (
                       <button
                         onClick={() => handleEnviarAgora(item)}
                         disabled={isSending}
