@@ -3,6 +3,7 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { useEffect, useState } from 'react';
+import { RemarketingLoadError, requireRead, useRemarketingRead } from '@/components/admin/remarketing-read';
 import { Tag, Plus, Edit2, Trash2, X } from 'lucide-react';
 import { 
   getEtiquetas, 
@@ -20,7 +21,7 @@ const COLORS = [
 
 export default function EtiquetasPage() {
   const [etiquetas, setEtiquetas] = useState<RemarketingEtiqueta[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { loading, loadError, run } = useRemarketingRead();
   const [showModal, setShowModal] = useState(false);
   const [editingEtiqueta, setEditingEtiqueta] = useState<RemarketingEtiqueta | null>(null);
   const [saving, setSaving] = useState(false);
@@ -43,13 +44,10 @@ export default function EtiquetasPage() {
     });
   };
 
-  async function loadEtiquetas() {
-    setLoading(true);
-    const result = await getEtiquetas();
-    if (result.success) {
+  function loadEtiquetas() {
+    return run(async () => requireRead(await getEtiquetas()), result => {
       setEtiquetas(result.etiquetas || []);
-    }
-    setLoading(false);
+    });
   }
 
   useEffect(() => {
@@ -121,6 +119,8 @@ export default function EtiquetasPage() {
     setActionLoading(`delete-${etiqueta.id}`, false);
   };
 
+  if (loadError) return <RemarketingLoadError title="Etiquetas" retry={loadEtiquetas} />;
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -131,6 +131,7 @@ export default function EtiquetasPage() {
         </div>
         <button
           onClick={openCreateModal}
+          disabled={loading}
           className="flex items-center gap-2 bg-gradient-to-r from-orange-500 to-orange-600 hover:from-orange-600 hover:to-orange-700 text-white px-4 py-2.5 rounded-xl font-medium transition-all"
         >
           <Plus className="size-5" />

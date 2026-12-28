@@ -3,6 +3,7 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { useEffect, useState } from 'react';
+import { RemarketingLoadError, requireRead, useRemarketingRead } from '@/components/admin/remarketing-read';
 import { ListTodo, RefreshCw, X, Clock, CheckCircle2, XCircle, AlertCircle, ChevronLeft, ChevronRight, Zap, Send, Filter, Trash2 } from 'lucide-react';
 import { 
   getFila, 
@@ -23,7 +24,7 @@ const STATUS_CONFIG = {
 export default function FilaPage() {
   const [fila, setFila] = useState<RemarketingFilaItem[]>([]);
   const [pagination, setPagination] = useState({ page: 1, limit: 50, total: 0, totalPages: 0 });
-  const [loading, setLoading] = useState(true);
+  const { loading, loadError, run, invalidate } = useRemarketingRead();
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [loadingActions, setLoadingActions] = useState<Set<string>>(new Set());
   const [processingAll, setProcessingAll] = useState(false);
@@ -38,15 +39,12 @@ export default function FilaPage() {
     });
   };
 
-  async function loadFila(page: number) {
-    setLoading(true);
-    const result = await getFila(page, 50, statusFilter || undefined);
-    if (result.success) {
+  function loadFila(page: number) {
+    return run(async () => requireRead(await getFila(page, 50, statusFilter || undefined)), result => {
       setFila(result.fila || []);
       setPagination(result.pagination || { page: 1, limit: 50, total: 0, totalPages: 0 });
       setContagens(result.contagens || {});
-    }
-    setLoading(false);
+    });
   }
 
   useEffect(() => {
@@ -116,12 +114,15 @@ export default function FilaPage() {
     return classes[color] || classes.slate;
   };
 
+  const pendentesNestaPagina = fila.filter(item => item.status === "pendente").length;
   const stats = {
     pendente: contagens.pendente ?? 0,
     enviado: contagens.enviado ?? 0,
     erro: contagens.erro ?? 0,
     cancelado: contagens.cancelado ?? 0,
   };
+
+  if (loadError) return <RemarketingLoadError title="Fila de Disparos" retry={() => loadFila(1)} />;
 
   return (
     <div className="space-y-6">
@@ -130,18 +131,18 @@ export default function FilaPage() {
         <div>
           <h1 className="text-2xl font-bold text-white">Fila de Disparos</h1>
           <p className="text-slate-400 mt-1">
-            {pagination.total} itens na fila
+            {loading ? "Carregando totais..." : `${pagination.total} itens na fila`}
           </p>
         </div>
         <div className="flex gap-2">
-          {stats.pendente > 0 && (
+          {!loading && pendentesNestaPagina > 0 && (
             <button
               onClick={handleProcessarTodos}
               disabled={processingAll}
               className="flex items-center gap-2 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700 text-white px-4 py-2.5 rounded-xl font-medium transition-all shadow-lg shadow-green-500/20 disabled:opacity-50"
             >
               {processingAll ? <MorphingInfinity className="size-4" /> : <Zap className="size-4" />}
-              <span>{processingAll ? 'Processando...' : `Enviar ${stats.pendente} Agora`}</span>
+              <span>{processingAll ? 'Processando...' : `Enviar ${loading ? "—" : stats.pendente} Agora`}</span>
             </button>
           )}
           <button
@@ -163,7 +164,7 @@ export default function FilaPage() {
               <Clock className="size-6 text-yellow-400" />
             </div>
             <div>
-              <p className="text-3xl font-bold text-yellow-400">{stats.pendente}</p>
+              <p className="text-3xl font-bold text-yellow-400">{loading ? "—" : stats.pendente}</p>
               <p className="text-sm text-slate-400">Pendentes</p>
             </div>
           </div>
@@ -174,7 +175,7 @@ export default function FilaPage() {
               <CheckCircle2 className="size-6 text-green-400" />
             </div>
             <div>
-              <p className="text-3xl font-bold text-green-400">{stats.enviado}</p>
+              <p className="text-3xl font-bold text-green-400">{loading ? "—" : stats.enviado}</p>
               <p className="text-sm text-slate-400">Enviados</p>
             </div>
           </div>
@@ -185,7 +186,7 @@ export default function FilaPage() {
               <XCircle className="size-6 text-red-400" />
             </div>
             <div>
-              <p className="text-3xl font-bold text-red-400">{stats.erro}</p>
+              <p className="text-3xl font-bold text-red-400">{loading ? "—" : stats.erro}</p>
               <p className="text-sm text-slate-400">Erros</p>
             </div>
           </div>
@@ -196,7 +197,7 @@ export default function FilaPage() {
               <X className="size-6 text-slate-300" />
             </div>
             <div>
-              <p className="text-3xl font-bold text-slate-200">{stats.cancelado}</p>
+              <p className="text-3xl font-bold text-slate-200">{loading ? "—" : stats.cancelado}</p>
               <p className="text-sm text-slate-400">Cancelados</p>
             </div>
           </div>
@@ -208,7 +209,7 @@ export default function FilaPage() {
         <Filter className="size-5 text-slate-500" />
         <select
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
+          onChange={(e) => { invalidate(); setStatusFilter(e.target.value); }}
           className="bg-[#111113] border border-[#27272a] rounded-xl px-4 py-2.5 text-white focus:outline-none focus:ring-2 focus:ring-orange-500/50 focus:border-orange-500"
         >
           <option value="">Todos os status</option>
@@ -357,7 +358,7 @@ export default function FilaPage() {
         )}
 
         {/* Pagination */}
-        {pagination.totalPages > 1 && (
+        {!loading && pagination.totalPages > 1 && (
           <div className="px-6 py-4 border-t border-[#27272a] flex items-center justify-center bg-[#09090b]/50">
             <div className="flex items-center gap-2">
               <button
