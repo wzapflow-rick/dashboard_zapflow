@@ -10,6 +10,7 @@ import {
 import bcrypt from 'bcryptjs';
 import { encrypt } from '@/lib/session';
 import { cookies } from 'next/headers';
+import { AFFILIATE_COOKIE, rememberAffiliateCheckout, captureAffiliateReferral, recordAffiliatePayment, collectedCardAmount } from '@/lib/affiliate-attribution';
 import { v4 as uuidv4 } from 'uuid';
 import { setupEvolutionInstance } from '@/lib/evolution';
 import { createTrialAccount as createCanonicalTrialAccount } from '@/app/actions/signup-trial';
@@ -169,6 +170,7 @@ export async function createCheckoutSession(data: CheckoutData) {
       return { success: false, error: 'Não foi possível preparar sua ativação. Tente novamente.' };
     }
 
+    await rememberAffiliateCheckout((await cookies()).get?.(AFFILIATE_COOKIE)?.value, token);
     return { success: true, initPoint: checkoutUrl, token, tipo: 'cartao' };
   } catch {
     console.error('[Signup] Erro ao iniciar checkout de cartão');
@@ -275,6 +277,7 @@ export async function createPixCheckoutSession(data: CheckoutData) {
       return { success: false, error: PIX_CHECKOUT_UNAVAILABLE };
     }
     
+    await rememberAffiliateCheckout((await cookies()).get?.(AFFILIATE_COOKIE)?.value, token);
     return {
       success: true,
       initPoint: checkoutUrl,
@@ -352,7 +355,7 @@ export async function createPendingSignup(data: {
 // BUSCAR PENDING SIGNUP
 // ============================================================
 
-async function readPendingSignup(token: string): Promise<{ signup: PendingSignup; card: VerifiedSubscriptionCard | null } | null> {
+async function readPendingSignup(token: string): Promise<{ signup: PendingSignup; card: VerifiedSubscriptionCard | null; collected?: number } | null> {
   try {
     if (!token) {
       return null;
@@ -391,6 +394,7 @@ async function readPendingSignup(token: string): Promise<{ signup: PendingSignup
 
     let paymentConfirmed = false;
     let card: VerifiedSubscriptionCard | null = null;
+    let collected = 0;
     try {
       const response = await fetch(
         `https://api.mercadopago.com/preapproval/${encodeURIComponent(signup.mp_subscription_id)}`,
@@ -406,7 +410,7 @@ async function readPendingSignup(token: string): Promise<{ signup: PendingSignup
           subscription?.status === 'authorized' &&
           (typeof subscription.id !== 'string' || subscription.id === signup.mp_subscription_id) &&
           matchesSignupCardReference(subscription.external_reference, signup);
-        if (paymentConfirmed) card = getVerifiedSubscriptionCard(subscription);
+        if (paymentConfirmed) { card = getVerifiedSubscriptionCard(subscription); collected = collectedCardAmount(subscription.summarized); }
       } else {
         console.warn('[Signup] Mercado Pago ainda não confirmou a assinatura:', response.status);
       }
@@ -415,7 +419,7 @@ async function readPendingSignup(token: string): Promise<{ signup: PendingSignup
       console.error('[Signup] Erro ao verificar assinatura do Mercado Pago');
     }
 
-    return { signup: { ...signup, paymentConfirmed }, card };
+    return { signup: { ...signup, paymentConfirmed }, card, collected };
   } catch (error) {
     console.error('[Signup] Erro ao buscar pending signup');
     return null;
@@ -439,7 +443,7 @@ export async function completeSignup(token: string, password: string) {
       return { success: false, error: 'Link invalido ou expirado' };
     }
 
-    const { signup, card } = pending;
+    const { signup, card, collected } = pending;
     if (signup.mp_subscription_id && !signup.paymentConfirmed) {
       return {
         success: false,
@@ -517,6 +521,8 @@ export async function completeSignup(token: string, password: string) {
     }
     
     const empresaId = empresa.id;
+    await captureAffiliateReferral({ empresaId, kind: 'paid_checkout', token });
+    if (collected) await recordAffiliatePayment(empresaId, 'card', collected);
     
     try {
         const planKey = signup.plano.toUpperCase() as keyof typeof SUBSCRIPTION_PLANS;

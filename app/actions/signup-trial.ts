@@ -7,6 +7,7 @@ import { createQuotaTrialCompany, isOrderQuotaEnabled } from '@/lib/order-quota-
 import bcrypt from 'bcryptjs';
 import { encrypt } from '@/lib/session';
 import { cookies } from 'next/headers';
+import { AFFILIATE_COOKIE, captureAffiliateReferral } from '@/lib/affiliate-attribution';
 import { createAssinatura } from '@/lib/assinaturas';
 import { notifyNewCompany, notifyError } from '@/lib/discord';
 
@@ -110,6 +111,7 @@ export async function createTrialAccount(data: TrialAccountData) {
     });
     
     const cookieStore = await cookies();
+    await captureAffiliateReferral({ empresaId, kind: 'trial', visit: cookieStore.get?.(AFFILIATE_COOKIE)?.value });
     const isProduction = process.env.NODE_ENV === 'production';
     cookieStore.set('session', session, {
       httpOnly: true,

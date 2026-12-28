@@ -1,3 +1,4 @@
+import { recordAffiliatePayment, collectedCardAmount, confirmAffiliateCheckoutPaid } from '@/lib/affiliate-attribution';
 import { NextRequest, NextResponse } from 'next/server';
 import { releaseVerifiedPixReservation } from '@/lib/pix-reservation';
 import type { PedidoRow } from '@/lib/types/domain';
@@ -153,6 +154,12 @@ async function handleSubscriptionEvent(subscriptionId: string) {
     const empresaId = match ? Number(match[1]) : null;
 
     if (!empresaId) {
+      // Direct checkout references are opaque. Only an already-linked subscription can be attributed.
+      const collected = collectedCardAmount(subData.summarized);
+      if (collected > 0 && subData.id === subscriptionId) {
+        const linked = await getAssinaturaByMpSubscriptionId(subscriptionId);
+        if (linked?.empresa_id) await recordAffiliatePayment(linked.empresa_id, 'card', collected);
+      }
       console.log('[Webhook] Nao foi possivel extrair empresa_id do external_reference');
       return;
     }
@@ -196,6 +203,8 @@ async function handleSubscriptionEvent(subscriptionId: string) {
       }
       console.log(`[Webhook] Nova subscription criada para empresa ${empresaId}`);
     }
+
+    if (subData.id === subscriptionId) await recordAffiliatePayment(empresaId, 'card', collectedCardAmount(subData.summarized));
 
     // Se a assinatura foi autorizada, atualiza status da empresa
     if (subData.status === 'authorized') {
@@ -267,6 +276,7 @@ async function applyMonthlyPayment(params: {
   const { empresaId, plano, paymentId, amount, metodo } = params;
 
   if (await isSubscriptionPaymentProcessed(empresaId, paymentId)) {
+    await recordAffiliatePayment(empresaId, ['credit_card', 'debit_card'].includes(metodo) ? 'card' : 'pix', amount);
     console.log(`[Webhook] Pagamento ${paymentId} ja processado para empresa ${empresaId} — ignorado`);
     return 'duplicate';
   }
@@ -327,6 +337,8 @@ async function applyMonthlyPayment(params: {
     console.log(`[Webhook] Nova assinatura criada para empresa ${empresaId}`);
   }
 
+  await recordAffiliatePayment(empresaId, ['credit_card', 'debit_card'].includes(metodo) ? 'card' : 'pix', amount);
+
   try {
     const empresaResult: any = await pg.query(
       'SELECT nome_fantasia, nome FROM empresas WHERE id = $1',
@@ -349,6 +361,8 @@ async function applyMonthlyPayment(params: {
 }
 
 async function applySignupPayment(ref: JsonReference, paymentId: string): Promise<'applied' | 'duplicate'> {
+  // This handler is reached only after a verified, approved provider payment.
+  await confirmAffiliateCheckoutPaid(ref.token);
   if (await isSignupPaymentProcessed(paymentId, String(ref.token))) {
     console.log(`[Webhook] Signup PIX do pagamento ${paymentId} ja processado — ignorado`);
     return 'duplicate';
@@ -473,6 +487,32 @@ async function handleWebhook(req: NextRequest, ctx: WebhookLogContext): Promise<
   if (topic === 'subscription_preapproval' || topic === 'preapproval') {
     await handleSubscriptionEvent(String(resourceId));
     return NextResponse.json({ received: true });
+  }
+
+  // Confirmed recurring-card invoices are for affiliate attribution only.
+  // This does not change billing, access, or renewal behavior.
+  if (topic === 'subscription_authorized_payment') {
+    const invoiceId = String(resourceId);
+    if (!/^\d{1,20}$/.test(invoiceId)) return NextResponse.json({ received: true, ignored: 'invalid_invoice' });
+    try {
+      const invoiceResponse = await fetch(`https://api.mercadopago.com/authorized_payments/${invoiceId}`, {
+        headers: { Authorization: `Bearer ${MP_ACCESS_TOKEN_FALLBACK}` }, cache: 'no-store',
+      });
+      if (!invoiceResponse.ok) return NextResponse.json({ received: true, ignored: 'invoice_unavailable' });
+      const invoice = await invoiceResponse.json();
+      const subscriptionId = invoice?.preapproval_id;
+      const paymentId = String(invoice?.payment?.id || '');
+      if (String(invoice?.id) !== invoiceId || typeof subscriptionId !== 'string' ||
+          !/^[a-zA-Z0-9_-]{1,128}$/.test(subscriptionId) || invoice?.payment?.status !== 'approved' ||
+          !/^\d{1,20}$/.test(paymentId)) return NextResponse.json({ received: true, ignored: 'invoice_unpaid' });
+      const linked = await getAssinaturaByMpSubscriptionId(subscriptionId);
+      if (!linked || linked.mp_subscription_id !== subscriptionId) return NextResponse.json({ received: true, ignored: 'invoice_unlinked' });
+      const payment = await fetchPlatformPayment(paymentId);
+      if (payment && String(payment.id) === paymentId && payment.status === 'approved' && payment.currency_id === 'BRL') {
+        await recordAffiliatePayment(linked.empresa_id, 'card', payment.transaction_amount);
+      }
+      return NextResponse.json({ received: true });
+    } catch { return NextResponse.json({ received: true, ignored: 'invoice_check_failed' }); }
   }
 
   // ============================================================
