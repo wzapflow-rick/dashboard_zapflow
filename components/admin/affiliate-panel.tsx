@@ -52,7 +52,7 @@ export default function AffiliatePanel({ data }: { data: Awaited<ReturnType<type
         <div><div className="flex items-center gap-2 text-sm text-orange-400"><Link2 className="size-4" /> Comercial</div>
           <h1 className="mt-1 text-3xl font-bold">Afiliados</h1>
           <p className="mt-1 text-sm text-zinc-400">Links individuais, novos lojistas e conversão em assinaturas.</p></div>
-        <button type="button" onClick={() => router.refresh()} className="flex items-center gap-2 rounded-xl border border-zinc-700 px-4 py-2 text-sm hover:bg-zinc-800"><RefreshCw className="size-4" /> Atualizar</button>
+        <button type="button" onClick={() => startTransition(() => router.refresh())} disabled={pending} aria-busy={pending} className="flex items-center gap-2 rounded-xl border border-zinc-700 px-4 py-2 text-sm hover:bg-zinc-800"><RefreshCw className="size-4" /> {pending ? 'Atualizando…' : 'Atualizar'}</button>
       </header>
       {preview && <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200">Prévia visual · dados ilustrativos. Ações de cadastro e edição estão desativadas nesta versão. Nenhum resultado real é mostrado.</div>}
       {message && <div role="status" className="rounded-xl border border-orange-500/30 bg-orange-500/10 p-3 text-sm text-orange-200">{message}</div>}

@@ -138,24 +138,24 @@ export function ComercialOverview({ stats }: { stats: ComercialStats }) {
             <div className="flex items-center gap-3">
               <Hourglass className="size-5 text-indigo-400" aria-hidden="true" />
               <p className="flex-1 text-sm text-slate-300">Trials vencendo em 3 dias</p>
-              <span className="text-lg font-bold text-white tabular-nums">{stats.trialsVencendo.length}</span>
+              <span className="text-lg font-bold text-white tabular-nums">{stats.totalTrialsVencendo}</span>
             </div>
             {stats.trialsVencendo.length > 0 ? (
-              <ul className="flex flex-col gap-1 text-sm">
+              <><ul className="flex flex-col gap-1 text-sm">
                 {stats.trialsVencendo.map((t) => (
                   <li key={t.empresa_id} className="flex justify-between gap-2 text-slate-400">
                     <span className="truncate text-slate-200">{t.nome}</span>
                     <span className="shrink-0 tabular-nums">{dataCurta.format(new Date(t.trial_end_date))}</span>
                   </li>
                 ))}
-              </ul>
+              </ul>{stats.totalTrialsVencendo > stats.trialsVencendo.length && <p className="text-xs text-slate-400">Mostrando os primeiros {stats.trialsVencendo.length} vencimentos.</p>}</>
             ) : (
               <p className="text-xs text-slate-500">{stats.trialsAtivos} trials ativos, nenhum vencendo.</p>
             )}
           </div>
           <div className="bg-[#111113] border border-[#27272a] rounded-xl p-4 flex items-center gap-3">
             <Wallet className="size-5 text-emerald-400" aria-hidden="true" />
-            <p className="flex-1 text-sm text-slate-300">MRR (assinaturas ativas)</p>
+            <p className="flex-1 text-sm text-slate-300">MRR estimado <span className="block text-xs text-slate-400">Contratos vigentes, não pagamentos recebidos</span></p>
             <span className="text-lg font-bold text-white tabular-nums">{brl.format(stats.mrr)}</span>
           </div>
         </div>

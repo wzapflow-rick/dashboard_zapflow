@@ -1,4 +1,5 @@
 import { ORDER_CREATED_INSTANT } from '@/lib/order-date-sql';
+import { companyPlanSql, trialCurrentSql, valuedCurrentSql } from '@/lib/admin-subscription-metrics';
 
 export const NETWORK_PERIODS = [
   { value: 'hoje', label: 'Hoje', days: 1 },
@@ -43,11 +44,11 @@ WITH bounds AS (
 ),
 companies AS (
   SELECT e.id, COALESCE(NULLIF(btrim(e.nome_fantasia), ''), 'Loja #' || e.id) AS name,
-         COALESCE(NULLIF(btrim(a.plano), ''), NULLIF(btrim(e.planos), '')) AS plan,
-         a.status AS subscription_status, a.data_proxima_cobranca AS next_charge
+         ${companyPlanSql} AS plan,
+         a.status AS subscription_status, a.valor AS subscription_value, a.data_proxima_cobranca AS next_charge
   FROM empresas e
   LEFT JOIN LATERAL (
-    SELECT plano, status, data_proxima_cobranca FROM assinaturas a
+    SELECT plano, status, valor, data_proxima_cobranca FROM assinaturas a
     WHERE a.empresa_id = e.id ORDER BY a.id DESC LIMIT 1
   ) a ON true
   WHERE NOT COALESCE(e.conta_teste, false)
@@ -76,7 +77,7 @@ store_orders AS (
 ),
 stores AS (
   SELECT c.id, c.name, c.plan, COALESCE(o.confirmed, 0) AS confirmed,
-         COALESCE(o.cancelled, 0) AS cancelled, o.last_day, c.subscription_status, c.next_charge
+         COALESCE(o.cancelled, 0) AS cancelled, o.last_day, c.subscription_status, c.subscription_value, c.next_charge
   FROM companies c LEFT JOIN store_orders o ON o.empresa_id = c.id
 ),
 chart AS (
@@ -87,13 +88,12 @@ SELECT COALESCE(sum(confirmed), 0)::int AS confirmed,
        COALESCE(sum(cancelled), 0)::int AS cancelled,
        count(*) FILTER (WHERE confirmed > 0)::int AS "storesWithOrders",
        count(*)::int AS "totalStores",
-       count(*) FILTER (WHERE last_day IS NULL AND subscription_status = 'trialing'
-         AND next_charge > $2::timestamptz)::int AS "trialsWithoutOrders",
-       count(*) FILTER (WHERE subscription_status = 'authorized' AND next_charge > $2::timestamptz
+       count(*) FILTER (WHERE last_day IS NULL AND ${trialCurrentSql('$2::timestamptz')})::int AS "trialsWithoutOrders",
+       count(*) FILTER (WHERE ${valuedCurrentSql('$2::timestamptz')}
          AND next_charge <= $2::timestamptz + interval '7 days')::int AS "renewalsSoon",
        COALESCE(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'plan', plan, 'confirmed', confirmed,
          'lastDay', to_char(last_day, 'YYYY-MM-DD'), 'activeTrial',
-         COALESCE(subscription_status = 'trialing' AND next_charge > $2::timestamptz, false)) ORDER BY confirmed DESC, last_day DESC NULLS LAST, name, id),
+         COALESCE(${trialCurrentSql('$2::timestamptz')}, false)) ORDER BY confirmed DESC, last_day DESC NULLS LAST, name, id),
          '[]'::jsonb) AS stores,
        (SELECT jsonb_agg(jsonb_build_object('date', to_char(days.day, 'YYYY-MM-DD'), 'count', COALESCE(c.count, 0))
          ORDER BY days.day) FROM bounds b

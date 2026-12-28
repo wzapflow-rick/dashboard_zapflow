@@ -6,6 +6,7 @@ import { isMenuAliasTableMissing, isPublicMenuSlugTaken, isReservedPublicMenuSlu
 import { CONFIGURACOES_LOJA_TABLE } from '@/lib/tables';
 
 import db from '@/lib/db';
+import { adminSubscriptionStatsSql, companyPlanSql } from '@/lib/admin-subscription-metrics';
 import { revalidatePath } from 'next/cache';
 
 cloudinary.config({
@@ -20,99 +21,16 @@ cloudinary.config({
 export async function getAdminStats() {
   await requireAdminSession();
   try {
-    console.log('[Admin] Buscando stats...');
-    
-    // Total de empresas
-    const empresasResult = await db.query(
-      'SELECT COUNT(*)::int as total FROM empresas WHERE NOT COALESCE(conta_teste, false)'
-    );
-    const totalEmpresas = empresasResult.rows[0]?.total || 0;
-    console.log('[Admin] Total empresas:', totalEmpresas);
-
-    // Total de assinaturas ativas
-    const assinaturasResult = await db.query(`
-      SELECT COUNT(*)::int as total FROM assinaturas a
-      JOIN empresas e ON e.id = a.empresa_id
-      WHERE a.status = 'authorized' AND NOT COALESCE(e.conta_teste, false)
-    `);
-    const assinaturasAtivas = assinaturasResult.rows[0]?.total || 0;
-    console.log('[Admin] Assinaturas ativas:', assinaturasAtivas);
-
-    // Assinaturas por plano
-    const planoResult = await db.query(`
-      SELECT LOWER(a.plano) as plano, COUNT(*)::int as total 
-      FROM assinaturas a
-      JOIN empresas e ON e.id = a.empresa_id
-      WHERE a.status = 'authorized' AND NOT COALESCE(e.conta_teste, false)
-      GROUP BY LOWER(a.plano)
-    `);
-    console.log('[Admin] Planos encontrados:', planoResult.rows);
-    
-    const assinaturasPorPlano: Record<string, number> = {
-      start: 0,
-      pro: 0,
-      elite: 0
-    };
-    planoResult.rows.forEach((row: any) => {
-      if (row.plano) {
-        assinaturasPorPlano[row.plano] = row.total;
-      }
-    });
-
-    // Assinaturas vencendo em 7 dias
-    const vencendoResult = await db.query(`
-      SELECT COUNT(*)::int as total 
-      FROM assinaturas a
-      JOIN empresas e ON e.id = a.empresa_id
-      WHERE a.status = 'authorized'
-      AND NOT COALESCE(e.conta_teste, false)
-      AND a.data_proxima_cobranca <= NOW() + INTERVAL '7 days'
-      AND a.data_proxima_cobranca > NOW()
-    `);
-    const vencendoEm7Dias = vencendoResult.rows[0]?.total || 0;
-
-    // Empresas recentes (ultimos 7 dias)
-    const recentesResult = await db.query(`
-      SELECT COUNT(*)::int as total 
-      FROM empresas 
-      WHERE created_at >= NOW() - INTERVAL '7 days'
-      AND NOT COALESCE(conta_teste, false)
-    `);
-    const empresasRecentes = recentesResult.rows[0]?.total || 0;
-
-    console.log('[Admin] Stats finais:', {
-      totalEmpresas,
-      assinaturasAtivas,
-      assinaturasPorPlano,
-      vencendoEm7Dias,
-      empresasRecentes
-    });
-
-    return {
-      success: true,
-      stats: {
-        totalEmpresas,
-        empresasAtivas: totalEmpresas,
-        assinaturasAtivas,
-        assinaturasPorPlano,
-        vencendoEm7Dias,
-        empresasRecentes,
-      }
-    };
+    const { rows: [stats] } = await db.query<{
+      totalEmpresas: number; empresasRecentes: number; assinaturasAtivas: number;
+      trialsAtivos: number; vencendoEm7Dias: number; mrr: string;
+      assinaturasPorPlano: Record<string, number>; trialsPorPlano: Record<string, number>;
+    }>(adminSubscriptionStatsSql);
+    if (!stats) throw new Error('Consulta de métricas sem resultado.');
+    return { success: true as const, stats };
   } catch (error) {
     console.error('[Admin] Erro ao buscar stats:', error);
-    return { 
-      success: false, 
-      error: 'Erro ao buscar estatisticas',
-      stats: {
-        totalEmpresas: 0,
-        empresasAtivas: 0,
-        assinaturasAtivas: 0,
-        assinaturasPorPlano: { start: 0, pro: 0, elite: 0 },
-        vencendoEm7Dias: 0,
-        empresasRecentes: 0,
-      }
-    };
+    return { success: false as const, error: 'Não foi possível carregar os números de empresas e assinaturas.' };
   }
 }
 
@@ -126,7 +44,7 @@ export async function getEmpresas(page = 1, limit = 20, search = '') {
     let query = `
       SELECT e.*, config.logo AS config_logo, config.banner AS config_banner,
              a.plano as assinatura_plano, a.status as assinatura_status,
-             a.valor as assinatura_valor, a.data_proxima_cobranca
+             a.valor as assinatura_valor, a.data_proxima_cobranca, ${companyPlanSql} AS plano_exibicao
       FROM empresas e
       LEFT JOIN LATERAL (
         SELECT logo, banner
@@ -519,7 +437,7 @@ export async function getAssinaturas(page = 1, limit = 20, search = '') {
     const offset = (page - 1) * limit;
     
     let query = `
-      SELECT a.*, e.nome_fantasia as empresa_nome, e.nome_fantasia, e.email
+      SELECT a.*, e.nome_fantasia as empresa_nome, e.nome_fantasia, e.email, ${companyPlanSql} AS plano_exibicao
       FROM assinaturas a
       LEFT JOIN empresas e ON a.empresa_id = e.id
     `;

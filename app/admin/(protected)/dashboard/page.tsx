@@ -64,7 +64,7 @@ export default async function AdminDashboardPage({ searchParams }: {
               </h2>
               <p className="mb-3 text-xs text-slate-400">Situação atual, independente do período acima.</p>
               <PriorityLink href={`?periodo=${period.value}&lojas=testes-sem-pedido#lojas`} title="Testes sem primeiro pedido" subtitle="Veja quem precisa de ajuda para começar" count={result.overview.trialsWithoutOrders} icon={Building2} />
-              <PriorityLink href="/admin/assinaturas" title="Assinaturas a vencer" subtitle="Cobranças previstas nos próximos 7 dias" count={result.overview.renewalsSoon} icon={CalendarDays} />
+              <PriorityLink href="/admin/assinaturas" title="Assinaturas a vencer" subtitle="Assinaturas com valor e vencimento nos próximos 7 dias" count={result.overview.renewalsSoon} icon={CalendarDays} />
               <PriorityLink href="/admin/monitoramento" title="Monitoramento de cobrança" subtitle="Confira o histórico das rotinas e eventuais falhas" icon={Activity} />
             </aside>
           </div>
