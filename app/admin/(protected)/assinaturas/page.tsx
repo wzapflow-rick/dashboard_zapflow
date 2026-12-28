@@ -2,7 +2,9 @@
 
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { AdminListError } from '@/components/admin/admin-list-error';
+import { adminSubscriptionStatus } from '@/lib/admin-subscription-metrics';
 import { getAssinaturas, updateAssinatura } from '@/app/actions/admin';
 import { 
   CreditCard, Search, Edit2, Calendar, 
@@ -17,6 +19,7 @@ interface Assinatura {
   slug: string;
   email: string;
   plano: string;
+  plano_exibicao?: string;
   status: string;
   valor: number;
   data_inicio: string;
@@ -44,14 +47,29 @@ export default function AssinaturasAdminPage() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [selectedAssinatura, setSelectedAssinatura] = useState<Assinatura | null>(null);
 
+  const [loadError, setLoadError] = useState('');
+  const lastRequest = useRef({ page: 1, search: '' });
+  const requestNumber = useRef(0);
+
   async function loadAssinaturas(page: number, searchTerm = search) {
+    const request = ++requestNumber.current;
+    lastRequest.current = { page, search: searchTerm };
     setLoading(true);
-    const result = await getAssinaturas(page, 20, searchTerm);
-    if (result.success) {
+    setLoadError('');
+    try {
+      const result = await getAssinaturas(page, 20, searchTerm);
+      if (request !== requestNumber.current) return;
+      if (!result.success) throw new Error('Não foi possível carregar as assinaturas.');
       setAssinaturas(result.assinaturas || []);
       setPagination(result.pagination || null);
+    } catch {
+      if (request !== requestNumber.current) return;
+      setAssinaturas([]);
+      setPagination(null);
+      setLoadError('Não foi possível carregar as assinaturas.');
+    } finally {
+      if (request === requestNumber.current) setLoading(false);
     }
-    setLoading(false);
   }
 
   useEffect(() => {
@@ -60,6 +78,9 @@ export default function AssinaturasAdminPage() {
 
   const handleSearch = (value: string) => {
     setSearch(value);
+    requestNumber.current++;
+    setLoading(true);
+    setLoadError('');
     if (searchTimeout) clearTimeout(searchTimeout);
     const timeout = setTimeout(() => {
       loadAssinaturas(1, value);
@@ -78,56 +99,30 @@ export default function AssinaturasAdminPage() {
   };
 
   const formatCurrency = (value: number) => {
+    if (value == null || !Number.isFinite(Number(value))) return '—';
     return new Intl.NumberFormat('pt-BR', {
       style: 'currency',
       currency: 'BRL',
-    }).format(value || 0);
+    }).format(value);
   };
 
-  const getStatusIcon = (status: string, dataVencimento: string) => {
-    if (status !== 'authorized') {
-      return <XCircle className="size-5 text-red-400" />;
-    }
-    
-    const hoje = new Date();
-    const vencimento = new Date(dataVencimento);
-    
-    if (vencimento < hoje) {
-      return <XCircle className="size-5 text-red-400" />;
-    }
-    
-    const diasRestantes = Math.ceil((vencimento.getTime() - hoje.getTime()) / (1000 * 60 * 60 * 24));
-    
-    if (diasRestantes <= 7) {
-      return <Clock className="size-5 text-yellow-400" />;
-    }
-    
-    return <CheckCircle className="size-5 text-green-400" />;
+  const getStatusLabel = (assinatura: Assinatura) => {
+    const status = adminSubscriptionStatus({status: assinatura.status, amount: assinatura.valor, expiry: assinatura.data_proxima_cobranca});
+    const colors = {neutral: 'bg-slate-500/10 text-slate-400', good: 'bg-green-500/10 text-green-400',
+      warning: 'bg-yellow-500/10 text-yellow-400', bad: 'bg-red-500/10 text-red-400'};
+    return { ...status, color: colors[status.tone] };
   };
 
-  const getStatusLabel = (status: string, dataVencimento: string) => {
-    if (status !== 'authorized') {
-      return { text: 'Cancelada', color: 'bg-red-500/10 text-red-400' };
-    }
-    
-    const hoje = new Date();
-    const vencimento = new Date(dataVencimento);
-    
-    if (vencimento < hoje) {
-      return { text: 'Vencida', color: 'bg-red-500/10 text-red-400' };
-    }
-    
-    const diasRestantes = Math.ceil((vencimento.getTime() - hoje.getTime()) / (1000 * 60 * 60 * 24));
-    
-    if (diasRestantes <= 7) {
-      return { text: `Vence em ${diasRestantes}d`, color: 'bg-yellow-500/10 text-yellow-400' };
-    }
-    
-    return { text: 'Ativa', color: 'bg-green-500/10 text-green-400' };
+  const getStatusIcon = (assinatura: Assinatura) => {
+    const { tone } = getStatusLabel(assinatura);
+    if (tone === 'good') return <CheckCircle className="size-5 text-green-400" />;
+    if (tone === 'bad') return <XCircle className="size-5 text-red-400" />;
+    return <Clock className={`size-5 ${tone === 'warning' ? 'text-yellow-400' : 'text-slate-400'}`} />;
   };
 
   const getPlanoBadge = (plano: string) => {
     const colors: Record<string, string> = {
+      parceria: 'bg-green-500/10 text-green-400',
       start: 'bg-blue-500/10 text-blue-400',
       pro: 'bg-orange-500/10 text-orange-400',
       elite: 'bg-purple-500/10 text-purple-400',
@@ -154,6 +149,8 @@ export default function AssinaturasAdminPage() {
         />
       </div>
 
+      {loadError && <AdminListError message={loadError} onRetry={() => loadAssinaturas(lastRequest.current.page, lastRequest.current.search)} />}
+      {!loadError && <>
       {/* Cards Mobile */}
       <div className="lg:hidden space-y-4">
         {loading ? (
@@ -166,7 +163,7 @@ export default function AssinaturasAdminPage() {
           </div>
         ) : (
           assinaturas.map((assinatura) => {
-            const statusInfo = getStatusLabel(assinatura.status, assinatura.data_proxima_cobranca);
+            const statusInfo = getStatusLabel(assinatura);
             return (
               <div key={assinatura.id} className="bg-[#111113] border border-[#27272a] rounded-xl p-4 space-y-3">
                 <div className="flex items-start justify-between">
@@ -175,15 +172,15 @@ export default function AssinaturasAdminPage() {
                     <p className="text-sm text-slate-400">{assinatura.slug}</p>
                   </div>
                   <div className="flex items-center gap-2">
-                    {getStatusIcon(assinatura.status, assinatura.data_proxima_cobranca)}
+                    {getStatusIcon(assinatura)}
                     <span className={`px-2 py-1 rounded-full text-xs ${statusInfo.color}`}>
                       {statusInfo.text}
                     </span>
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2 text-sm">
-                  <span className={`px-2 py-1 rounded-full text-xs uppercase ${getPlanoBadge(assinatura.plano)}`}>
-                    {assinatura.plano || 'Sem plano'}
+                  <span className={`px-2 py-1 rounded-full text-xs uppercase ${getPlanoBadge(assinatura.plano_exibicao || assinatura.plano)}`}>
+                    {assinatura.plano_exibicao || assinatura.plano || 'Sem plano'}
                   </span>
                   <span className="text-slate-300">{formatCurrency(assinatura.valor)}</span>
                 </div>
@@ -235,12 +232,12 @@ export default function AssinaturasAdminPage() {
                 </tr>
               ) : (
                 assinaturas.map((assinatura) => {
-                  const statusInfo = getStatusLabel(assinatura.status, assinatura.data_proxima_cobranca);
+                  const statusInfo = getStatusLabel(assinatura);
                   return (
                     <tr key={assinatura.id} className="hover:bg-[#18181b]/50">
                       <td className="px-6 py-4">
                         <div className="flex items-center gap-2">
-                          {getStatusIcon(assinatura.status, assinatura.data_proxima_cobranca)}
+                          {getStatusIcon(assinatura)}
                           <span className={`px-2 py-1 rounded-full text-xs ${statusInfo.color}`}>
                             {statusInfo.text}
                           </span>
@@ -253,8 +250,8 @@ export default function AssinaturasAdminPage() {
                         </div>
                       </td>
                       <td className="px-6 py-4">
-                        <span className={`px-2 py-1 rounded-full text-xs uppercase ${getPlanoBadge(assinatura.plano)}`}>
-                          {assinatura.plano || 'Sem plano'}
+                        <span className={`px-2 py-1 rounded-full text-xs uppercase ${getPlanoBadge(assinatura.plano_exibicao || assinatura.plano)}`}>
+                          {assinatura.plano_exibicao || assinatura.plano || 'Sem plano'}
                         </span>
                       </td>
                       <td className="px-6 py-4 text-slate-300">
@@ -338,6 +335,8 @@ export default function AssinaturasAdminPage() {
         </div>
       )}
 
+      </>}
+
       {/* Modal Editar Assinatura */}
       {showEditModal && selectedAssinatura && (
         <EditAssinaturaModal
@@ -383,17 +382,18 @@ function EditAssinaturaModal({
     setLoading(true);
     setError('');
 
-    const result = await updateAssinatura(assinatura.empresa_id, {
-      ...formData,
-      data_proxima_cobranca: new Date(formData.data_proxima_cobranca).toISOString(),
-    });
-    
-    if (result.success) {
-      onSuccess();
-    } else {
-      setError(result.error || 'Erro ao atualizar assinatura');
+    try {
+      const result = await updateAssinatura(assinatura.empresa_id, {
+        ...formData,
+        data_proxima_cobranca: new Date(formData.data_proxima_cobranca).toISOString(),
+      });
+      if (result.success) onSuccess();
+      else setError(result.error || 'Erro ao atualizar assinatura');
+    } catch {
+      setError('Não foi possível confirmar a atualização. Confira a lista antes de tentar novamente.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
@@ -424,6 +424,8 @@ function EditAssinaturaModal({
                 onChange={(e) => setFormData({ ...formData, plano: e.target.value })}
                 className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-orange-500"
               >
+                <option value="parceria">Parceria</option>
+                {!["parceria", "start", "pro", "elite"].includes(formData.plano) && <option value={formData.plano}>{formData.plano}</option>}
                 <option value="start">Start</option>
                 <option value="pro">Pro</option>
                 <option value="elite">Elite</option>
@@ -436,7 +438,8 @@ function EditAssinaturaModal({
                 onChange={(e) => setFormData({ ...formData, status: e.target.value })}
                 className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-orange-500"
               >
-                <option value="authorized">Ativa</option>
+                <option value="authorized">Autorizada</option>
+                {!["authorized", "pending", "cancelled"].includes(formData.status) && <option value={formData.status}>{formData.status}</option>}
                 <option value="pending">Pendente</option>
                 <option value="cancelled">Cancelada</option>
               </select>

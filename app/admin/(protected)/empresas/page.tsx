@@ -2,7 +2,9 @@
 
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { AdminListError } from '@/components/admin/admin-list-error';
+import { adminSubscriptionStatus } from '@/lib/admin-subscription-metrics';
 import dynamic from 'next/dynamic';
 import { toast } from 'sonner';
 import { getEmpresas, createEmpresa, updateEmpresa, uploadCompanyBrandAssetForAdmin, concederTrialGratuito, deleteEmpresa } from '@/app/actions/admin';
@@ -31,6 +33,8 @@ interface Empresa {
   plano: string;
   assinatura_plano?: string;
   assinatura_status: string;
+  planos?: string;
+  plano_exibicao?: string;
   assinatura_valor?: string | number | null;
   conta_teste?: boolean;
   data_proxima_cobranca: string;
@@ -65,14 +69,29 @@ export default function EmpresasAdminPage() {
   const [selectedEmpresa, setSelectedEmpresa] = useState<Empresa | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const [loadError, setLoadError] = useState('');
+  const lastRequest = useRef({ page: 1, search: '' });
+  const requestNumber = useRef(0);
+
   async function loadEmpresas(page: number, searchTerm = search) {
+    const request = ++requestNumber.current;
+    lastRequest.current = { page, search: searchTerm };
     setLoading(true);
-    const result = await getEmpresas(page, 20, searchTerm);
-    if (result.success) {
+    setLoadError('');
+    try {
+      const result = await getEmpresas(page, 20, searchTerm);
+      if (request !== requestNumber.current) return;
+      if (!result.success) throw new Error('Não foi possível carregar as empresas.');
       setEmpresas(result.empresas || []);
       setPagination(result.pagination || null);
+    } catch {
+      if (request !== requestNumber.current) return;
+      setEmpresas([]);
+      setPagination(null);
+      setLoadError('Não foi possível carregar as empresas.');
+    } finally {
+      if (request === requestNumber.current) setLoading(false);
     }
-    setLoading(false);
   }
 
   useEffect(() => {
@@ -84,6 +103,9 @@ export default function EmpresasAdminPage() {
 
   const handleSearch = (value: string) => {
     setSearch(value);
+    requestNumber.current++;
+    setLoading(true);
+    setLoadError('');
     if (searchTimeout) clearTimeout(searchTimeout);
     const timeout = setTimeout(() => {
       loadEmpresas(1, value);
@@ -123,13 +145,18 @@ export default function EmpresasAdminPage() {
   const handleDelete = async () => {
     if (!selectedEmpresa) return;
     setDeleting(true);
-    const result = await deleteEmpresa(selectedEmpresa.id);
-    if (result.success) {
-      setShowDeleteConfirm(false);
-      setSelectedEmpresa(null);
-      loadEmpresas(pagination?.page || 1);
+    try {
+      const result = await deleteEmpresa(selectedEmpresa.id);
+      if (result.success) {
+        setShowDeleteConfirm(false);
+        setSelectedEmpresa(null);
+        loadEmpresas(pagination?.page || 1);
+      } else toast.error(result.error || 'Não foi possível excluir a empresa.');
+    } catch {
+      toast.error('Não foi possível concluir a exclusão. Atualize a lista antes de tentar novamente.');
+    } finally {
+      setDeleting(false);
     }
-    setDeleting(false);
   };
 
   const formatDate = (date: string) => {
@@ -137,43 +164,15 @@ export default function EmpresasAdminPage() {
     return new Date(date).toLocaleDateString('pt-BR');
   };
 
-  const getTipoBadge = (empresa: Empresa) => {
-    if (empresa.conta_teste) {
-      return <span className="px-2 py-1 rounded-full text-xs bg-slate-500/10 text-slate-400">Conta teste</span>;
-    }
-    if (!empresa.assinatura_status) return null;
+  const getTipoBadge = (empresa: Empresa) => empresa.conta_teste
+    ? <span className="px-2 py-1 rounded-full text-xs bg-slate-500/10 text-slate-400">Conta teste</span>
+    : null;
 
-    const isTrial = Number(empresa.assinatura_valor ?? 0) <= 0;
-    if (!isTrial) {
-      return <span className="px-2 py-1 rounded-full text-xs bg-emerald-500/10 text-emerald-400">Pagante</span>;
-    }
-
-    const venceu = empresa.data_proxima_cobranca && new Date(empresa.data_proxima_cobranca) < new Date();
-    if (empresa.assinatura_status !== 'authorized' || venceu) {
-      return <span className="px-2 py-1 rounded-full text-xs bg-red-500/10 text-red-400">Trial expirado</span>;
-    }
-    return <span className="px-2 py-1 rounded-full text-xs bg-sky-500/10 text-sky-400">Trial ativo</span>;
-  };
-
-  const getStatusBadge = (status: string, dataVencimento: string) => {
-    if (status !== 'authorized') {
-      return <span className="px-2 py-1 rounded-full text-xs bg-red-500/10 text-red-400">Inativo</span>;
-    }
-    
-    const hoje = new Date();
-    const vencimento = new Date(dataVencimento);
-    
-    if (vencimento < hoje) {
-      return <span className="px-2 py-1 rounded-full text-xs bg-red-500/10 text-red-400">Vencido</span>;
-    }
-    
-    const diasRestantes = Math.ceil((vencimento.getTime() - hoje.getTime()) / (1000 * 60 * 60 * 24));
-    
-    if (diasRestantes <= 7) {
-      return <span className="px-2 py-1 rounded-full text-xs bg-yellow-500/10 text-yellow-400">Vence em {diasRestantes}d</span>;
-    }
-    
-    return <span className="px-2 py-1 rounded-full text-xs bg-green-500/10 text-green-400">Ativo</span>;
+  const getStatusBadge = (empresa: Empresa) => {
+    const result = adminSubscriptionStatus({status: empresa.assinatura_status, amount: empresa.assinatura_valor, expiry: empresa.data_proxima_cobranca});
+    const colors = {neutral: 'bg-slate-500/10 text-slate-400', good: 'bg-green-500/10 text-green-400',
+      warning: 'bg-yellow-500/10 text-yellow-400', bad: 'bg-red-500/10 text-red-400'};
+    return <span className={`px-2 py-1 rounded-full text-xs ${colors[result.tone]}`}>{result.text}</span>;
   };
 
   return (
@@ -204,6 +203,8 @@ export default function EmpresasAdminPage() {
         />
       </div>
 
+      {loadError && <AdminListError message={loadError} onRetry={() => loadEmpresas(lastRequest.current.page, lastRequest.current.search)} />}
+      {!loadError && <>
       {/* Cards Mobile */}
       <div className="lg:hidden space-y-4">
         {loading ? (
@@ -222,12 +223,12 @@ export default function EmpresasAdminPage() {
                   <p className="font-medium text-white">{empresa.nome_fantasia || empresa.nome}</p>
                   <p className="text-sm text-slate-400">{empresa.email || '-'}</p>
                 </div>
-                {getStatusBadge(empresa.assinatura_status, empresa.data_proxima_cobranca)}
+                {getStatusBadge(empresa)}
               </div>
               <div className="flex flex-wrap gap-2 text-sm">
                 {getTipoBadge(empresa)}
                 <span className="px-2 py-1 rounded-full text-xs bg-blue-500/10 text-blue-400 uppercase">
-                  {empresa.assinatura_plano || empresa.plano || 'Sem plano'}
+                  {empresa.plano_exibicao || empresa.assinatura_plano || empresa.plano || 'Sem plano'}
                 </span>
                 {empresa.data_proxima_cobranca && (
                   <span className="text-slate-400">Vence: {formatDate(empresa.data_proxima_cobranca)}</span>
@@ -315,13 +316,13 @@ export default function EmpresasAdminPage() {
                     </td>
                       <td className="px-6 py-4">
                         <span className="px-2 py-1 rounded-full text-xs bg-blue-500/10 text-blue-400 uppercase">
-                          {empresa.assinatura_plano || empresa.plano || 'Sem plano'}
+                          {empresa.plano_exibicao || empresa.assinatura_plano || empresa.plano || 'Sem plano'}
                         </span>
                       </td>
                     <td className="px-6 py-4">
                       <div className="flex flex-wrap items-center gap-2">
                         {getTipoBadge(empresa)}
-                        {getStatusBadge(empresa.assinatura_status, empresa.data_proxima_cobranca)}
+                        {getStatusBadge(empresa)}
                       </div>
                     </td>
                     <td className="px-6 py-4 text-slate-300">
@@ -430,6 +431,8 @@ export default function EmpresasAdminPage() {
           </button>
         </div>
       )}
+
+      </>}
 
       {/* Modal Criar Empresa */}
       {showCreateModal && (
@@ -590,18 +593,22 @@ function CreateEmpresaModal({ onClose, onSuccess }: { onClose: () => void; onSuc
       return;
     }
 
-    const result = await createEmpresa({
-      ...formData,
-      senha: modoSenha === 'definir' ? formData.senha : undefined,
-      enviar_link_ativacao: modoSenha === 'enviar_link',
-    });
-    
-    if (result.success) {
-      onSuccess();
-    } else {
-      setError(result.error || 'Erro ao criar empresa');
+    try {
+      const result = await createEmpresa({
+        ...formData,
+        senha: modoSenha === 'definir' ? formData.senha : undefined,
+        enviar_link_ativacao: modoSenha === 'enviar_link',
+      });
+      if (result.success) onSuccess();
+      else if ('empresaId' in result && result.empresaId) {
+        toast.error(result.error || 'Conta criada; não foi possível confirmar o envio do link.');
+        onSuccess();
+      } else setError(result.error || 'Erro ao criar empresa');
+    } catch {
+      setError('Não foi possível confirmar a criação. Verifique a lista antes de tentar novamente.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
 
@@ -975,6 +982,7 @@ function EditEmpresaModal({ empresa, onClose, onSuccess }: { empresa: Empresa; o
 // Modal Conceder Trial
 function TrialModal({ empresa, onClose, onSuccess }: { empresa: Empresa; onClose: () => void; onSuccess: () => void }) {
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
   const [dias, setDias] = useState(30);
   const [plano, setPlano] = useState(empresa.assinatura_plano || empresa.plano || 'start');
   const [baseDate] = useState(() => new Date());
@@ -983,12 +991,16 @@ function TrialModal({ empresa, onClose, onSuccess }: { empresa: Empresa; onClose
     e.preventDefault();
     setLoading(true);
 
-    const result = await concederTrialGratuito(empresa.id, dias, plano);
-    
-    if (result.success) {
-      onSuccess();
+    setError('');
+    try {
+      const result = await concederTrialGratuito(empresa.id, dias, plano);
+      if (result.success) onSuccess();
+      else setError(result.error || 'Não foi possível conceder o acesso gratuito.');
+    } catch {
+      setError('Não foi possível concluir. Atualize a lista antes de tentar novamente.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
@@ -1002,6 +1014,7 @@ function TrialModal({ empresa, onClose, onSuccess }: { empresa: Empresa; onClose
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
+          {error && <p role="alert" className="text-red-400 text-sm">{error}</p>}
           <div className="bg-green-500/10 border border-green-500/30 rounded-lg p-4">
             <div className="flex items-center gap-3">
               <Gift className="size-6 text-green-400" />
@@ -1019,6 +1032,8 @@ function TrialModal({ empresa, onClose, onSuccess }: { empresa: Empresa; onClose
               onChange={(e) => setPlano(e.target.value)}
               className="w-full bg-[#09090b] border border-[#27272a] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-orange-500"
             >
+              <option value="parceria">Parceria</option>
+              {!["parceria", "start", "pro", "elite"].includes(plano) && <option value={plano}>{plano}</option>}
               <option value="start">Start</option>
               <option value="pro">Pro</option>
               <option value="elite">Elite</option>

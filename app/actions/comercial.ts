@@ -1,6 +1,7 @@
 'use server';
 
 import { pg } from '@/lib/postgres';
+import { adminSubscriptionStatsSql, trialDueSql } from '@/lib/admin-subscription-metrics';
 import { requireAdminSession } from '@/lib/admin-session';
 import {
   REMARKETING_CONTATOS_TABLE,
@@ -28,6 +29,7 @@ export interface ComercialStats {
   consentimento: { concedido: number; pendente: number; optOut: number };
   trialsAtivos: number;
   trialsVencendo: TrialVencendo[];
+  totalTrialsVencendo: number;
   mrr: number;
 }
 
@@ -52,9 +54,8 @@ export async function getComercialStats(): Promise<
       aguardandoAprovacao,
       conversoes30d,
       consentimentoRows,
-      trialsAtivos,
+      subscriptionStats,
       trialsVencendo,
-      mrrRows,
     ] = await Promise.all([
       pg.raw<{ estagio: string; total: number }>(
         `SELECT estagio, COUNT(*)::int AS total
@@ -96,30 +97,8 @@ export async function getComercialStats(): Promise<
            FROM "${REMARKETING_CONTATOS_TABLE}"
           GROUP BY 1`
       ),
-      contar(
-        `SELECT COUNT(*)::int AS total FROM assinaturas a
-           JOIN empresas e ON e.id = a.empresa_id
-          WHERE a.status = 'trialing' AND a.data_proxima_cobranca > NOW()
-            AND NOT COALESCE(e.conta_teste, false)`
-      ),
-      // No trial, data_proxima_cobranca e o fim do periodo de teste (ver signup).
-      pg.raw<TrialVencendo>(
-        `SELECT a.empresa_id, COALESCE(NULLIF(btrim(e.nome_fantasia), ''), 'Loja #' || e.id) AS nome,
-                  a.data_proxima_cobranca AS trial_end_date
-           FROM assinaturas a
-           JOIN empresas e ON e.id = a.empresa_id
-          WHERE a.status = 'trialing'
-            AND a.data_proxima_cobranca > NOW()
-            AND a.data_proxima_cobranca <= NOW() + INTERVAL '3 days'
-            AND NOT COALESCE(e.conta_teste, false)
-          ORDER BY a.data_proxima_cobranca ASC
-          LIMIT 10`
-      ),
-      pg.raw<{ total: string | null }>(
-        `SELECT COALESCE(SUM(a.valor), 0) AS total FROM assinaturas a
-           JOIN empresas e ON e.id = a.empresa_id
-          WHERE a.status = 'authorized' AND NOT COALESCE(e.conta_teste, false)`
-      ),
+      pg.raw<{ trialsAtivos: number; mrr: string }>(adminSubscriptionStatsSql),
+      pg.raw<TrialVencendo & { total: number }>(trialDueSql),
     ]);
 
     const leadsPorEstagio = Object.fromEntries(FUNIL_ESTAGIOS.map((e) => [e, 0])) as Record<
@@ -152,9 +131,10 @@ export async function getComercialStats(): Promise<
         aguardandoAprovacao,
         conversoes30d,
         consentimento,
-        trialsAtivos,
+        trialsAtivos: Number(subscriptionStats[0]?.trialsAtivos ?? 0),
+        totalTrialsVencendo: Number(trialsVencendo[0]?.total ?? 0),
         trialsVencendo,
-        mrr: Number(mrrRows[0]?.total ?? 0),
+        mrr: Number(subscriptionStats[0]?.mrr ?? 0),
       },
     };
   } catch (error) {

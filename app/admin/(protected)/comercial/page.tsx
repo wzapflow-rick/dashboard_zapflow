@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 import { readAdminSession } from '@/lib/admin-session';
-import { Building2, CreditCard, TrendingUp, AlertCircle } from 'lucide-react';
+import { Building2, CreditCard, TrendingUp, AlertCircle, Clock } from 'lucide-react';
 import { getAdminStats } from '@/app/actions/admin';
 import { getComercialStats } from '@/app/actions/comercial';
 import { ComercialOverview } from '@/components/admin/dashboard/comercial-overview';
@@ -23,7 +23,7 @@ export default async function AdminCommercialPage() {
         <ComercialOverview stats={comercialResult.stats} />
       ) : (
         <p role="alert" className="rounded-xl border border-red-500/40 bg-red-500/5 p-4 text-sm text-red-300">
-          {comercialResult.error}
+          {comercialResult.error}{' '}<a href="/admin/comercial" className="font-semibold underline">Tentar novamente</a>
         </p>
       )}
 
@@ -31,21 +31,32 @@ export default async function AdminCommercialPage() {
         <h2 id="sistema-titulo" className="text-lg font-semibold text-white">
           Empresas e assinaturas
         </h2>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-          <StatCard title="Total de Empresas" value={stats?.totalEmpresas || 0} icon={Building2} color="blue" />
-          <StatCard title="Assinaturas Ativas" value={stats?.assinaturasAtivas || 0} icon={CreditCard} color="green" />
-          <StatCard title="Novas (7 dias)" value={stats?.empresasRecentes || 0} icon={TrendingUp} color="orange" />
-          <StatCard title="Vencendo (7 dias)" value={stats?.vencendoEm7Dias || 0} icon={AlertCircle} color="red" />
-        </div>
-
-        <div className="bg-[#111113] border border-[#27272a] rounded-xl p-6">
-          <h3 className="text-base font-semibold text-white mb-4">Assinaturas por Plano</h3>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <PlanCard plano="start" total={stats?.assinaturasPorPlano?.start || 0} color="blue" />
-            <PlanCard plano="pro" total={stats?.assinaturasPorPlano?.pro || 0} color="orange" />
-            <PlanCard plano="elite" total={stats?.assinaturasPorPlano?.elite || 0} color="purple" />
-          </div>
-        </div>
+        {!stats ? (
+          <p role="alert" className="rounded-xl border border-red-500/40 bg-red-500/5 p-4 text-sm text-red-300">
+            Não foi possível carregar os números de empresas e assinaturas. Nenhum total foi estimado.{' '}
+            <a href="/admin/comercial" className="font-semibold underline">Tentar novamente</a>
+          </p>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
+              <StatCard title="Total de Empresas" value={stats.totalEmpresas} icon={Building2} color="blue" />
+              <StatCard title="Assinaturas vigentes com valor" value={stats.assinaturasAtivas} icon={CreditCard} color="green" />
+              <StatCard title="Em teste" value={stats.trialsAtivos} icon={Clock} color="blue" />
+              <StatCard title="Novas (7 dias)" value={stats.empresasRecentes} icon={TrendingUp} color="orange" />
+              <StatCard title="Assinaturas a vencer (7 dias)" value={stats.vencendoEm7Dias} icon={AlertCircle} color="red" />
+            </div>
+            <p className="text-xs text-slate-400">Sem lojas de teste. Assinaturas com valor são autorizações vigentes, não confirmação de pagamento.</p>
+            <div className="bg-[#111113] border border-[#27272a] rounded-xl p-6">
+              <h3 className="text-base font-semibold text-white mb-4">Assinaturas e testes por plano</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                {(['parceria', 'start', 'pro', 'elite'] as const).map((plano, i) => (
+                  <PlanCard key={plano} plano={plano} total={stats.assinaturasPorPlano[plano] ?? 0}
+                    trials={stats.trialsPorPlano[plano] ?? 0} color={(['green', 'blue', 'orange', 'purple'] as const)[i]} />
+                ))}
+              </div>
+            </div>
+          </>
+        )}
       </section>
     </div>
   );
@@ -84,9 +95,10 @@ function StatCard({
   );
 }
 
-function PlanCard({ plano, total, color }: { plano: string; total: number; color: string }) {
-  const planNames: Record<string, string> = { start: 'Start', pro: 'Pro', elite: 'Elite' };
+function PlanCard({ plano, total, trials, color }: { plano: string; total: number; trials: number; color: string }) {
+  const planNames: Record<string, string> = { parceria: 'Parceria', start: 'Start', pro: 'Pro', elite: 'Elite' };
   const colorClasses: Record<string, string> = {
+    green: 'border-emerald-500/50 bg-emerald-500/5',
     blue: 'border-blue-500/50 bg-blue-500/5',
     orange: 'border-orange-500/50 bg-orange-500/5',
     purple: 'border-purple-500/50 bg-purple-500/5',
@@ -95,7 +107,7 @@ function PlanCard({ plano, total, color }: { plano: string; total: number; color
   return (
     <div className={`border rounded-lg p-4 ${colorClasses[color]}`}>
       <p className="text-slate-400 text-sm">Plano {planNames[plano] || plano}</p>
-      <p className="text-2xl font-bold text-white mt-1">{total}</p>
+      <p className="text-2xl font-bold text-white mt-1">{total}</p><p className="text-xs text-slate-400">Com valor · {trials} em teste</p>
     </div>
   );
 }
