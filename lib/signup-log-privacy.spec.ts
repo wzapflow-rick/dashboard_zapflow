@@ -65,7 +65,7 @@ test('boas-vindas exibem máscara fixa e os dois últimos caracteres, sem altera
         expect(paid).toContain(email);
         expect(paid).toContain('ELITE');
         expect(paid).not.toContain(password);
-        expect(trial).toContain('7 dias GRÁTIS');
+        expect(trial).toContain('30 dias GRÁTIS');
         expect(trial).not.toContain('Final da senha');
     } finally {
         if (oldKey === undefined) delete process.env.EVOLUTION_API_KEY;

@@ -53,6 +53,8 @@ export type DriverStatus = typeof DRIVER_STATUS[keyof typeof DRIVER_STATUS];
 // PLANOS DISPONÍVEIS
 // ============================================================
 
+export const PARTNERSHIP_TRIAL_DAYS = 30;
+
 export const SUBSCRIPTION_PLANS = {
   INICIANTE: {
     id: 'iniciante',
@@ -72,9 +74,9 @@ export const SUBSCRIPTION_PLANS = {
     name: 'Parceria',
     price: 0,
     convertPrice: 29.90, // Preco promocional para conversao do trial
-    description: 'Teste gratis por 7 dias com acesso total!',
+    description: 'Teste grátis por 30 dias!',
     trial: true,
-    trialDays: 7,
+    trialDays: PARTNERSHIP_TRIAL_DAYS,
     convertTo: 'start', // Plano para converter apos o trial
     features: [
       'Cardapio digital (Link + QrCode)',
@@ -83,7 +85,8 @@ export const SUBSCRIPTION_PLANS = {
       'Taxa de entregas calculada pelo Google Maps',
       'Resposta automática no WhatsApp (bot simples)',
       'Cupons de desconto',
-      '7 dias gratis - Acesso total',
+      'Suporte por e-mail',
+      '30 dias grátis para testar',
     ],
   },
   START: {
@@ -98,7 +101,7 @@ export const SUBSCRIPTION_PLANS = {
       'Pix + Cartoes',
       'Taxa Fixa por bairro',
       'Resposta automática no WhatsApp (bot simples)',
-      'Suporte por email',
+      'Suporte por WhatsApp',
     ],
   },
   PRO: {
@@ -158,25 +161,18 @@ export function isTrialPlan(plan: string | null | undefined): boolean {
   return plan === 'parceria' || plan === 'pcr';
 }
 
-/** Calcula dias restantes do trial */
-export function getTrialDaysRemaining(dataInicio: string | Date | null | undefined): number {
-  if (!dataInicio) return 7; // Se nao tem data, assume que acabou de comecar
-  const inicio = new Date(dataInicio);
-  if (isNaN(inicio.getTime())) return 7; // Data invalida, assume que acabou de comecar
-  const agora = new Date();
-  const diffTime = agora.getTime() - inicio.getTime();
-  const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-  const trialDays = SUBSCRIPTION_PLANS.PARCERIA.trialDays;
-  return Math.max(0, trialDays - diffDays);
+/** Dias restantes segundo a data de vencimento já gravada na assinatura. */
+export function getTrialDaysRemaining(dataFim: string | Date | null | undefined): number | null {
+  if (!dataFim) return null;
+  const fim = new Date(dataFim);
+  if (!Number.isFinite(fim.getTime())) return null;
+  return Math.max(0, Math.ceil((fim.getTime() - Date.now()) / (1000 * 60 * 60 * 24)));
 }
 
-/** Verifica se deve mostrar aviso de conversao (apenas dia 6 e 7) */
-export function shouldShowTrialWarning(dataInicio: string | Date | null | undefined): boolean {
-  if (!dataInicio) return false; // Sem data de inicio, nao mostrar
-  const inicio = new Date(dataInicio);
-  if (isNaN(inicio.getTime())) return false; // Data invalida, nao mostrar
-  const remaining = getTrialDaysRemaining(dataInicio);
-  return remaining <= 1; // Mostrar no dia 6 (1 dia restante) ou dia 7 (0 dias)
+/** Aviso no último dia de teste, conforme o vencimento individual. */
+export function shouldShowTrialWarning(dataFim: string | Date | null | undefined): boolean {
+  const remaining = getTrialDaysRemaining(dataFim);
+  return remaining !== null && remaining <= 1;
 }
 
 // ============================================================

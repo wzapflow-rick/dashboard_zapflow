@@ -1,6 +1,7 @@
 import React from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import SubscriptionPage from './page';
+// These UI tests exercise the legacy client component, not the async RSC route.
+import SubscriptionPage from './legacy-subscription';
 import { createSubscription, generatePixPayment, getSubscription, getMPPublicKeyForSubscription, updatePaymentCard } from '@/app/actions/subscription';
 
 jest.mock('@/app/actions/subscription', () => ({
@@ -24,6 +25,9 @@ test('o teste Start mostra R$ 29,90 e oferece ativação por cartão e Pix', asy
     const card = within(title.closest('.flex-col') as HTMLElement);
     expect(card.getByText(/R\$\s*29,90/)).toBeInTheDocument();
     expect(card.getByText('Resposta automática no WhatsApp (bot simples)')).toBeInTheDocument();
+    expect(card.getByText('Suporte por WhatsApp')).toBeInTheDocument();
+    expect(screen.getByText(/Plano Atual: PARCERIA · TESTE/)).toBeInTheDocument();
+    expect(screen.getByText(/Suporte por e-mail/)).toBeInTheDocument();
     expect(card.queryByText('Agente de IA no WhatsApp')).not.toBeInTheDocument();
     const pro = within(screen.getByRole('heading', { name: /^PRO$/ }).closest('.flex-col') as HTMLElement);
     expect(pro.getByText('Agente de IA no WhatsApp')).toBeInTheDocument();

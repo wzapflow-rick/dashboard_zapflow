@@ -1,6 +1,7 @@
 'use server';
 
 import { after } from 'next/server';
+import { PARTNERSHIP_TRIAL_DAYS } from '@/lib/constants';
 import { pg } from '@/lib/postgres';
 import { createQuotaTrialCompany, isOrderQuotaEnabled } from '@/lib/order-quota-enrollment';
 import bcrypt from 'bcryptjs';
@@ -47,7 +48,7 @@ export async function createTrialAccount(data: TrialAccountData) {
     const hashedPassword = await hashPassword(password);
     
     const quotaTrial = isOrderQuotaEnabled() && process.env.ZAPFLASH_QUOTA_PIX_ENABLED === 'true';
-    // Cria loja e ciclo juntos só na nova modalidade. O fluxo antigo não muda.
+    // Cria loja e ciclo juntos só na nova modalidade. O trial legado usa a nova duração apenas no cadastro.
     const empresa = quotaTrial
       ? await createQuotaTrialCompany({ email, hashedPassword, nome, telefone })
       : await pg.create<{ id: number }>('empresas', {
@@ -72,7 +73,7 @@ export async function createTrialAccount(data: TrialAccountData) {
     if (!quotaTrial) try {
       const hoje = new Date();
       const fimTrial = new Date(hoje);
-      fimTrial.setDate(fimTrial.getDate() + 7);
+      fimTrial.setDate(fimTrial.getDate() + PARTNERSHIP_TRIAL_DAYS);
       
       console.log('[TrialSignup] Criando assinatura para empresa_id:', empresaId);
       

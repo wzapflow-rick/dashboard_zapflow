@@ -3,7 +3,7 @@ import { Check } from 'lucide-react';
 import { CtaLink } from './cta-link';
 import { display } from './content';
 
-const assurances = ['7 dias grátis', 'Sem cartão de crédito', 'Zero comissão por pedido'];
+const assurances = ['30 dias grátis', 'Sem cartão de crédito', 'Zero comissão por pedido'];
 
 export function Hero() {
   return (

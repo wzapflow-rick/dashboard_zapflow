@@ -8,49 +8,46 @@ import Link from 'next/link';
 
 interface TrialWarningBannerProps {
   plano: string | null | undefined;
-  dataInicio: string | Date | null | undefined;
   empresaId?: number;
 }
 
-export function TrialWarningBanner({ plano, dataInicio: dataInicioProp, empresaId }: TrialWarningBannerProps) {
+export function TrialWarningBanner({ plano, empresaId }: TrialWarningBannerProps) {
   const [dismissed, setDismissed] = useState(false);
   const [mounted, setMounted] = useState(false);
-  const [dataInicio, setDataInicio] = useState<string | Date | null | undefined>(dataInicioProp);
+  const [dataFim, setDataFim] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     queueMicrotask(() => {
+      if (cancelled) return;
       setMounted(true);
-      const dismissedDate = localStorage.getItem(`trial_warning_dismissed_${empresaId}`);
-      if (dismissedDate === new Date().toDateString()) {
-        setDismissed(true);
-      }
-
-      if (!dataInicioProp && isTrialPlan(plano)) {
-        getSubscription().then(sub => {
-          if (sub?.data_inicio) {
-            setDataInicio(sub.data_inicio);
-          }
-          setLoading(false);
-        }).catch(() => setLoading(false));
-      } else {
+      setLoading(true);
+      setDataFim(null);
+      setDismissed(localStorage.getItem(`trial_warning_dismissed_${empresaId}`) === new Date().toDateString());
+      if (!isTrialPlan(plano)) {
         setLoading(false);
+        return;
       }
+      // Trials legados existentes podem ter vencimento em 7 dias; não calcule
+      // uma data nova a partir da criação da empresa nem mude a assinatura.
+      getSubscription().then(sub => {
+        if (!cancelled && sub && Number(sub.valor) === 0 && sub.status !== 'cancelled') {
+          setDataFim(sub.data_proxima_cobranca);
+        }
+      }).catch(() => {}).finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     });
-  }, [empresaId, dataInicioProp, plano]);
+    return () => { cancelled = true; };
+  }, [empresaId, plano]);
 
-  if (!mounted || loading) return null;
-  
-  // So mostrar para plano parceria (ou codigo curto pcr)
-  if (!isTrialPlan(plano)) return null;
-  
-  // So mostrar se estiver no dia 6 ou 7
-  if (!shouldShowTrialWarning(dataInicio)) return null;
-  
+  if (!mounted || loading || !isTrialPlan(plano) || !shouldShowTrialWarning(dataFim)) return null;
+
   // Ja foi dispensado hoje
   if (dismissed) return null;
 
-  const diasRestantes = getTrialDaysRemaining(dataInicio);
+  const diasRestantes = getTrialDaysRemaining(dataFim);
   const precoPromocional = SUBSCRIPTION_PLANS.PARCERIA.convertPrice;
 
   const handleDismiss = () => {

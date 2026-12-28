@@ -3,6 +3,7 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { useState, Suspense, useEffect } from 'react';
+import { PARTNERSHIP_TRIAL_DAYS } from '@/lib/constants';
 import { beginQuotaStartSignup, getQuotaStartSignupStatus } from '@/app/actions/quota-start-signup';
 import { useSearchParams } from 'next/navigation';
 import { createCheckoutSession, createPixCheckoutSession } from '@/app/actions/signup';
@@ -16,15 +17,15 @@ const planDetails: Record<string, { name: string; price: number; trialDays?: num
   parceria: {
     name: 'PARCERIA',
     price: 29.90,
-    trialDays: 7,
+    trialDays: PARTNERSHIP_TRIAL_DAYS,
     features: [
       'Cardapio digital (Link + QrCode)',
       'Painel Kanban basico',
       'Pix + Cartoes',
       'Taxa Fixa por bairro',
       'Cupons de desconto',
-      'Suporte por email',
-      '7 dias gratis para testar',
+      'Suporte por e-mail',
+      '30 dias grátis para testar',
     ],
   },
   start: {
@@ -36,7 +37,7 @@ const planDetails: Record<string, { name: string; price: number; trialDays?: num
       'Pix + Cartoes',
       'Taxa Fixa por bairro',
       'Cupons de desconto',
-      'Suporte por email',
+      'Suporte por WhatsApp',
     ],
   },
   pro: {
@@ -89,7 +90,7 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
     try { setStartSecret(sessionStorage.getItem('zapflash-start-pix')); } catch { /* checkout can still run in memory */ }
   }, [quotaStart]);
   const plan = isParceria && quotaTrial
-    ? { ...planDetails.parceria, trialDays: 30, features: planDetails.parceria.features.filter((item) => item !== '7 dias gratis para testar') }
+    ? { ...planDetails.parceria, trialDays: 30, features: planDetails.parceria.features.filter((item) => item !== '30 dias grátis para testar') }
     : isQuotaStart
       ? { ...planDetails.start, features: ['Até 200 pedidos confirmados em 30 dias', ...planDetails.start.features] }
       : planDetails[plano] || planDetails.start;

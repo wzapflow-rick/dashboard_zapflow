@@ -210,7 +210,7 @@ export default function SubscriptionPage() {
               <div className="space-y-2">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 text-xs font-bold uppercase tracking-wider">
                   <Star className="size-3 fill-current" />
-                  Plano Atual: {isFromTrial ? 'START' : subscription.plano?.toUpperCase()}
+                  Plano Atual: {isFromTrial ? 'PARCERIA · TESTE' : subscription.plano?.toUpperCase()}
                 </div>
                 <h2 className="text-2xl md:text-3xl font-black">
                   {isFromTrial
@@ -224,6 +224,7 @@ export default function SubscriptionPage() {
                 <p className="text-white/70 font-medium">
                   Valor: {formatCurrency(subscription.valor)}
                   {` • ${paymentSummary}`}
+                  {isFromTrial && ' • Suporte por e-mail'}
                 </p>
               </div>
               {!isFromTrial && <div className="flex gap-3 shrink-0">
