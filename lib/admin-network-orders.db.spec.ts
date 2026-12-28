@@ -14,13 +14,13 @@ suite.each(['TIMESTAMPTZ', 'TIMESTAMP'])('Visão geral da rede (%s)', type => {
     await db.connect();
     await db.query(`
       SET TIME ZONE 'Asia/Tokyo';
-      CREATE TEMP TABLE empresas (id int, nome text, nome_fantasia text, conta_teste bool, planos text);
+      CREATE TEMP TABLE empresas (id int, nome_fantasia text, conta_teste bool, planos text);
       CREATE TEMP TABLE assinaturas (id int, empresa_id int, plano text, status text, data_proxima_cobranca timestamptz);
       CREATE TEMP TABLE pedidos (empresa_id int, status text, status_pagamento text, criado_em ${type});
       INSERT INTO empresas VALUES
-        (1, 'Uma', 'Loja A', false, 'start'), (2, 'Teste de cadastro', NULL, true, 'pro'),
-        (3, 'Loja B', '', false, 'parceria'), (4, 'Loja C', '', false, NULL),
-        (5, 'Loja D', '', false, 'parceria');
+        (1, 'Loja A', false, 'start'), (2, 'Teste de cadastro', true, 'pro'),
+        (3, 'Loja B', false, 'parceria'), (4, '', false, NULL),
+        (5, '   ', false, 'parceria');
       INSERT INTO assinaturas VALUES
         (1, 1, 'start', 'authorized', '2026-12-18 12:00Z'),
         (2, 1, 'pro', 'authorized', '2026-12-19 12:00Z'),
@@ -51,9 +51,10 @@ suite.each(['TIMESTAMPTZ', 'TIMESTAMP'])('Visão geral da rede (%s)', type => {
     expect(week).toMatchObject({ confirmed: 2, cancelled: 2 });
     expect(week.days).toHaveLength(7);
     expect(week.days.reduce((a, d) => a + d.count, 0)).toBe(week.confirmed);
-    expect(week.stores.map(s => [s.id, s.plan, s.confirmed, s.lastDay, s.activeTrial])).toEqual([
-      [1, 'pro', 2, '2026-12-17', false], [3, 'parceria', 0, null, true],
-      [4, null, 0, null, false], [5, 'parceria', 0, null, false],
+    expect([...week.stores].sort((a, b) => a.id - b.id).map(s => [s.id, s.name, s.plan, s.confirmed, s.lastDay, s.activeTrial])).toEqual([
+      [1, 'Loja A', 'pro', 2, '2026-12-17', false],
+      [3, 'Loja B', 'parceria', 0, null, true],
+      [4, 'Loja #4', null, 0, null, false], [5, 'Loja #5', 'parceria', 0, null, false],
     ]);
   });
 

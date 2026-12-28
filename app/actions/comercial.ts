@@ -104,7 +104,8 @@ export async function getComercialStats(): Promise<
       ),
       // No trial, data_proxima_cobranca e o fim do periodo de teste (ver signup).
       pg.raw<TrialVencendo>(
-        `SELECT a.empresa_id, e.nome, a.data_proxima_cobranca AS trial_end_date
+        `SELECT a.empresa_id, COALESCE(NULLIF(btrim(e.nome_fantasia), ''), 'Loja #' || e.id) AS nome,
+                  a.data_proxima_cobranca AS trial_end_date
            FROM assinaturas a
            JOIN empresas e ON e.id = a.empresa_id
           WHERE a.status = 'trialing'
