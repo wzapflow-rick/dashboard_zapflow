@@ -28,6 +28,7 @@ export default function AffiliatePanel({ data }: { data: Awaited<ReturnType<type
   const [statusFilter, setStatusFilter] = useState<ReferralStatus | 'all'>('all');
   const affiliates = data.success ? data.affiliates : [];
   const referrals = data.success ? data.referrals : [];
+  const preview = data.success && data.preview === true;
   const totals = useMemo(() => ({
     clicks: affiliates.reduce((n, a) => n + a.clicks, 0),
     registered: referrals.length, trial: referrals.filter(r => r.status === 'trial').length,
@@ -53,6 +54,7 @@ export default function AffiliatePanel({ data }: { data: Awaited<ReturnType<type
           <p className="mt-1 text-sm text-zinc-400">Links individuais, novos lojistas e conversão em assinaturas.</p></div>
         <button type="button" onClick={() => router.refresh()} className="flex items-center gap-2 rounded-xl border border-zinc-700 px-4 py-2 text-sm hover:bg-zinc-800"><RefreshCw className="size-4" /> Atualizar</button>
       </header>
+      {preview && <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200">Prévia visual · dados ilustrativos. Ações de cadastro e edição estão desativadas nesta versão. Nenhum resultado real é mostrado.</div>}
       {message && <div role="status" className="rounded-xl border border-orange-500/30 bg-orange-500/10 p-3 text-sm text-orange-200">{message}</div>}
       {!data.success ? <div className={cardStyle} role="alert">{data.error}</div> :
         !data.ready ? <section className={cardStyle}><h2 className="font-semibold">Preparar área de afiliados</h2><p className="my-3 text-sm text-zinc-400">Crie as tabelas próprias de acompanhamento, sem alterar contas ou assinaturas existentes.</p>
@@ -79,7 +81,7 @@ export default function AffiliatePanel({ data }: { data: Awaited<ReturnType<type
               <label className="text-sm text-zinc-300">Nome<input required maxLength={120} minLength={2} value={name} onChange={e => setName(e.target.value)} className={inputStyle} placeholder="Nome do criador" /></label>
               <label className="text-sm text-zinc-300">Telefone / WhatsApp<input required maxLength={24} type="tel" value={phone} onChange={e => setPhone(e.target.value)} className={inputStyle} placeholder="(11) 99999-9999" /></label>
               <label className="text-sm text-zinc-300">Código do link (opcional)<input maxLength={48} value={code} onChange={e => setCode(e.target.value)} className={inputStyle} placeholder="ex: chef-do-delivery" /></label>
-              <button disabled={pending} className="rounded-xl bg-orange-500 px-5 py-2.5 font-semibold text-zinc-950 disabled:opacity-50">{pending ? 'Salvando…' : 'Cadastrar'}</button>
+              <button disabled={pending || preview} className="rounded-xl bg-orange-500 px-5 py-2.5 font-semibold text-zinc-950 disabled:opacity-50">{pending ? 'Salvando…' : 'Cadastrar'}</button>
             </form>
             <p className="mt-3 text-xs text-zinc-500">Se deixar o código vazio, geramos um link exclusivo automaticamente.</p>
           </section>
@@ -94,9 +96,9 @@ export default function AffiliatePanel({ data }: { data: Awaited<ReturnType<type
               return <article key={a.id} className={cardStyle}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div><div className="flex items-center gap-2"><h3 className="font-bold">{a.name}</h3><span className={'rounded-full px-2 py-1 text-xs '+(a.active ? 'bg-emerald-500/10 text-emerald-400' : 'bg-zinc-800 text-zinc-400')}>{a.active ? 'Ativo' : 'Pausado'}</span></div><p className="text-sm text-zinc-400">{a.phone}</p></div>
-                  <button type="button" disabled={pending} onClick={() => run(async () => { const result = await setAffiliateActive(a.id, !a.active); if (!result.success) setMessage(result.error || 'Falha'); else router.refresh(); })} className="rounded-lg border border-zinc-700 px-3 py-1.5 text-sm disabled:opacity-50">{a.active ? 'Pausar link' : 'Reativar link'}</button>
+                  <button type="button" disabled={pending || preview} onClick={() => run(async () => { const result = await setAffiliateActive(a.id, !a.active); if (!result.success) setMessage(result.error || 'Falha'); else router.refresh(); })} className="rounded-lg border border-zinc-700 px-3 py-1.5 text-sm disabled:opacity-50">{a.active ? 'Pausar link' : 'Reativar link'}</button>
                 </div>
-                <div className="mt-3 flex gap-2"><input readOnly aria-label={'Link de '+a.name} value={link} className={inputStyle + ' text-orange-300'} onFocus={e => e.target.select()} /><button type="button" onClick={() => copy(link)} className="flex shrink-0 items-center gap-1 rounded-xl border border-orange-500/50 px-3 text-sm font-semibold text-orange-300"><Copy className="size-4" />Copiar</button></div>
+                <div className="mt-3 flex gap-2"><input readOnly aria-label={'Link de '+a.name} value={link} className={inputStyle + ' text-orange-300'} onFocus={e => e.target.select()} /><button type="button" disabled={preview} onClick={() => copy(link)} className="flex shrink-0 items-center gap-1 rounded-xl border border-orange-500/50 px-3 text-sm font-semibold text-orange-300"><Copy className="size-4" />Copiar</button></div>
                 <div className="my-4 grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-7">
                   {[
                     ['Aberturas', a.clicks], ['Visitas estimadas', a.visits], ['Sem cadastro identificado', stats.noSignup], ['Cadastros', stats.registrations], ['Em teste', stats.trials], ['Já pagaram', stats.paid], ['Encerrados/inativos', stats.inactive],

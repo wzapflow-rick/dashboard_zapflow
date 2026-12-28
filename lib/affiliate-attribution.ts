@@ -18,7 +18,7 @@ export function affiliateCode(name: string) {
 
 // This count is an opening of a link, not a verified person or an on-page view.
 export async function recordAffiliateVisit(code: string, previous?: string | null): Promise<string | null> {
-  if (!codePattern.test(code)) return null;
+  if (process.env.VERCEL_ENV === 'preview' || !codePattern.test(code)) return null;
   const visitor = previous && uuidPattern.test(previous) ? previous : null;
   const id = randomUUID();
   const { rows } = await pg.query<{ id: string }>(`
@@ -42,7 +42,7 @@ export async function recordAffiliateVisit(code: string, previous?: string | nul
 
 // Persist the attribution before external checkout. Never send referral/cookie to the provider.
 export async function rememberAffiliateCheckout(visit: string | undefined, token: string) {
-  if (!visit || !uuidPattern.test(visit) || !uuidPattern.test(token)) return;
+  if (process.env.VERCEL_ENV === 'preview' || !visit || !uuidPattern.test(visit) || !uuidPattern.test(token)) return;
   try {
     await pg.query(`
       INSERT INTO public.zapflash_affiliate_checkout_refs (signup_key, visit_id)
@@ -57,7 +57,7 @@ export async function rememberAffiliateCheckout(visit: string | undefined, token
 export async function captureAffiliateReferral(input: {
   empresaId: number; kind: 'trial' | 'paid_checkout'; visit?: string; token?: string;
 }) {
-  if (!Number.isSafeInteger(input.empresaId) || input.empresaId <= 0) return;
+  if (process.env.VERCEL_ENV === 'preview' || !Number.isSafeInteger(input.empresaId) || input.empresaId <= 0) return;
   const visit = input.visit && uuidPattern.test(input.visit) ? input.visit : null;
   const token = input.token && uuidPattern.test(input.token) ? checkoutKey(input.token) : null;
   if (!visit && !token) return;
@@ -78,7 +78,7 @@ export async function captureAffiliateReferral(input: {
 // Invoked only after the existing authenticated Mercado Pago payment lookup
 // approved a signup charge. Activation may happen in another browser later.
 export async function confirmAffiliateCheckoutPaid(token: unknown) {
-  if (typeof token !== 'string' || !uuidPattern.test(token)) return;
+  if (process.env.VERCEL_ENV === 'preview' || typeof token !== 'string' || !uuidPattern.test(token)) return;
   try {
     await pg.query(`
       UPDATE public.zapflash_affiliate_checkout_refs
@@ -90,7 +90,7 @@ export async function confirmAffiliateCheckoutPaid(token: unknown) {
 // Only provider-confirmed receipt calls this. A positive plan price or authorized
 // preapproval alone is not a collected payment.
 export async function recordAffiliatePayment(empresaId: number, kind: 'pix' | 'card' | 'quota', positiveAmount: unknown) {
-  if (!Number.isSafeInteger(empresaId) || empresaId <= 0 ||
+  if (process.env.VERCEL_ENV === 'preview' || !Number.isSafeInteger(empresaId) || empresaId <= 0 ||
       typeof positiveAmount !== 'number' || !Number.isFinite(positiveAmount) || positiveAmount <= 0) return;
   try {
     await pg.query(`

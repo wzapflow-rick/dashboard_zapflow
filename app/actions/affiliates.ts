@@ -42,10 +42,21 @@ export async function initializeAffiliates() {
 }
 
 export async function getAffiliateDashboard(): Promise<
-  { success: true; ready: boolean; affiliates: Affiliate[]; referrals: AffiliateReferral[] } |
+  { success: true; ready: boolean; preview?: boolean; affiliates: Affiliate[]; referrals: AffiliateReferral[] } |
   { success: false; error: string }
 > {
   await requireAdminSession();
+  // The production DB can be shared with previews. Use isolated, explicitly
+  // illustrative figures in preview instead of reading or changing real records.
+  if (process.env.VERCEL_ENV === 'preview') return {
+    success: true, ready: true, preview: true,
+    affiliates: [{id:'preview-demo', code:'exemplo-apenas-preview', name:'Criador de exemplo', phone:'00000000000', active:true, created_at:'2026-12-28T00:00:00Z', clicks:42, visits:30}],
+    referrals: [
+      {empresaId:1, affiliateId:'preview-demo', visitId:'demo1', name:'Lanchonete Exemplo', registeredAt:'2026-12-27T00:00:00Z', firstPaidAt:null, paid:false,status:'trial'},
+      {empresaId:2, affiliateId:'preview-demo', visitId:'demo2', name:'Pizzaria Exemplo', registeredAt:'2026-12-27T00:00:00Z', firstPaidAt:'2026-12-28T00:00:00Z', paid:true,status:'paid_active'},
+      {empresaId:3, affiliateId:'preview-demo', visitId:'demo3', name:'Delivery Exemplo', registeredAt:'2026-12-27T00:00:00Z', firstPaidAt:null, paid:false,status:'trial_expired'},
+    ],
+  };
   try {
     if (!(await storageReady())) return { success: true, ready: false, affiliates: [], referrals: [] };
     const quota = isOrderQuotaEnabled();
