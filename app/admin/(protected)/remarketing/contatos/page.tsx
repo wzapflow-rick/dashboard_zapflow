@@ -2,7 +2,8 @@
 
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { RemarketingLoadError, requireRead, useRemarketingRead } from '@/components/admin/remarketing-read';
 import { Users, Search, RefreshCw, Download, Plus, X, Tag, Target, ChevronLeft, ChevronRight, Phone, Calendar, MessageSquare, Ban, Check, Trash2, UserPlus, ShieldCheck } from 'lucide-react';
 import { 
   getContatos, 
@@ -37,9 +38,10 @@ export default function ContatosPage() {
   const [etiquetas, setEtiquetas] = useState<RemarketingEtiqueta[]>([]);
   const [categorias, setCategorias] = useState<RemarketingCategoria[]>([]);
   const [pagination, setPagination] = useState({ page: 1, limit: 50, total: 0, totalPages: 0 });
-  const [loading, setLoading] = useState(true);
+  const { loading, loadError, run, invalidate } = useRemarketingRead();
+  const [ready, setReady] = useState(false);
   const [search, setSearch] = useState('');
-  const [searchTimeout, setSearchTimeout] = useState<NodeJS.Timeout | null>(null);
+  const searchTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   
   // Modais
   const [showImportModal, setShowImportModal] = useState(false);
@@ -78,28 +80,36 @@ export default function ContatosPage() {
     });
   };
 
-  const loadData = async () => {
-    setLoading(true);
+  const loadData = () => run(async () => {
     const [contatosRes, etiquetasRes, categoriasRes, configRes] = await Promise.all([
-      getContatos(1, 50),
+      getContatos(1, 50, search),
       getEtiquetas(),
       getCategorias(),
       getConfig(),
     ]);
-    
-    if (contatosRes.success) {
-      setContatos(contatosRes.contatos || []);
-      setPagination(contatosRes.pagination || { page: 1, limit: 50, total: 0, totalPages: 0 });
-    }
-    if (etiquetasRes.success) setEtiquetas(etiquetasRes.etiquetas || []);
-    if (categoriasRes.success) setCategorias(categoriasRes.categorias || []);
-    if (configRes.success && configRes.config) setInstanceName(configRes.config.instance_name || '');
-    
-    setLoading(false);
-  };
+    requireRead(contatosRes);
+    requireRead(etiquetasRes);
+    requireRead(categoriasRes);
+    requireRead(configRes);
+    return { contatosRes, etiquetasRes, categoriasRes, configRes };
+  }, ({ contatosRes, etiquetasRes, categoriasRes, configRes }) => {
+    setContatos(contatosRes.contatos || []);
+    setPagination(contatosRes.pagination || { page: 1, limit: 50, total: 0, totalPages: 0 });
+    setEtiquetas(etiquetasRes.etiquetas || []);
+    setCategorias(categoriasRes.categorias || []);
+    setInstanceName(configRes.config?.instance_name || '');
+    setSelectedContatos(new Set());
+    setSelectedContato(null);
+    setShowEtiquetasModal(false);
+    setShowCategoriasModal(false);
+    setReady(true);
+  });
 
   useEffect(() => {
     queueMicrotask(loadData);
+    return () => {
+      if (searchTimeout.current) clearTimeout(searchTimeout.current);
+    };
   }, []);
 
   // Filter evolution contacts when search or filter changes
@@ -124,23 +134,26 @@ export default function ContatosPage() {
     queueMicrotask(() => setFilteredEvolutionContacts(filtered));
   }, [evolutionContacts, importSearch, importFilter]);
 
-  const loadContatos = async (page: number, searchTerm = search) => {
-    setLoading(true);
-    const result = await getContatos(page, 50, searchTerm);
-    if (result.success) {
-      setContatos(result.contatos || []);
+  const loadContatos = (page: number, searchTerm = search) => run(
+    async () => requireRead(await getContatos(page, 50, searchTerm)),
+    result => {
+      const rows = result.contatos || [];
+      setContatos(rows);
       setPagination(result.pagination || { page: 1, limit: 50, total: 0, totalPages: 0 });
-    }
-    setLoading(false);
-  };
+      setSelectedContatos(new Set());
+      setSelectedContato(prev => prev ? rows.find(c => c.id === prev.id) || null : null);
+    },
+  );
 
   const handleSearch = (value: string) => {
     setSearch(value);
-    if (searchTimeout) clearTimeout(searchTimeout);
-    const timeout = setTimeout(() => {
+    // A late response for the last term must not replace a newer search.
+    invalidate();
+    if (searchTimeout.current) clearTimeout(searchTimeout.current);
+    searchTimeout.current = setTimeout(() => {
+      searchTimeout.current = null;
       loadContatos(1, value);
     }, 500);
-    setSearchTimeout(timeout);
   };
 
   const handleFetchEvolution = async () => {
@@ -312,12 +325,7 @@ export default function ContatosPage() {
       await addEtiquetaToContato(selectedContato.id, etiquetaId);
     }
     
-    const result = await getContatos(pagination.page, 50, search);
-    if (result.success) {
-      setContatos(result.contatos || []);
-      const updated = result.contatos?.find(c => c.id === selectedContato.id);
-      if (updated) setSelectedContato(updated);
-    }
+    await loadContatos(pagination.page);
     setActionLoading(key, false);
   };
 
@@ -335,12 +343,7 @@ export default function ContatosPage() {
       await addCategoriaToContato(selectedContato.id, categoriaId);
     }
     
-    const result = await getContatos(pagination.page, 50, search);
-    if (result.success) {
-      setContatos(result.contatos || []);
-      const updated = result.contatos?.find(c => c.id === selectedContato.id);
-      if (updated) setSelectedContato(updated);
-    }
+    await loadContatos(pagination.page);
     setActionLoading(key, false);
   };
 
@@ -355,6 +358,8 @@ export default function ContatosPage() {
     });
   };
 
+  if (loadError) return <RemarketingLoadError title="Contatos" retry={loadData} />;
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -362,11 +367,11 @@ export default function ContatosPage() {
         <div>
           <h1 className="text-2xl font-bold text-white">Contatos</h1>
           <p className="text-slate-400 mt-1">
-            {pagination.total} contatos no total
+            {loading ? "Carregando contatos..." : `${pagination.total} contatos no total`}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {selectedContatos.size > 0 && (
+          {!loading && selectedContatos.size > 0 && (
             <button
               onClick={handleBulkDelete}
               disabled={bulkDeleting}
@@ -378,6 +383,7 @@ export default function ContatosPage() {
           )}
           <button
             onClick={() => setShowAddManualModal(true)}
+            disabled={loading}
             className="flex items-center gap-2 bg-[#27272a] hover:bg-[#2a4a6f] text-white px-4 py-2.5 rounded-xl font-medium transition-all"
           >
             <UserPlus className="size-4" />
@@ -385,6 +391,7 @@ export default function ContatosPage() {
           </button>
           <button
             onClick={() => setShowImportModal(true)}
+            disabled={loading}
             className="flex items-center gap-2 bg-gradient-to-r from-orange-500 to-orange-600 hover:from-orange-600 hover:to-orange-700 text-white px-4 py-2.5 rounded-xl font-medium transition-all shadow-lg shadow-orange-500/20"
           >
             <Download className="size-4" />
@@ -399,6 +406,7 @@ export default function ContatosPage() {
         <input
           type="text"
           value={search}
+          disabled={!ready}
           onChange={(e) => handleSearch(e.target.value)}
           placeholder="Buscar por nome, telefone..."
           className="w-full bg-[#111113] border border-[#27272a] rounded-xl pl-12 pr-4 py-3.5 text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-orange-500/50 focus:border-orange-500 transition-all"
@@ -627,7 +635,7 @@ export default function ContatosPage() {
         )}
 
         {/* Pagination */}
-        {pagination.totalPages > 1 && (
+        {!loading && pagination.totalPages > 1 && (
           <div className="px-6 py-4 border-t border-[#27272a] flex items-center justify-center bg-[#09090b]/50">
             <div className="flex items-center gap-2">
               <button

@@ -3,7 +3,7 @@
 import { requireAdminSession } from '@/lib/admin-session';
 
 import { pg } from '@/lib/postgres';
-import { resolverJidWhatsApp, avaliarRespostaEvolution } from '@/lib/whatsapp-jid';
+import { despacharFila } from '@/lib/remarketing-dispatch';
 import {
   DESCRICAO_MOTIVO_BLOQUEIO,
   motivoBloqueioEnvio,
@@ -534,7 +534,11 @@ export async function getContatos(page = 1, limit = 50, search = ''): Promise<{
 }> {
   await requireAdminSession();
   try {
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      return { success: false, error: 'Paginacao invalida' };
+    }
     const offset = (page - 1) * limit;
+    if (!Number.isSafeInteger(offset)) return { success: false, error: 'Paginacao invalida' };
     
     let whereClause = '1=1';
     const params: unknown[] = [];
@@ -555,26 +559,41 @@ export async function getContatos(page = 1, limit = 50, search = ''): Promise<{
       SELECT c.* FROM "${REMARKETING_CONTATOS_TABLE}" c
       WHERE ${whereClause}
       ORDER BY c.ultima_interacao DESC NULLS LAST, c.id DESC
-      LIMIT ${limit} OFFSET ${offset}
-    `, params);
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `, [...params, limit, offset]);
     
-    // Get etiquetas for each contato
-    for (const contato of contatos) {
-      const etiquetas = await pg.raw<RemarketingEtiqueta>(`
-        SELECT e.* FROM "${REMARKETING_ETIQUETAS_TABLE}" e
+    // Fetch both relations for the current page in bulk, preserving all rows
+    // (including empty relations) without two round trips per lead.
+    if (contatos.length) {
+      const ids = contatos.map(contato => contato.id);
+      const etiquetas = await pg.raw<RemarketingEtiqueta & { contato_id: number }>(`
+        SELECT ce.contato_id, e.* FROM "${REMARKETING_ETIQUETAS_TABLE}" e
         INNER JOIN "${REMARKETING_CONTATOS_ETIQUETAS_TABLE}" ce ON ce.etiqueta_id = e.id
-        WHERE ce.contato_id = $1
-      `, [contato.id]);
-      contato.etiquetas = etiquetas;
-      
-      const categorias = await pg.raw<RemarketingCategoria>(`
-        SELECT cat.* FROM "${REMARKETING_CATEGORIAS_TABLE}" cat
+        WHERE ce.contato_id = ANY($1::integer[])
+      `, [ids]);
+      const categorias = await pg.raw<RemarketingCategoria & { contato_id: number }>(`
+        SELECT cc.contato_id, cat.* FROM "${REMARKETING_CATEGORIAS_TABLE}" cat
         INNER JOIN "${REMARKETING_CONTATOS_CATEGORIAS_TABLE}" cc ON cc.categoria_id = cat.id
-        WHERE cc.contato_id = $1
-      `, [contato.id]);
-      contato.categorias = categorias;
+        WHERE cc.contato_id = ANY($1::integer[])
+      `, [ids]);
+      const etiquetasPorContato = new Map<number, RemarketingEtiqueta[]>();
+      const categoriasPorContato = new Map<number, RemarketingCategoria[]>();
+      for (const { contato_id, ...etiqueta } of etiquetas) {
+        const list = etiquetasPorContato.get(contato_id) || [];
+        list.push(etiqueta);
+        etiquetasPorContato.set(contato_id, list);
+      }
+      for (const { contato_id, ...categoria } of categorias) {
+        const list = categoriasPorContato.get(contato_id) || [];
+        list.push(categoria);
+        categoriasPorContato.set(contato_id, list);
+      }
+      for (const contato of contatos) {
+        contato.etiquetas = etiquetasPorContato.get(contato.id) || [];
+        contato.categorias = categoriasPorContato.get(contato.id) || [];
+      }
     }
-    
+
     return { 
       success: true, 
       contatos,
@@ -752,7 +771,11 @@ export async function getFila(page = 1, limit = 50, status?: string): Promise<{
 }> {
   await requireAdminSession();
   try {
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      return { success: false, error: 'Paginacao invalida' };
+    }
     const offset = (page - 1) * limit;
+    if (!Number.isSafeInteger(offset)) return { success: false, error: 'Paginacao invalida' };
     
     let whereClause = '1=1';
     const params: unknown[] = [];
@@ -779,8 +802,8 @@ export async function getFila(page = 1, limit = 50, status?: string): Promise<{
       LEFT JOIN "${REMARKETING_CATEGORIAS_TABLE}" cat ON cat.id = f.categoria_id
       WHERE ${whereClause}
       ORDER BY f.prioridade ASC, f.agendado_para ASC
-      LIMIT ${limit} OFFSET ${offset}
-    `, params);
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `, [...params, limit, offset]);
 
     const contagemRows = await pg.raw<{ status: string; total: string }>(`
       SELECT status, COUNT(*)::text AS total FROM "${REMARKETING_FILA_TABLE}" GROUP BY status
@@ -896,22 +919,15 @@ export async function addToFila(data: {
   }
 }
 
-export async function updateFilaItem(id: number, data: Partial<RemarketingFilaItem>): Promise<{ success: boolean; error?: string }> {
-  await requireAdminSession();
-  try {
-    await pg.update(REMARKETING_FILA_TABLE, id, data);
-    return { success: true };
-  } catch (error) {
-    console.error('[Remarketing] Erro ao atualizar item da fila:', error);
-    return { success: false, error: 'Erro ao atualizar item da fila' };
-  }
-}
-
 export async function cancelarFilaItem(id: number): Promise<{ success: boolean; error?: string }> {
   await requireAdminSession();
   try {
-    await pg.update(REMARKETING_FILA_TABLE, id, { status: 'cancelado' });
-    return { success: true };
+    const rows = await pg.raw<{ id: number }>(
+      `UPDATE "${REMARKETING_FILA_TABLE}" SET status = 'cancelado'
+       WHERE id = $1 AND status = 'pendente' AND enviado_em IS NULL
+       RETURNING id`, [id]
+    );
+    return rows.length ? { success: true } : { success: false, error: 'Item não está mais pendente.' };
   } catch (error) {
     console.error('[Remarketing] Erro ao cancelar item da fila:', error);
     return { success: false, error: 'Erro ao cancelar item da fila' };
@@ -921,144 +937,22 @@ export async function cancelarFilaItem(id: number): Promise<{ success: boolean; 
 export async function processarFilaItem(id: number): Promise<{ success: boolean; error?: string }> {
   await requireAdminSession();
   try {
-    // Tipo para resultado do JOIN
-    interface FilaItemComContato extends RemarketingFilaItem {
-      contato_telefone?: string;
-      contato_remote_jid?: string;
-    }
-    
-    // Buscar o item da fila
-    const items = await pg.raw<FilaItemComContato>(`
-      SELECT f.*, 
-        c.telefone as contato_telefone, 
-        c.remote_jid as contato_remote_jid
-      FROM "${REMARKETING_FILA_TABLE}" f
-      LEFT JOIN "${REMARKETING_CONTATOS_TABLE}" c ON c.id = f.contato_id
-      WHERE f.id = $1
-    `, [id]);
-    
-    if (!items || items.length === 0) {
-      return { success: false, error: 'Item nao encontrado' };
-    }
-    
-    const item = items[0];
-    
-    if (item.status !== 'pendente' && item.status !== 'erro') {
-      return { success: false, error: 'Item ja foi processado ou cancelado' };
-    }
-
-    const motivoBloqueio = await motivoBloqueioContato(item.contato_id);
-    if (motivoBloqueio) {
-      await pg.update(REMARKETING_FILA_TABLE, id, {
-        status: 'cancelado',
-        erro: DESCRICAO_MOTIVO_BLOQUEIO[motivoBloqueio],
-      });
-      return { success: false, error: DESCRICAO_MOTIVO_BLOQUEIO[motivoBloqueio] };
-    }
-    
-    // Buscar config
     const configRes = await getConfig();
-    if (!configRes.success || !configRes.config) {
-      return { success: false, error: 'Configuracao nao encontrada' };
-    }
-    
     const config = configRes.config;
-    const EVO_URL = process.env.EVOLUTION_URL || 'https://evo.wzapflow.com.br';
-    const EVO_KEY = process.env.EVOLUTION_API_KEY || '';
-    
-    if (!EVO_KEY || !config.instance_name) {
+    const apiKey = process.env.EVOLUTION_API_KEY || '';
+    if (!configRes.success || !config?.instance_name || !apiKey) {
       return { success: false, error: 'Evolution API nao configurada' };
     }
-    
-    // Atualizar status para enviando
-    await pg.update(REMARKETING_FILA_TABLE, id, { 
-      status: 'enviando',
-      tentativas: (item.tentativas || 0) + 1,
+    const res = await despacharFila(id, {
+      manual: true,
+      instancia: config.instance_name,
+      baseUrl: process.env.EVOLUTION_URL || 'https://evo.wzapflow.com.br',
+      apiKey,
     });
-    
-    // Enviar mensagem via Evolution API.
-    // Se ja temos um remote_jid vindo da Evolution, ele ja e valido; caso
-    // contrario (fallback pelo telefone) resolvemos o JID correto para evitar
-    // o problema do 9o digito no Brasil.
-    const creds = { baseUrl: EVO_URL, apiKey: EVO_KEY };
-    let remoteJid = item.contato_remote_jid || '';
-
-    if (!remoteJid && item.contato_telefone) {
-      const { jid, exists } = await resolverJidWhatsApp(item.contato_telefone, config.instance_name, creds);
-      if (exists === false) {
-        await pg.update(REMARKETING_FILA_TABLE, id, {
-          status: 'erro',
-          erro: 'numero nao tem WhatsApp (verifique o telefone cadastrado)',
-        });
-        return { success: false, error: 'numero nao tem WhatsApp' };
-      }
-      remoteJid = jid || `${String(item.contato_telefone).replace(/\D/g, '')}@s.whatsapp.net`;
-    }
-
-    try {
-      const response = await fetch(`${EVO_URL}/message/sendText/${config.instance_name}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'apikey': EVO_KEY,
-        },
-        body: JSON.stringify({
-          number: remoteJid,
-          text: item.conteudo_final,
-        }),
-      });
-
-      // Le e parseia a resposta para validar de verdade (nao so response.ok)
-      const rawText = await response.text();
-      let result: any = rawText;
-      try { result = JSON.parse(rawText); } catch { /* mantem texto cru */ }
-
-      const avaliacao = avaliarRespostaEvolution(response.ok, response.status, result);
-      if (!avaliacao.success) {
-        throw new Error(avaliacao.error || `Evolution API error: ${response.status}`);
-      }
-
-      // Sucesso - atualizar item
-      await pg.update(REMARKETING_FILA_TABLE, id, { 
-        status: 'enviado',
-        enviado_em: new Date().toISOString(),
-      });
-      
-      // Atualizar contato
-      if (item.contato_id) {
-        await pg.raw(`
-          UPDATE "${REMARKETING_CONTATOS_TABLE}" 
-          SET total_msgs_enviadas = COALESCE(total_msgs_enviadas, 0) + 1,
-              ultima_interacao = NOW()
-          WHERE id = $1
-        `, [item.contato_id]);
-      }
-      
-      // Adicionar ao historico
-      await pg.create(REMARKETING_HISTORICO_TABLE, {
-        contato_id: item.contato_id,
-        tipo: 'enviado',
-        descricao: `Mensagem enviada: ${item.conteudo_final?.substring(0, 100)}...`,
-        dados: JSON.stringify({ fila_id: id, mensagem_id: item.mensagem_id }),
-      });
-      
-      return { success: true };
-      
-    } catch (sendError) {
-      // Erro ao enviar - atualizar item
-      const errorMessage = sendError instanceof Error ? sendError.message : 'Erro desconhecido';
-      
-      await pg.update(REMARKETING_FILA_TABLE, id, { 
-        status: 'erro',
-        erro: errorMessage,
-      });
-      
-      return { success: false, error: errorMessage };
-    }
-    
+    return res.status === 'enviado' ? { success: true } : { success: false, error: res.error };
   } catch (error) {
     console.error('[Remarketing] Erro ao processar item da fila:', error);
-    return { success: false, error: 'Erro ao processar item da fila' };
+    return { success: false, error: 'Erro ao processar item da fila; confira o status antes de repetir.' };
   }
 }
 
@@ -1066,7 +960,7 @@ export async function processarFilaItem(id: number): Promise<{ success: boolean;
 // HISTORICO
 // ============================================================
 
-export async function getHistorico(page = 1, limit = 50, contatoId?: number): Promise<{ 
+export async function getHistorico(page = 1, limit = 50, contatoId?: number, tipo?: string): Promise<{
   success: boolean; 
   historico?: RemarketingHistorico[]; 
   pagination?: { page: number; limit: number; total: number; totalPages: number };
@@ -1074,7 +968,11 @@ export async function getHistorico(page = 1, limit = 50, contatoId?: number): Pr
 }> {
   await requireAdminSession();
   try {
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      return { success: false, error: 'Paginacao invalida' };
+    }
     const offset = (page - 1) * limit;
+    if (!Number.isSafeInteger(offset)) return { success: false, error: 'Paginacao invalida' };
     
     let whereClause = '1=1';
     const params: unknown[] = [];
@@ -1084,6 +982,11 @@ export async function getHistorico(page = 1, limit = 50, contatoId?: number): Pr
       params.push(contatoId);
     }
     
+    if (tipo) {
+      params.push(tipo);
+      whereClause += ` AND h.tipo = $${params.length}`;
+    }
+
     // Count total
     const countResult = await pg.raw<{ total: string }>(`
       SELECT COUNT(*) as total FROM "${REMARKETING_HISTORICO_TABLE}" h WHERE ${whereClause}
@@ -1098,9 +1001,9 @@ export async function getHistorico(page = 1, limit = 50, contatoId?: number): Pr
       FROM "${REMARKETING_HISTORICO_TABLE}" h
       LEFT JOIN "${REMARKETING_CONTATOS_TABLE}" c ON c.id = h.contato_id
       WHERE ${whereClause}
-      ORDER BY h.created_at DESC
-      LIMIT ${limit} OFFSET ${offset}
-    `, params);
+      ORDER BY h.created_at DESC, h.id DESC
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `, [...params, limit, offset]);
     
     return { 
       success: true, 

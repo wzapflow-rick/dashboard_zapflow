@@ -3,6 +3,7 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { useEffect, useState } from 'react';
+import { RemarketingLoadError, requireRead, useRemarketingRead } from '@/components/admin/remarketing-read';
 import { 
   MessageSquare, 
   Plus, 
@@ -57,7 +58,7 @@ export default function MensagensPage() {
   const [tiposDor, setTiposDor] = useState<RemarketingTipoDor[]>([]);
   const [categorias, setCategorias] = useState<RemarketingCategoria[]>([]);
   const [combinacoes, setCombinacoes] = useState<RemarketingCombinacao[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { loading, loadError, run } = useRemarketingRead();
   
   // Mensagem Modal
   const [showMensagemModal, setShowMensagemModal] = useState(false);
@@ -96,22 +97,24 @@ export default function MensagensPage() {
     mensagem_id: null as number | null,
   });
 
-  const loadData = async () => {
-    setLoading(true);
+  const loadData = () => run(async () => {
     const [msgRes, tiposRes, catRes, combRes] = await Promise.all([
       getMensagens(),
       getTiposDor(),
       getCategorias(),
       getCombinacoes(),
     ]);
-    
-    if (msgRes.success) setMensagens(msgRes.mensagens || []);
-    if (tiposRes.success) setTiposDor(tiposRes.tipos || []);
-    if (catRes.success) setCategorias(catRes.categorias || []);
-    if (combRes.success) setCombinacoes(combRes.combinacoes || []);
-    
-    setLoading(false);
-  };
+    requireRead(msgRes);
+    requireRead(tiposRes);
+    requireRead(catRes);
+    requireRead(combRes);
+    return { msgRes, tiposRes, catRes, combRes };
+  }, ({ msgRes, tiposRes, catRes, combRes }) => {
+    setMensagens(msgRes.mensagens || []);
+    setTiposDor(tiposRes.tipos || []);
+    setCategorias(catRes.categorias || []);
+    setCombinacoes(combRes.combinacoes || []);
+  });
 
   useEffect(() => {
     queueMicrotask(() => loadData());
@@ -267,6 +270,8 @@ export default function MensagensPage() {
     return found?.icon || MessageSquare;
   };
 
+  if (loadError) return <RemarketingLoadError title="Mensagens" retry={loadData} />;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -282,6 +287,7 @@ export default function MensagensPage() {
       <div className="flex gap-2 border-b border-[#27272a] pb-4">
         <button
           onClick={openCreateMensagem}
+          disabled={loading}
           className="flex items-center gap-2 bg-gradient-to-r from-orange-500 to-orange-600 hover:from-orange-600 hover:to-orange-700 text-white px-4 py-2 rounded-lg font-medium transition-all text-sm"
         >
           <Plus className="size-4" />
@@ -289,6 +295,7 @@ export default function MensagensPage() {
         </button>
         <button
           onClick={openCreateTipoDor}
+          disabled={loading}
           className="flex items-center gap-2 bg-[#18181b] hover:bg-[#27272a] text-white px-4 py-2 rounded-lg font-medium transition-all text-sm"
         >
           <Plus className="size-4" />
@@ -296,6 +303,7 @@ export default function MensagensPage() {
         </button>
         <button
           onClick={() => setShowCombinacoesModal(true)}
+          disabled={loading}
           className="flex items-center gap-2 bg-[#18181b] hover:bg-[#27272a] text-white px-4 py-2 rounded-lg font-medium transition-all text-sm"
         >
           <Link2 className="size-4" />

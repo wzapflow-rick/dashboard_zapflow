@@ -3,6 +3,7 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { useEffect, useState } from 'react';
+import { RemarketingLoadError, requireRead, useRemarketingRead } from '@/components/admin/remarketing-read';
 import { 
   History, 
   RefreshCw, 
@@ -36,22 +37,19 @@ const TIPO_CONFIG: Record<string, { label: string; color: string; icon: typeof M
 export default function HistoricoPage() {
   const [historico, setHistorico] = useState<RemarketingHistorico[]>([]);
   const [pagination, setPagination] = useState({ page: 1, limit: 50, total: 0, totalPages: 0 });
-  const [loading, setLoading] = useState(true);
+  const { loading, loadError, run, invalidate } = useRemarketingRead();
   const [tipoFilter, setTipoFilter] = useState<string>('');
 
-  async function loadHistorico(page: number) {
-    setLoading(true);
-    const result = await getHistorico(page, 50);
-    if (result.success) {
+  function loadHistorico(page: number) {
+    return run(async () => requireRead(await getHistorico(page, 50, undefined, tipoFilter || undefined)), result => {
       setHistorico(result.historico || []);
       setPagination(result.pagination || { page: 1, limit: 50, total: 0, totalPages: 0 });
-    }
-    setLoading(false);
+    });
   }
 
   useEffect(() => {
     queueMicrotask(() => loadHistorico(1));
-  }, []);
+  }, [tipoFilter]);
 
   const formatDate = (date: string) => {
     return new Date(date).toLocaleString('pt-BR', {
@@ -67,9 +65,7 @@ export default function HistoricoPage() {
     return TIPO_CONFIG[tipo] || { label: tipo, color: 'slate', icon: MessageSquare };
   };
 
-  const filteredHistorico = tipoFilter 
-    ? historico.filter(h => h.tipo === tipoFilter)
-    : historico;
+  if (loadError) return <RemarketingLoadError title="Historico" retry={() => loadHistorico(1)} />;
 
   return (
     <div className="space-y-6">
@@ -99,7 +95,7 @@ export default function HistoricoPage() {
         <Filter className="size-5 text-slate-500" />
         <select
           value={tipoFilter}
-          onChange={(e) => setTipoFilter(e.target.value)}
+          onChange={(e) => { invalidate(); setTipoFilter(e.target.value); }}
           className="bg-[#111113] border border-[#27272a] rounded-lg px-4 py-2 text-white focus:outline-none focus:border-orange-500"
         >
           <option value="">Todos os tipos</option>
@@ -115,14 +111,14 @@ export default function HistoricoPage() {
           <div className="flex justify-center py-12">
             <MorphingInfinity className="size-8 text-orange-500" />
           </div>
-        ) : filteredHistorico.length === 0 ? (
+        ) : historico.length === 0 ? (
           <div className="text-center py-12 text-slate-400">
             <History className="size-12 mx-auto mb-4 opacity-50" />
             <p>Nenhum registro encontrado</p>
           </div>
         ) : (
           <div className="divide-y divide-[#27272a]/50">
-            {filteredHistorico.map((item) => {
+            {historico.map((item) => {
               const tipoConfig = getTipoConfig(item.tipo);
               const TipoIcon = tipoConfig.icon;
               return (
@@ -202,7 +198,7 @@ export default function HistoricoPage() {
         )}
 
         {/* Paginacao */}
-        {pagination.totalPages > 1 && (
+        {!loading && pagination.totalPages > 1 && (
           <div className="px-6 py-4 border-t border-[#27272a] flex items-center justify-center">
             <div className="flex items-center gap-2">
               <button

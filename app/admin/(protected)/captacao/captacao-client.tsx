@@ -86,11 +86,11 @@ export default function CaptacaoClient() {
         }
         setSucesso(
             `${res.importados} lead(s) importado(s) para o funil de remarketing.` +
-                (res.pulados ? ` ${res.pulados} pulado(s) (telefone inválido).` : ''),
+                (res.pulados ? ` ${res.pulados} pulado(s) (telefone inválido ou falha na importação).` : ''),
         );
         // marca os importados como ja existentes
         setLeads((prev) =>
-            prev.map((l) => (selecionados.has(l.place_id) ? { ...l, jaExiste: true } : l)),
+            prev.map((l) => (res.idsImportados?.includes(l.place_id) ? { ...l, jaExiste: true } : l)),
         );
         setSelecionados(new Set());
     }
@@ -107,10 +107,10 @@ export default function CaptacaoClient() {
                         <Radar className="size-6" />
                     </div>
                     <div>
-                        <h1 className="text-2xl font-bold text-white text-balance">Captação de Delivery Ativo</h1>
+                        <h1 className="text-2xl font-bold text-white text-balance">Captação de estabelecimentos</h1>
                         <p className="text-slate-400 text-sm mt-1 text-pretty">
-                            Busque lojas de delivery por cidade e tipo de comida no mapa (OpenStreetMap), filtre os
-                            melhores leads e jogue direto no funil de remarketing. Gratuito e sem limites.
+                            Busque estabelecimentos por cidade e tipo de comida no OpenStreetMap. A busca não confirma
+                            operação ativa, serviço de delivery nem WhatsApp. Telefones públicos serão verificados antes de um disparo.
                         </p>
                     </div>
                 </div>
@@ -197,7 +197,7 @@ export default function CaptacaoClient() {
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                             <p className="text-slate-400 text-sm">
                                 {leads.length} loja(s) · <span className="text-emerald-400">{novos} nova(s)</span> ·{' '}
-                                {elegiveis} com telefone válido
+                                {elegiveis} com telefone público
                             </p>
                             <div className="flex items-center gap-3">
                                 <button
@@ -255,6 +255,11 @@ export default function CaptacaoClient() {
                                                         já na base
                                                     </span>
                                                 )}
+                                                {lead.delivery && (
+                                                    <span className="text-[10px] uppercase tracking-wide bg-[#27272a]/50 text-slate-400 px-2 py-0.5 rounded-full">
+                                                        {lead.delivery === 'informado' ? 'delivery informado no mapa' : lead.delivery === 'nao_oferece' ? 'mapa indica sem delivery' : 'delivery não confirmado'}
+                                                    </span>
+                                                )}
                                                 {lead.tipo && (
                                                     <span className="text-[10px] uppercase tracking-wide bg-[#27272a]/50 text-slate-400 px-2 py-0.5 rounded-full">
                                                         {lead.tipo}
@@ -264,7 +269,7 @@ export default function CaptacaoClient() {
                                             <div className="flex items-center gap-4 mt-1.5 text-xs text-slate-400 flex-wrap">
                                                 {lead.telefone ? (
                                                     <span className="flex items-center gap-1">
-                                                        <Phone className="size-3.5" /> {lead.telefone}
+                                                        <Phone className="size-3.5" /> {lead.telefone} · WhatsApp não verificado
                                                     </span>
                                                 ) : (
                                                     <span className="flex items-center gap-1 text-amber-500/80">

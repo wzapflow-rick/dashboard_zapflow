@@ -6,7 +6,7 @@ import { pg } from '@/lib/postgres';
 import { importarContato } from '@/app/actions/remarketing';
 
 // ---------------------------------------------------------------------------
-// Captacao de Delivery ATIVO via OpenStreetMap (Nominatim + Overpass) - GRATIS
+// Captacao de estabelecimentos de alimentação via OpenStreetMap (Nominatim + Overpass) - GRATIS
 // Busca lojas de comida por cidade + tipo, filtra leads com telefone e joga
 // no funil de remarketing. Nao usa chave de API nem cobranca.
 // ---------------------------------------------------------------------------
@@ -21,6 +21,7 @@ export interface LeadCaptado {
     place_id: string;
     nome: string;
     telefone: string | null;
+    delivery?: 'informado' | 'nao_informado' | 'nao_oferece';
     endereco: string | null;
     rating: number | null;
     total_avaliacoes: number | null;
@@ -113,8 +114,8 @@ function montarEndereco(tags: Record<string, string>): string | null {
     return partes.length ? partes.join(' - ') : null;
 }
 
-/** Converte telefone em digitos com DDI 55 + remote_jid de WhatsApp. */
-function montarWhatsApp(telefone: string | null | undefined): { remote_jid: string; telefone: string } | null {
+/** Normaliza telefone público; sua existência no WhatsApp ainda não foi verificada. */
+function normalizarTelefonePublico(telefone: string | null | undefined): string | null {
     if (!telefone) return null;
     // pode vir varios numeros separados por ; - pega o primeiro
     const primeiro = telefone.split(';')[0];
@@ -124,7 +125,7 @@ function montarWhatsApp(telefone: string | null | undefined): { remote_jid: stri
     }
     if (digitos.length < 10 || digitos.length > 11) return null;
     const comDdi = `55${digitos}`;
-    return { remote_jid: `${comDdi}@s.whatsapp.net`, telefone: comDdi };
+    return comDdi;
 }
 
 /** Pega o melhor telefone disponivel nas tags. */
@@ -245,7 +246,7 @@ export async function buscarLeads(input: {
             const tags = el.tags;
             if (!tags || !tags.name) return false;
             if (!combinaComTermo(tags, tokens)) return false;
-            if (soComTelefone && !extrairTelefone(tags)) return false;
+            if (soComTelefone && !normalizarTelefonePublico(extrairTelefone(tags))) return false;
             return true;
         });
 
@@ -269,7 +270,7 @@ export async function buscarLeads(input: {
             existentes.forEach((e) => jaCaptados.add(e.place_id));
 
             const telsBusca = filtrados
-                .map((el) => montarWhatsApp(extrairTelefone(el.tags!))?.telefone)
+                .map((el) => normalizarTelefonePublico(extrairTelefone(el.tags!)))
                 .filter(Boolean) as string[];
             if (telsBusca.length) {
                 const remk = await pg.raw<{ telefone: string }>(
@@ -284,8 +285,8 @@ export async function buscarLeads(input: {
             const tags = el.tags!;
             const place_id = placeIdDe(el);
             const telBruto = extrairTelefone(tags);
-            const wa = montarWhatsApp(telBruto);
-            const jaExiste = jaCaptados.has(place_id) || (wa ? telefonesExistentes.has(wa.telefone) : false);
+            const telefone = normalizarTelefonePublico(telBruto);
+            const jaExiste = jaCaptados.has(place_id) || (telefone ? telefonesExistentes.has(telefone) : false);
             const lat = el.lat ?? el.center?.lat;
             const lon = el.lon ?? el.center?.lon;
             const mapsUri =
@@ -295,7 +296,8 @@ export async function buscarLeads(input: {
             return {
                 place_id,
                 nome: tags.name || 'Sem nome',
-                telefone: telBruto,
+                telefone,
+                delivery: tags.delivery === 'yes' ? 'informado' : tags.delivery === 'no' ? 'nao_oferece' : 'nao_informado',
                 endereco: montarEndereco(tags),
                 rating: null, // OpenStreetMap nao tem avaliacoes
                 total_avaliacoes: null,
@@ -327,7 +329,7 @@ export async function importarLeads(input: {
     cidade: string;
     tipoComida: string;
     leads: LeadCaptado[];
-}): Promise<{ success: boolean; importados?: number; pulados?: number; error?: string }> {
+}): Promise<{ success: boolean; importados?: number; pulados?: number; idsImportados?: string[]; error?: string }> {
   await requireAdminSession();
     try {
         if (!input.leads?.length) {
@@ -336,17 +338,18 @@ export async function importarLeads(input: {
 
         let importados = 0;
         let pulados = 0;
+        const idsImportados: string[] = [];
 
         for (const lead of input.leads) {
-            const wa = montarWhatsApp(lead.telefone);
-            if (!wa) {
+            const telefone = normalizarTelefonePublico(lead.telefone);
+            if (!telefone) {
                 pulados++;
                 continue;
             }
 
             const res = await importarContato({
-                remote_jid: wa.remote_jid,
-                telefone: wa.telefone,
+                remote_jid: `telefone:${telefone}`, // marcador, não é JID do WhatsApp
+                telefone,
                 nome: lead.nome,
                 origem: 'captacao',
             });
@@ -369,7 +372,7 @@ export async function importarLeads(input: {
                 await pg.create(CAPTACAO_TABLE, {
                     place_id: lead.place_id,
                     nome: lead.nome,
-                    telefone: wa.telefone,
+                    telefone,
                     endereco: lead.endereco,
                     rating: lead.rating,
                     total_avaliacoes: lead.total_avaliacoes,
@@ -384,9 +387,10 @@ export async function importarLeads(input: {
                 });
             }
             importados++;
+            idsImportados.push(lead.place_id);
         }
 
-        return { success: true, importados, pulados };
+        return { success: true, importados, pulados, idsImportados };
     } catch (error) {
         console.error('[Captacao] Erro ao importar leads:', error);
         return { success: false, error: 'Erro interno ao importar leads.' };
