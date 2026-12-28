@@ -404,7 +404,12 @@ export async function aprovarEnvio(filaId: number): Promise<{ success: boolean; 
 export async function rejeitarEnvio(filaId: number): Promise<{ success: boolean; error?: string }> {
   await requireAdminSession();
   try {
-    await pg.update(REMARKETING_FILA_TABLE, filaId, { status: 'cancelado' });
+    const cancelados = await pg.raw<{ id: number }>(
+      `UPDATE "${REMARKETING_FILA_TABLE}" SET status = 'cancelado'
+       WHERE id = $1 AND status = $2 AND enviado_em IS NULL RETURNING id`,
+      [filaId, STATUS_AGUARDANDO_APROVACAO],
+    );
+    if (!cancelados.length) return { success: false, error: 'Este envio não aguarda mais aprovação.' };
 
     await pg.raw(`
       UPDATE "${REMARKETING_CADENCIA_ENVIOS_TABLE}"

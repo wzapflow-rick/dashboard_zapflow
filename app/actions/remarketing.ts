@@ -3,7 +3,7 @@
 import { requireAdminSession } from '@/lib/admin-session';
 
 import { pg } from '@/lib/postgres';
-import { resolverJidWhatsApp, avaliarRespostaEvolution } from '@/lib/whatsapp-jid';
+import { despacharFila } from '@/lib/remarketing-dispatch';
 import {
   DESCRICAO_MOTIVO_BLOQUEIO,
   motivoBloqueioEnvio,
@@ -896,22 +896,15 @@ export async function addToFila(data: {
   }
 }
 
-export async function updateFilaItem(id: number, data: Partial<RemarketingFilaItem>): Promise<{ success: boolean; error?: string }> {
-  await requireAdminSession();
-  try {
-    await pg.update(REMARKETING_FILA_TABLE, id, data);
-    return { success: true };
-  } catch (error) {
-    console.error('[Remarketing] Erro ao atualizar item da fila:', error);
-    return { success: false, error: 'Erro ao atualizar item da fila' };
-  }
-}
-
 export async function cancelarFilaItem(id: number): Promise<{ success: boolean; error?: string }> {
   await requireAdminSession();
   try {
-    await pg.update(REMARKETING_FILA_TABLE, id, { status: 'cancelado' });
-    return { success: true };
+    const rows = await pg.raw<{ id: number }>(
+      `UPDATE "${REMARKETING_FILA_TABLE}" SET status = 'cancelado'
+       WHERE id = $1 AND status = 'pendente' AND enviado_em IS NULL
+       RETURNING id`, [id]
+    );
+    return rows.length ? { success: true } : { success: false, error: 'Item não está mais pendente.' };
   } catch (error) {
     console.error('[Remarketing] Erro ao cancelar item da fila:', error);
     return { success: false, error: 'Erro ao cancelar item da fila' };
@@ -921,144 +914,22 @@ export async function cancelarFilaItem(id: number): Promise<{ success: boolean; 
 export async function processarFilaItem(id: number): Promise<{ success: boolean; error?: string }> {
   await requireAdminSession();
   try {
-    // Tipo para resultado do JOIN
-    interface FilaItemComContato extends RemarketingFilaItem {
-      contato_telefone?: string;
-      contato_remote_jid?: string;
-    }
-    
-    // Buscar o item da fila
-    const items = await pg.raw<FilaItemComContato>(`
-      SELECT f.*, 
-        c.telefone as contato_telefone, 
-        c.remote_jid as contato_remote_jid
-      FROM "${REMARKETING_FILA_TABLE}" f
-      LEFT JOIN "${REMARKETING_CONTATOS_TABLE}" c ON c.id = f.contato_id
-      WHERE f.id = $1
-    `, [id]);
-    
-    if (!items || items.length === 0) {
-      return { success: false, error: 'Item nao encontrado' };
-    }
-    
-    const item = items[0];
-    
-    if (item.status !== 'pendente' && item.status !== 'erro') {
-      return { success: false, error: 'Item ja foi processado ou cancelado' };
-    }
-
-    const motivoBloqueio = await motivoBloqueioContato(item.contato_id);
-    if (motivoBloqueio) {
-      await pg.update(REMARKETING_FILA_TABLE, id, {
-        status: 'cancelado',
-        erro: DESCRICAO_MOTIVO_BLOQUEIO[motivoBloqueio],
-      });
-      return { success: false, error: DESCRICAO_MOTIVO_BLOQUEIO[motivoBloqueio] };
-    }
-    
-    // Buscar config
     const configRes = await getConfig();
-    if (!configRes.success || !configRes.config) {
-      return { success: false, error: 'Configuracao nao encontrada' };
-    }
-    
     const config = configRes.config;
-    const EVO_URL = process.env.EVOLUTION_URL || 'https://evo.wzapflow.com.br';
-    const EVO_KEY = process.env.EVOLUTION_API_KEY || '';
-    
-    if (!EVO_KEY || !config.instance_name) {
+    const apiKey = process.env.EVOLUTION_API_KEY || '';
+    if (!configRes.success || !config?.instance_name || !apiKey) {
       return { success: false, error: 'Evolution API nao configurada' };
     }
-    
-    // Atualizar status para enviando
-    await pg.update(REMARKETING_FILA_TABLE, id, { 
-      status: 'enviando',
-      tentativas: (item.tentativas || 0) + 1,
+    const res = await despacharFila(id, {
+      manual: true,
+      instancia: config.instance_name,
+      baseUrl: process.env.EVOLUTION_URL || 'https://evo.wzapflow.com.br',
+      apiKey,
     });
-    
-    // Enviar mensagem via Evolution API.
-    // Se ja temos um remote_jid vindo da Evolution, ele ja e valido; caso
-    // contrario (fallback pelo telefone) resolvemos o JID correto para evitar
-    // o problema do 9o digito no Brasil.
-    const creds = { baseUrl: EVO_URL, apiKey: EVO_KEY };
-    let remoteJid = item.contato_remote_jid || '';
-
-    if (!remoteJid && item.contato_telefone) {
-      const { jid, exists } = await resolverJidWhatsApp(item.contato_telefone, config.instance_name, creds);
-      if (exists === false) {
-        await pg.update(REMARKETING_FILA_TABLE, id, {
-          status: 'erro',
-          erro: 'numero nao tem WhatsApp (verifique o telefone cadastrado)',
-        });
-        return { success: false, error: 'numero nao tem WhatsApp' };
-      }
-      remoteJid = jid || `${String(item.contato_telefone).replace(/\D/g, '')}@s.whatsapp.net`;
-    }
-
-    try {
-      const response = await fetch(`${EVO_URL}/message/sendText/${config.instance_name}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'apikey': EVO_KEY,
-        },
-        body: JSON.stringify({
-          number: remoteJid,
-          text: item.conteudo_final,
-        }),
-      });
-
-      // Le e parseia a resposta para validar de verdade (nao so response.ok)
-      const rawText = await response.text();
-      let result: any = rawText;
-      try { result = JSON.parse(rawText); } catch { /* mantem texto cru */ }
-
-      const avaliacao = avaliarRespostaEvolution(response.ok, response.status, result);
-      if (!avaliacao.success) {
-        throw new Error(avaliacao.error || `Evolution API error: ${response.status}`);
-      }
-
-      // Sucesso - atualizar item
-      await pg.update(REMARKETING_FILA_TABLE, id, { 
-        status: 'enviado',
-        enviado_em: new Date().toISOString(),
-      });
-      
-      // Atualizar contato
-      if (item.contato_id) {
-        await pg.raw(`
-          UPDATE "${REMARKETING_CONTATOS_TABLE}" 
-          SET total_msgs_enviadas = COALESCE(total_msgs_enviadas, 0) + 1,
-              ultima_interacao = NOW()
-          WHERE id = $1
-        `, [item.contato_id]);
-      }
-      
-      // Adicionar ao historico
-      await pg.create(REMARKETING_HISTORICO_TABLE, {
-        contato_id: item.contato_id,
-        tipo: 'enviado',
-        descricao: `Mensagem enviada: ${item.conteudo_final?.substring(0, 100)}...`,
-        dados: JSON.stringify({ fila_id: id, mensagem_id: item.mensagem_id }),
-      });
-      
-      return { success: true };
-      
-    } catch (sendError) {
-      // Erro ao enviar - atualizar item
-      const errorMessage = sendError instanceof Error ? sendError.message : 'Erro desconhecido';
-      
-      await pg.update(REMARKETING_FILA_TABLE, id, { 
-        status: 'erro',
-        erro: errorMessage,
-      });
-      
-      return { success: false, error: errorMessage };
-    }
-    
+    return res.status === 'enviado' ? { success: true } : { success: false, error: res.error };
   } catch (error) {
     console.error('[Remarketing] Erro ao processar item da fila:', error);
-    return { success: false, error: 'Erro ao processar item da fila' };
+    return { success: false, error: 'Erro ao processar item da fila; confira o status antes de repetir.' };
   }
 }
 
