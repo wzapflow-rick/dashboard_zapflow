@@ -3,6 +3,7 @@
 
 import { MorphingInfinity } from '@/components/ui/morphing-infinity';
 import { useEffect, useState } from 'react';
+import { RemarketingLoadError, requireRead, useRemarketingRead } from '@/components/admin/remarketing-read';
 import { Settings, Save, AlertCircle, Check, RefreshCw, Key, Clock, Calendar, MessageSquare, Zap, Play, ExternalLink } from 'lucide-react';
 import { 
   getConfig,
@@ -23,7 +24,7 @@ const DIAS_SEMANA = [
 
 export default function ConfigPage() {
   const [config, setConfig] = useState<RemarketingConfig | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { loading, loadError, run } = useRemarketingRead();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
@@ -42,24 +43,25 @@ export default function ConfigPage() {
     ativo: true,
   });
 
-  async function loadConfig() {
-    setLoading(true);
-    const result = await getConfig();
-    if (result.success && result.config) {
-      setConfig(result.config);
-      setFormData({
-        instance_name: result.config.instance_name || '',
-        api_key_cron: result.config.api_key_cron || '',
-        horario_inicio: result.config.horario_inicio || '08:00',
-        horario_fim: result.config.horario_fim || '21:00',
-        dias_semana: result.config.dias_semana || [1, 2, 3, 4, 5, 6],
-        limite_por_hora: result.config.limite_por_hora || 60,
-        limite_por_dia: result.config.limite_por_dia || 500,
-        intervalo_segundos: result.config.intervalo_segundos || 10,
-        ativo: result.config.ativo ?? true,
-      });
-    }
-    setLoading(false);
+  function loadConfig() {
+    return run(async () => requireRead(await getConfig()), result => {
+      setConfig(result.config || null);
+      // Missing row after a successful read is valid first-time setup.
+      // A failed read instead blocks the form entirely.
+      if (result.config) {
+        setFormData({
+          instance_name: result.config.instance_name ?? '',
+          api_key_cron: result.config.api_key_cron ?? '',
+          horario_inicio: result.config.horario_inicio ?? '08:00',
+          horario_fim: result.config.horario_fim ?? '21:00',
+          dias_semana: result.config.dias_semana ?? [1, 2, 3, 4, 5, 6],
+          limite_por_hora: result.config.limite_por_hora ?? 60,
+          limite_por_dia: result.config.limite_por_dia ?? 500,
+          intervalo_segundos: result.config.intervalo_segundos ?? 10,
+          ativo: result.config.ativo ?? true,
+        });
+      }
+    });
   }
 
   useEffect(() => {
@@ -68,6 +70,7 @@ export default function ConfigPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || loadError) return;
     
     if (!formData.api_key_cron.trim()) {
       setError('A chave API do cron e obrigatoria');
@@ -78,17 +81,20 @@ export default function ConfigPage() {
     setError('');
     setSuccess(false);
     
-    const result = await saveConfig(formData);
-    
-    if (result.success) {
-      setSuccess(true);
-      setConfig(result.config || null);
-      setTimeout(() => setSuccess(false), 3000);
-    } else {
-      setError(result.error || 'Erro ao salvar');
+    try {
+      const result = await saveConfig(formData);
+      if (result.success) {
+        setSuccess(true);
+        setConfig(result.config || null);
+        setTimeout(() => setSuccess(false), 3000);
+      } else {
+        setError(result.error || 'Erro ao salvar');
+      }
+    } catch {
+      setError('Erro ao salvar configuracoes');
+    } finally {
+      setSaving(false);
     }
-    
-    setSaving(false);
   };
 
   const toggleDiaSemana = (dia: number) => {
@@ -136,6 +142,8 @@ export default function ConfigPage() {
       setCronRunning(null);
     }
   };
+
+  if (loadError) return <RemarketingLoadError title="Configuracoes" retry={loadConfig} />;
 
   if (loading) {
     return (

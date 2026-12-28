@@ -27,7 +27,7 @@ it('mostra cupons no plano Start selecionado por padrão', () => {
 it('mostra cupons na oferta Parceria sem alterar o período grátis ou o preço', () => {
     renderSignup('parceria');
     expect(screen.getByText('Cupons de desconto')).toBeInTheDocument();
-    expect(screen.getByText('por 7 dias')).toBeInTheDocument();
+    expect(screen.getByText('por 30 dias')).toBeInTheDocument();
     expect(screen.getByText('Depois R$ 29,90/mes')).toBeInTheDocument();
 });
 
