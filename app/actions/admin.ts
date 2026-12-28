@@ -6,6 +6,7 @@ import { isMenuAliasTableMissing, isPublicMenuSlugTaken, isReservedPublicMenuSlu
 import { CONFIGURACOES_LOJA_TABLE } from '@/lib/tables';
 
 import db from '@/lib/db';
+import { requireCompanyForAdminWrite, withAdminTransaction } from '@/lib/admin-transaction';
 import { revalidatePath } from 'next/cache';
 
 cloudinary.config({
@@ -225,81 +226,89 @@ export async function createEmpresa(data: {
 }) {
   await requireAdminSession();
   try {
-    // Verificar se email ja existe (se fornecido)
-    if (data.email) {
-      const existingEmail = await db.query('SELECT email FROM empresas WHERE email = $1', [data.email]);
-      if (existingEmail.rows.length > 0) {
-        return { success: false, error: 'Email ja cadastrado' };
+    // Hash the password and prepare an optional activation token before opening
+    // the transaction, so the database connection is not held while hashing.
+    const hashedPassword = data.email && data.senha
+      ? await (await import('bcryptjs')).hash(data.senha, 10)
+      : undefined;
+    const token = data.email && !hashedPassword && data.enviar_link_ativacao && data.telefone
+      ? (await import('crypto')).randomBytes(32).toString('hex')
+      : undefined;
+
+    const creation = await withAdminTransaction(async (client) => {
+      if (data.email) {
+        const existingEmail = await client.query(
+          'SELECT email FROM empresas WHERE LOWER(TRIM(email)) = LOWER(TRIM($1))',
+          [data.email]
+        );
+        if (existingEmail.rows.length > 0) {
+          return { success: false, error: 'Email ja cadastrado' } as const;
+        }
       }
-    }
 
-    // Criar empresa - sem o campo planos para evitar erro varchar(4)
-    const empresaResult = await db.query(`
-      INSERT INTO empresas (nome_fantasia, email, telefone_loja, nome_admin, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, NOW(), NOW())
-      RETURNING id
-    `, [data.nome_fantasia || data.nome, data.email, data.telefone, data.nome]);
-    
-    const empresaId = empresaResult.rows[0].id;
-    
-    // Atualizar instancia_evolution com o ID da empresa
-    await db.query(`
-      UPDATE empresas SET instancia_evolution = $1 WHERE id = $2
-    `, [`zapflow_${empresaId}`, empresaId]);
+      // Preserve the existing signup fields and free access duration.
+      const empresaResult = await client.query(`
+        INSERT INTO empresas (nome_fantasia, email, telefone_loja, nome_admin, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, NOW(), NOW())
+        RETURNING id
+      `, [data.nome_fantasia || data.nome, data.email, data.telefone, data.nome]);
+      const empresaId: number = empresaResult.rows[0].id;
 
-    // Criar assinatura se plano foi especificado
-    if (data.plano) {
-      const diasTrial = data.dias_trial || 30;
-      const dataProxima = new Date();
-      dataProxima.setDate(dataProxima.getDate() + diasTrial);
+      await client.query(
+        'UPDATE empresas SET instancia_evolution = $1 WHERE id = $2',
+        [`zapflow_${empresaId}`, empresaId]
+      );
 
-      await db.query(`
-        INSERT INTO assinaturas (
-          empresa_id, plano, status, valor, 
-          data_inicio, data_proxima_cobranca,
-          created_at, updated_at
-        ) VALUES ($1, $2, 'authorized', 0, NOW(), $3, NOW(), NOW())
-      `, [empresaId, data.plano, dataProxima.toISOString()]);
-    }
+      if (data.plano) {
+        const diasTrial = data.dias_trial || 30;
+        const dataProxima = new Date();
+        dataProxima.setDate(dataProxima.getDate() + diasTrial);
+        await client.query(`
+          INSERT INTO assinaturas (
+            empresa_id, plano, status, valor,
+            data_inicio, data_proxima_cobranca, created_at, updated_at
+          ) VALUES ($1, $2, 'authorized', 0, NOW(), $3, NOW(), NOW())
+        `, [empresaId, data.plano, dataProxima.toISOString()]);
+      }
 
-    // Definir senha ou enviar link de ativacao
-    if (data.email) {
-      if (data.senha) {
-        // Definir senha diretamente na empresa
-        const bcrypt = await import('bcryptjs');
-        const hashedPassword = await bcrypt.hash(data.senha, 10);
-        
-        await db.query(`
-          UPDATE empresas SET senha_hash = $1, login = $2 WHERE id = $3
-        `, [hashedPassword, data.email, empresaId]);
-        
-        console.log('[Admin] Senha definida para empresa:', empresaId);
-      } else if (data.enviar_link_ativacao && data.telefone) {
-        // Enviar link de ativacao via WhatsApp
-        const crypto = await import('crypto');
-        const token = crypto.randomBytes(32).toString('hex');
-        
-        // Salvar token temporario na empresa
-        await db.query(`
-          UPDATE empresas SET login = $1 WHERE id = $2
-        `, [data.email, empresaId]);
-        
-        // Criar pending_signup para ativacao
-        await db.query(`
+      if (hashedPassword) {
+        await client.query(
+          'UPDATE empresas SET senha_hash = $1, login = $2 WHERE id = $3',
+          [hashedPassword, data.email, empresaId]
+        );
+      } else if (token) {
+        await client.query('UPDATE empresas SET login = $1 WHERE id = $2', [data.email, empresaId]);
+        await client.query(`
           INSERT INTO pending_signups (token, email, nome, telefone, plano, status, criado_em, expira_em)
           VALUES ($1, $2, $3, $4, $5, 'pending', NOW(), NOW() + INTERVAL '7 days')
         `, [token, data.email, data.nome, data.telefone, data.plano || 'parceria']);
-        
-        // Enviar link de ativacao via WhatsApp
-        const { sendWelcomeSignupMessage } = await import('@/lib/whatsapp');
-        await sendWelcomeSignupMessage(data.telefone, data.nome, token);
-        
-        console.log('[Admin] Envio do link de ativação solicitado');
       }
-    }
+
+      return { success: true, empresaId } as const;
+    });
+
+    if (!creation.success) return creation;
 
     revalidatePath('/admin/empresas');
-    return { success: true, empresaId };
+    // External delivery cannot be rolled back. Only send once the company and
+    // its activation link are committed, and report failed delivery honestly.
+    if (token && data.telefone) {
+      let sent = false;
+      try {
+        const { sendWelcomeSignupMessage } = await import('@/lib/whatsapp');
+        sent = await sendWelcomeSignupMessage(data.telefone, data.nome, token);
+      } catch {
+        console.error('[Admin] Falha ao solicitar entrega do link de ativação');
+      }
+      if (!sent) {
+        return {
+          success: false,
+          empresaId: creation.empresaId,
+          error: 'Empresa criada, mas o envio do link de ativação não foi confirmado. Não crie a empresa novamente.',
+        };
+      }
+    }
+    return creation;
   } catch (error) {
     console.error('[Admin] Erro ao criar empresa');
     return { success: false, error: 'Erro ao criar empresa' };
@@ -492,14 +501,13 @@ export async function deleteEmpresa(id: number) {
   try {
     console.log('[Admin] Deletando empresa:', id);
     
-    // Primeiro deletar assinaturas relacionadas
-    await db.query('DELETE FROM assinaturas WHERE empresa_id = $1', [id]);
-    
-    // Deletar usuarios relacionados
-    await db.query('DELETE FROM usuarios WHERE empresa_id = $1', [id]);
-    
-    // Deletar a empresa
-    await db.query('DELETE FROM empresas WHERE id = $1', [id]);
+    await withAdminTransaction(async (client) => {
+      await requireCompanyForAdminWrite(client, id);
+      await client.query('DELETE FROM assinaturas WHERE empresa_id = $1', [id]);
+      await client.query('DELETE FROM usuarios WHERE empresa_id = $1', [id]);
+      const deleted = await client.query('DELETE FROM empresas WHERE id = $1', [id]);
+      if (deleted.rowCount !== 1) throw new Error('Empresa não excluída.');
+    });
 
     revalidatePath('/admin/empresas');
     revalidatePath('/admin/dashboard');
@@ -578,68 +586,69 @@ export async function updateAssinatura(empresaId: number, data: {
 }) {
   await requireAdminSession();
   try {
-    // Verificar se existe assinatura
-    const existing = await db.query(
-      'SELECT id FROM assinaturas WHERE empresa_id = $1',
-      [empresaId]
-    );
+    await withAdminTransaction(async (client) => {
+      await requireCompanyForAdminWrite(client, empresaId);
+      // Verificar se existe assinatura
+      const existing = await client.query(
+        'SELECT id FROM assinaturas WHERE empresa_id = $1',
+        [empresaId]
+      );
 
-    if (existing.rows.length === 0) {
-      // Criar nova assinatura
-      await db.query(`
-        INSERT INTO assinaturas (
-          empresa_id, plano, status, valor, 
-          data_inicio, data_proxima_cobranca,
-          cartao_ultimos_digitos, cartao_bandeira,
-          created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, NOW(), $5, 'ADMIN', 'ADMIN', NOW(), NOW())
-      `, [
-        empresaId, 
-        data.plano || 'start', 
-        data.status || 'authorized',
-        data.valor || 0,
-        data.data_proxima_cobranca || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
-      ]);
-    } else {
-      // Atualizar existente
-      const updates: string[] = [];
-      const params: any[] = [];
-      let paramIndex = 1;
+      if (existing.rows.length === 0) {
+        // Criar nova assinatura
+        await client.query(`
+          INSERT INTO assinaturas (
+            empresa_id, plano, status, valor,
+            data_inicio, data_proxima_cobranca,
+            cartao_ultimos_digitos, cartao_bandeira,
+            created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, NOW(), $5, NULL, NULL, NOW(), NOW())
+        `, [
+          empresaId,
+          data.plano || 'start',
+          data.status || 'authorized',
+          data.valor || 0,
+          data.data_proxima_cobranca || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
+        ]);
+      } else {
+        // Atualizar existente
+        const updates: string[] = [];
+        const params: any[] = [];
+        let paramIndex = 1;
 
-      if (data.plano !== undefined) {
-        updates.push(`plano = $${paramIndex++}`);
-        params.push(data.plano);
-      }
-      if (data.status !== undefined) {
-        updates.push(`status = $${paramIndex++}`);
-        params.push(data.status);
-      }
-      if (data.data_proxima_cobranca !== undefined) {
-        updates.push(`data_proxima_cobranca = $${paramIndex++}`);
-        params.push(data.data_proxima_cobranca);
-      }
-      if (data.valor !== undefined) {
-        updates.push(`valor = $${paramIndex++}`);
-        params.push(data.valor);
+        if (data.plano !== undefined) {
+          updates.push(`plano = $${paramIndex++}`);
+          params.push(data.plano);
+        }
+        if (data.status !== undefined) {
+          updates.push(`status = $${paramIndex++}`);
+          params.push(data.status);
+        }
+        if (data.data_proxima_cobranca !== undefined) {
+          updates.push(`data_proxima_cobranca = $${paramIndex++}`);
+          params.push(data.data_proxima_cobranca);
+        }
+        if (data.valor !== undefined) {
+          updates.push(`valor = $${paramIndex++}`);
+          params.push(data.valor);
+        }
+
+        if (updates.length > 0) {
+          updates.push(`updated_at = NOW()`);
+          params.push(empresaId);
+
+          await client.query(
+            `UPDATE assinaturas SET ${updates.join(', ')} WHERE empresa_id = $${paramIndex}`,
+            params
+          );
+        }
       }
 
-      if (updates.length > 0) {
-        updates.push(`updated_at = NOW()`);
-        params.push(empresaId);
-
-        await db.query(
-          `UPDATE assinaturas SET ${updates.join(', ')} WHERE empresa_id = $${paramIndex}`,
-          params
-        );
-      }
-    }
-
-    // Renovar/estender a assinatura pelo admin tambem deve liberar o bloqueio
-    // do dashboard (campo `empresas.bloqueado`), senao o cliente continua preso
-    // na tela de cobranca mesmo com a data de cobranca atualizada.
-    // So liberamos quando NAO estamos cancelando/pausando a assinatura.
-    if (data.status !== 'cancelled' && data.status !== 'paused') {
-      try {
+      // Renovar/estender a assinatura pelo admin tambem deve liberar o bloqueio
+      // do dashboard (campo `empresas.bloqueado`), senao o cliente continua preso
+      // na tela de cobranca mesmo com a data de cobranca atualizada.
+      // So liberamos quando NAO estamos cancelando/pausando a assinatura.
+      if (data.status !== 'cancelled' && data.status !== 'paused') {
         const empresaUpdates: string[] = [
           'bloqueado = false',
           'dias_inadimplente = 0',
@@ -660,14 +669,13 @@ export async function updateAssinatura(empresaId: number, data: {
         empresaUpdates.push('updated_at = NOW()');
         empresaParams.push(empresaId);
 
-        await db.query(
+        const unlocked = await client.query(
           `UPDATE empresas SET ${empresaUpdates.join(', ')} WHERE id = $${idx}`,
           empresaParams
         );
-      } catch (unblockError) {
-        console.error('[Admin] Erro ao liberar bloqueio ao atualizar assinatura:', unblockError);
+        if (unlocked.rowCount !== 1) throw new Error('Empresa não desbloqueada.');
       }
-    }
+    });
 
     revalidatePath('/admin/assinaturas');
     revalidatePath('/admin/empresas');
@@ -684,39 +692,40 @@ export async function concederTrialGratuito(empresaId: number, dias: number, pla
     const dataProxima = new Date();
     dataProxima.setDate(dataProxima.getDate() + dias);
 
-    // Verificar se existe assinatura
-    const existing = await db.query(
-      'SELECT id FROM assinaturas WHERE empresa_id = $1',
-      [empresaId]
-    );
+    await withAdminTransaction(async (client) => {
+      await requireCompanyForAdminWrite(client, empresaId);
+      // Verificar se existe assinatura
+      const existing = await client.query(
+        'SELECT id FROM assinaturas WHERE empresa_id = $1',
+        [empresaId]
+      );
 
-    if (existing.rows.length === 0) {
-      // Criar nova assinatura - usar '0000' para trial (4 chars max)
-      await db.query(`
-        INSERT INTO assinaturas (
-          empresa_id, plano, status, valor, 
-          data_inicio, data_proxima_cobranca,
-          cartao_ultimos_digitos, cartao_bandeira,
-          created_at, updated_at
-        ) VALUES ($1, $2, 'authorized', 0, NOW(), $3, '0000', 'Trial', NOW(), NOW())
-      `, [empresaId, plano, dataProxima.toISOString()]);
-    } else {
-      // Atualizar existente
-      await db.query(`
-        UPDATE assinaturas 
-        SET plano = $1, status = 'authorized', data_proxima_cobranca = $2, 
-            valor = 0, cartao_ultimos_digitos = '0000', cartao_bandeira = 'Trial',
-            updated_at = NOW()
-        WHERE empresa_id = $3
-      `, [plano, dataProxima.toISOString(), empresaId]);
-    }
+      if (existing.rows.length === 0) {
+        // Criar nova assinatura - usar '0000' para trial (4 chars max)
+        await client.query(`
+          INSERT INTO assinaturas (
+            empresa_id, plano, status, valor,
+            data_inicio, data_proxima_cobranca,
+            cartao_ultimos_digitos, cartao_bandeira,
+            created_at, updated_at
+          ) VALUES ($1, $2, 'authorized', 0, NOW(), $3, '0000', 'Trial', NOW(), NOW())
+        `, [empresaId, plano, dataProxima.toISOString()]);
+      } else {
+        // Atualizar existente
+        await client.query(`
+          UPDATE assinaturas
+          SET plano = $1, status = 'authorized', data_proxima_cobranca = $2,
+              valor = 0, cartao_ultimos_digitos = '0000', cartao_bandeira = 'Trial',
+              updated_at = NOW()
+          WHERE empresa_id = $3
+        `, [plano, dataProxima.toISOString(), empresaId]);
+      }
 
-    // IMPORTANTE: liberar o bloqueio na tabela `empresas`. A tela de cobranca
-    // do dashboard depende exclusivamente de `empresas.bloqueado`; sem zerar
-    // esse campo (e a inadimplencia) o cliente continua vendo a tela mesmo
-    // apos o admin conceder acesso.
-    try {
-      await db.query(
+      // IMPORTANTE: liberar o bloqueio na tabela `empresas`. A tela de cobranca
+      // do dashboard depende exclusivamente de `empresas.bloqueado`; sem zerar
+      // esse campo (e a inadimplencia) o cliente continua vendo a tela mesmo
+      // apos o admin conceder acesso.
+      const unlocked = await client.query(
         `UPDATE empresas
          SET bloqueado = false,
              dias_inadimplente = 0,
@@ -727,9 +736,8 @@ export async function concederTrialGratuito(empresaId: number, dias: number, pla
          WHERE id = $3`,
         [dataProxima.toISOString(), plano, empresaId]
       );
-    } catch (unblockError) {
-      console.error('[Admin] Erro ao liberar bloqueio da empresa:', unblockError);
-    }
+      if (unlocked.rowCount !== 1) throw new Error('Empresa não desbloqueada.');
+    });
 
     revalidatePath('/admin/assinaturas');
     revalidatePath('/admin/empresas');

@@ -184,14 +184,18 @@ export async function resolvePublicMenuCompany(slug: string, requireUnambiguous 
     return empresa;
 }
 
-/** A demo também escreve slugs; não pode ocupar um endereço histórico. */
-export async function assignDemoMenuSlug(empresaId: number, displayName: string) {
+/**
+ * Must run on the same transaction as the demo creation. The caller must
+ * acquire PUBLIC_MENU_SLUG_LOCK BEFORE inserting the company, so two new
+ * demos cannot deadlock by upgrading their INSERT table locks.
+ */
+export async function assignDemoMenuSlugInTransaction(client: PoolClient, empresaId: number, displayName: string) {
     const key = normalizePublicMenuSlug(displayName).slice(0, 40).replace(/-+$/, '');
     const base = !key || isReservedPublicMenuSlug(key) ? `demo-${empresaId}` : key;
-    const client = await pg.getClient();
+    // The alias-table migration may not yet exist on an older database. A
+    // savepoint keeps the surrounding transaction usable after that SQL error.
+    await client.query('SAVEPOINT demo_public_slug');
     try {
-        await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-        await client.query(PUBLIC_MENU_SLUG_LOCK);
         let slug = base;
         for (let suffix = 2; await isPublicMenuSlugTaken(client, empresaId, slug); suffix++) {
             if (suffix > 1000) throw new Error('Não foi possível reservar um endereço para a demonstração.');
@@ -202,11 +206,27 @@ export async function assignDemoMenuSlug(empresaId: number, displayName: string)
             [slug, empresaId],
         );
         if (rowCount !== 1) throw new Error('Empresa da demonstração não encontrada.');
+        await client.query('RELEASE SAVEPOINT demo_public_slug');
+        return slug;
+    } catch (error) {
+        if (!isMenuAliasTableMissing(error)) throw error;
+        await client.query('ROLLBACK TO SAVEPOINT demo_public_slug');
+        await client.query('RELEASE SAVEPOINT demo_public_slug');
+        return `zapflow_${empresaId}`;
+    }
+}
+
+/** A demo também escreve slugs; não pode ocupar um endereço histórico. */
+export async function assignDemoMenuSlug(empresaId: number, displayName: string) {
+    const client = await pg.getClient();
+    try {
+        await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+        await client.query(PUBLIC_MENU_SLUG_LOCK);
+        const slug = await assignDemoMenuSlugInTransaction(client, empresaId, displayName);
         await client.query('COMMIT');
         return slug;
     } catch (error) {
         await client.query('ROLLBACK');
-        if (isMenuAliasTableMissing(error)) return `zapflow_${empresaId}`;
         throw error;
     } finally {
         client.release();

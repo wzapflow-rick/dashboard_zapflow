@@ -2,8 +2,8 @@
 
 import { requireAdminSession } from '@/lib/admin-session';
 
-import db from '@/lib/db';
-import { assignDemoMenuSlug } from '@/lib/public-menu-company';
+import { withAdminTransaction } from '@/lib/admin-transaction';
+import { assignDemoMenuSlugInTransaction, PUBLIC_MENU_SLUG_LOCK } from '@/lib/public-menu-company';
 import { generateText, Output } from 'ai';
 import { createOpenAI } from '@ai-sdk/openai';
 import { z } from 'zod';
@@ -109,72 +109,82 @@ export async function criarDemoCardapio(input: {
     telefone?: string;
 }): Promise<{ success: boolean; slug?: string; empresaId?: number; totalItens?: number; error?: string }> {
   await requireAdminSession();
-    const nomeLoja = (input.nomeLoja || input.cardapio.nome_loja || 'Loja Demo').trim();
-
     try {
+        const nomeLoja = (input.nomeLoja || input.cardapio?.nome_loja || 'Loja Demo').trim();
         if (!input.cardapio?.categorias?.length) {
             return { success: false, error: 'Cardapio vazio - estruture o cardapio antes de criar a demo.' };
         }
 
-        // 1. Cria a empresa (trial). telefone_loja recebe o telefone do prospect, se houver.
-        const empresaResult = await db.query(
-  `INSERT INTO empresas (nome_fantasia, telefone_loja, nome_admin, ativo, conta_teste, created_at, updated_at)
-  VALUES ($1, $2, $3, TRUE, TRUE, NOW(), NOW())
-             RETURNING id`,
-            [nomeLoja, input.telefone || null, nomeLoja]
-        );
-        const empresaId: number = empresaResult.rows[0].id;
-
-        const slugFinal = await assignDemoMenuSlug(empresaId, nomeLoja);
-
-        // instancia_evolution padrao (mesmo formato do createEmpresa)
-        await db.query(`UPDATE empresas SET instancia_evolution = $1 WHERE id = $2`, [
-            `zapflow_${empresaId}`,
-            empresaId,
-        ]);
-
-        // Assinatura de trial (30 dias) para a empresa aparecer como cliente em teste
-        const dataProxima = new Date();
-        dataProxima.setDate(dataProxima.getDate() + 30);
-        await db.query(
-            `INSERT INTO assinaturas (empresa_id, plano, status, valor, data_inicio, data_proxima_cobranca, created_at, updated_at)
-             VALUES ($1, 'start', 'authorized', 0, NOW(), $2, NOW(), NOW())`,
-            [empresaId, dataProxima.toISOString()]
-        );
-
-        // 2. Insere categorias + produtos
-        let totalItens = 0;
-        let ordemCat = 0;
-        for (const cat of input.cardapio.categorias) {
-            const catResult = await db.query(
-                `INSERT INTO categorias (empresa_id, nome, ordem, disponivel, created_at, updated_at)
-                 VALUES ($1, $2, $3, TRUE, NOW(), NOW())
+        return await withAdminTransaction(async (client) => {
+            // Acquire before inserting to avoid lock upgrades between concurrent demos.
+            await client.query(PUBLIC_MENU_SLUG_LOCK);
+            // 1. Cria a empresa (trial). telefone_loja recebe o telefone do prospect, se houver.
+            const empresaResult = await client.query(
+                `INSERT INTO empresas (nome_fantasia, telefone_loja, nome_admin, ativo, conta_teste, created_at, updated_at)
+                 VALUES ($1, $2, $3, TRUE, TRUE, NOW(), NOW())
                  RETURNING id`,
-                [empresaId, cat.nome.slice(0, 100), ordemCat]
+                [nomeLoja, input.telefone || null, nomeLoja]
             );
-            const categoriaId: number = catResult.rows[0].id;
-            ordemCat++;
+            const empresaId: number = empresaResult.rows[0].id;
 
-            let ordemItem = 0;
-            for (const item of cat.itens) {
-                await db.query(
-                    `INSERT INTO produtos (empresa_id, nome, preco, descricao, categoria_id, disponivel, ordem, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, TRUE, $6, NOW(), NOW())`,
-                    [
-                        empresaId,
-                        item.nome.slice(0, 255),
-                        Number.isFinite(item.preco) ? item.preco : 0,
-                        item.descricao || null,
-                        categoriaId,
-                        ordemItem,
-                    ]
+            const slugFinal = await assignDemoMenuSlugInTransaction(client, empresaId, nomeLoja);
+
+            // instancia_evolution padrao (mesmo formato do createEmpresa)
+            await client.query(`UPDATE empresas SET instancia_evolution = $1 WHERE id = $2`, [
+                `zapflow_${empresaId}`,
+                empresaId,
+            ]);
+
+            // Assinatura de trial (30 dias) para a empresa aparecer como cliente em teste
+            const dataProxima = new Date();
+            dataProxima.setDate(dataProxima.getDate() + 30);
+            await client.query(
+                `INSERT INTO assinaturas (empresa_id, plano, status, valor, data_inicio, data_proxima_cobranca, created_at, updated_at)
+                 VALUES ($1, 'start', 'authorized', 0, NOW(), $2, NOW(), NOW())`,
+                [empresaId, dataProxima.toISOString()]
+            );
+
+            // 2. Insere categorias + produtos
+            let totalItens = 0;
+            let ordemCat = 0;
+            for (const cat of input.cardapio.categorias) {
+                const catResult = await client.query(
+                    `INSERT INTO ${CATEGORIAS_TABLE} (empresa_id, nome, ordem, disponivel, created_at, updated_at)
+                     VALUES ($1, $2, $3, TRUE, NOW(), NOW())
+                     RETURNING id`,
+                    [empresaId, cat.nome.slice(0, 100), ordemCat]
                 );
-                ordemItem++;
-                totalItens++;
-            }
-        }
+                const categoriaId: number = catResult.rows[0].id;
+                ordemCat++;
 
-        return { success: true, slug: slugFinal, empresaId, totalItens };
+                let ordemItem = 0;
+                for (const item of cat.itens) {
+                    // Zero is the documented sentinel from the extraction schema
+                    // for an absent/illegible price. A negative or sub-cent price
+                    // cannot become a purchasable item either.
+                    const preco = Number.isFinite(item.preco) && item.preco > 0
+                        ? Math.round(item.preco * 100) / 100
+                        : 0;
+                    await client.query(
+                        `INSERT INTO ${PRODUTOS_TABLE} (empresa_id, nome, preco, descricao, categoria_id, disponivel, ordem, created_at, updated_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())`,
+                        [
+                            empresaId,
+                            item.nome.slice(0, 255),
+                            preco,
+                            item.descricao || null,
+                            categoriaId,
+                            preco > 0,
+                            ordemItem,
+                        ]
+                    );
+                    ordemItem++;
+                    totalItens++;
+                }
+            }
+
+            return { success: true, slug: slugFinal, empresaId, totalItens };
+        });
     } catch (error: any) {
         console.error('[demo-cardapio] Erro ao criar demo:', error);
         return { success: false, error: error?.message ?? 'Falha ao criar a empresa demo.' };
