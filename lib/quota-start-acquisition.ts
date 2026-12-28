@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getPool, pg } from '@/lib/postgres';
 import { isOrderQuotaEnabled } from '@/lib/order-quota-enrollment';
 import { exactQuotaPaymentAmount } from '@/lib/quota-cycle-billing';
+import { captureAffiliateReferral } from '@/lib/affiliate-attribution';
 
 const prefix = 'zfstart_';
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
@@ -14,7 +15,7 @@ type Outcome = 'completed' | 'cancelled' | 'review';
 type Intent = {
   id: string; email: string; name: string; phone: string; password_hash: string | null;
   expires_at: Date; created_at: Date; payment_id: string | null; outcome: Outcome | null;
-  late_approved_at: Date | null; late_reconciled_at: Date | null;
+  company_id?: number | null; late_approved_at: Date | null; late_reconciled_at: Date | null;
 };
 
 type FoundPayment = {
@@ -92,6 +93,7 @@ export async function applyApprovedQuotaStartPayment(payment: FoundPayment) {
     || payment.currency_id !== 'BRL' || payment.payment_method_id !== 'pix') return 'review' as const;
 
   const db = await getPool().connect();
+  let referredCompany: number | undefined;
   try {
     await db.query('BEGIN');
     const { rows } = await db.query<Intent>(
@@ -113,6 +115,7 @@ export async function applyApprovedQuotaStartPayment(payment: FoundPayment) {
     }
     if (intent.outcome) {
       await db.query('ROLLBACK');
+      if (intent.outcome === 'completed' && payment.status === 'approved' && intent.company_id) referredCompany = intent.company_id;
       return intent.outcome === 'completed' && payment.status === 'approved' ? 'duplicate' as const : intent.outcome;
     }
 
@@ -164,11 +167,13 @@ export async function applyApprovedQuotaStartPayment(payment: FoundPayment) {
         outcome = 'completed', password_hash = NULL WHERE id = $1
     `, [intentId, paymentId, companyId]);
     await db.query('COMMIT');
+    referredCompany = companyId;
     return 'completed' as const;
   } catch (error) {
     await db.query('ROLLBACK').catch(() => undefined);
     throw error;
   } finally {
     db.release();
+    if (referredCompany) await captureAffiliateReferral({ empresaId: referredCompany, kind: 'paid_checkout', token: intentId });
   }
 }

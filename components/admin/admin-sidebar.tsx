@@ -24,6 +24,7 @@ import {
   Activity,
   UtensilsCrossed,
   Radar,
+  Link2,
 } from 'lucide-react';
 import { logoutAdmin } from '@/app/actions/admin-auth';
 import { cn } from '@/lib/utils';
@@ -56,6 +57,7 @@ const comercialMenu: MenuGroup = {
   icon: Target,
   items: [
     { href: '/admin/comercial', label: 'Resumo comercial', icon: Target },
+    { href: '/admin/afiliados', label: 'Afiliados', icon: Link2 },
     { href: '/admin/remarketing', label: 'Funil', icon: KanbanSquare },
     { href: '/admin/remarketing/contatos', label: 'Leads', icon: Users },
     { href: '/admin/captacao', label: 'Captação de Leads', icon: Radar },

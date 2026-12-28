@@ -1,6 +1,8 @@
 'use server';
 
 import bcrypt from 'bcryptjs';
+import { cookies } from 'next/headers';
+import { AFFILIATE_COOKIE, rememberAffiliateCheckout } from '@/lib/affiliate-attribution';
 import { getPlatformMpAccessToken, fetchPlatformPayment } from '@/lib/mercadopago-token';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
 import { exactQuotaPaymentAmount } from '@/lib/quota-cycle-billing';
@@ -47,6 +49,7 @@ export async function beginQuotaStartSignup(raw: {
     const rate = await checkRateLimit(await getClientIp(), 'signup_quota_start_pix', { maxAttempts: 12 });
     if (!rate.allowed) return { success: false, error: 'Muitas tentativas. Aguarde alguns minutos.' };
     const intent = await reserveQuotaStartIntent(raw.secret, {email,name,phone,passwordHash:await bcrypt.hash(raw.password,10)});
+    await rememberAffiliateCheckout((await cookies()).get?.(AFFILIATE_COOKIE)?.value, intent.id);
     if (intent.outcome) return {success:true,stage:intent.outcome};
     if (intent.payment_id) return getQuotaStartSignupStatus(raw.secret);
     const expiry = new Date(intent.expires_at);

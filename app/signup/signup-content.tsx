@@ -461,7 +461,7 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
                 </button>
                 
                 <p className="text-xs text-center" style={{ color: '#A1A7B3' }}>
-                  Ao continuar, voce concorda com nossos Termos de Uso e Politica de Privacidade.
+                  Ao continuar, voce concorda com nossos Termos de Uso e Politica de Privacidade. Se veio por um link de parceiro, usamos um identificador de indicação no navegador por até 30 dias.
                 </p>
               </form>
             </div>
