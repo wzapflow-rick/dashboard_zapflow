@@ -42,7 +42,7 @@ WITH bounds AS (
   FROM (SELECT ($2::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date AS today) d
 ),
 companies AS (
-  SELECT e.id, COALESCE(NULLIF(btrim(e.nome_fantasia), ''), NULLIF(btrim(e.nome), ''), 'Loja #' || e.id) AS name,
+  SELECT e.id, COALESCE(NULLIF(btrim(e.nome_fantasia), ''), 'Loja #' || e.id) AS name,
          COALESCE(NULLIF(btrim(a.plano), ''), NULLIF(btrim(e.planos), '')) AS plan,
          a.status AS subscription_status, a.data_proxima_cobranca AS next_charge
   FROM empresas e
