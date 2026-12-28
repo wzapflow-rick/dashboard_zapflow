@@ -534,7 +534,11 @@ export async function getContatos(page = 1, limit = 50, search = ''): Promise<{
 }> {
   await requireAdminSession();
   try {
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      return { success: false, error: 'Paginacao invalida' };
+    }
     const offset = (page - 1) * limit;
+    if (!Number.isSafeInteger(offset)) return { success: false, error: 'Paginacao invalida' };
     
     let whereClause = '1=1';
     const params: unknown[] = [];
@@ -555,26 +559,41 @@ export async function getContatos(page = 1, limit = 50, search = ''): Promise<{
       SELECT c.* FROM "${REMARKETING_CONTATOS_TABLE}" c
       WHERE ${whereClause}
       ORDER BY c.ultima_interacao DESC NULLS LAST, c.id DESC
-      LIMIT ${limit} OFFSET ${offset}
-    `, params);
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `, [...params, limit, offset]);
     
-    // Get etiquetas for each contato
-    for (const contato of contatos) {
-      const etiquetas = await pg.raw<RemarketingEtiqueta>(`
-        SELECT e.* FROM "${REMARKETING_ETIQUETAS_TABLE}" e
+    // Fetch both relations for the current page in bulk, preserving all rows
+    // (including empty relations) without two round trips per lead.
+    if (contatos.length) {
+      const ids = contatos.map(contato => contato.id);
+      const etiquetas = await pg.raw<RemarketingEtiqueta & { contato_id: number }>(`
+        SELECT ce.contato_id, e.* FROM "${REMARKETING_ETIQUETAS_TABLE}" e
         INNER JOIN "${REMARKETING_CONTATOS_ETIQUETAS_TABLE}" ce ON ce.etiqueta_id = e.id
-        WHERE ce.contato_id = $1
-      `, [contato.id]);
-      contato.etiquetas = etiquetas;
-      
-      const categorias = await pg.raw<RemarketingCategoria>(`
-        SELECT cat.* FROM "${REMARKETING_CATEGORIAS_TABLE}" cat
+        WHERE ce.contato_id = ANY($1::integer[])
+      `, [ids]);
+      const categorias = await pg.raw<RemarketingCategoria & { contato_id: number }>(`
+        SELECT cc.contato_id, cat.* FROM "${REMARKETING_CATEGORIAS_TABLE}" cat
         INNER JOIN "${REMARKETING_CONTATOS_CATEGORIAS_TABLE}" cc ON cc.categoria_id = cat.id
-        WHERE cc.contato_id = $1
-      `, [contato.id]);
-      contato.categorias = categorias;
+        WHERE cc.contato_id = ANY($1::integer[])
+      `, [ids]);
+      const etiquetasPorContato = new Map<number, RemarketingEtiqueta[]>();
+      const categoriasPorContato = new Map<number, RemarketingCategoria[]>();
+      for (const { contato_id, ...etiqueta } of etiquetas) {
+        const list = etiquetasPorContato.get(contato_id) || [];
+        list.push(etiqueta);
+        etiquetasPorContato.set(contato_id, list);
+      }
+      for (const { contato_id, ...categoria } of categorias) {
+        const list = categoriasPorContato.get(contato_id) || [];
+        list.push(categoria);
+        categoriasPorContato.set(contato_id, list);
+      }
+      for (const contato of contatos) {
+        contato.etiquetas = etiquetasPorContato.get(contato.id) || [];
+        contato.categorias = categoriasPorContato.get(contato.id) || [];
+      }
     }
-    
+
     return { 
       success: true, 
       contatos,
@@ -752,7 +771,11 @@ export async function getFila(page = 1, limit = 50, status?: string): Promise<{
 }> {
   await requireAdminSession();
   try {
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      return { success: false, error: 'Paginacao invalida' };
+    }
     const offset = (page - 1) * limit;
+    if (!Number.isSafeInteger(offset)) return { success: false, error: 'Paginacao invalida' };
     
     let whereClause = '1=1';
     const params: unknown[] = [];
@@ -779,8 +802,8 @@ export async function getFila(page = 1, limit = 50, status?: string): Promise<{
       LEFT JOIN "${REMARKETING_CATEGORIAS_TABLE}" cat ON cat.id = f.categoria_id
       WHERE ${whereClause}
       ORDER BY f.prioridade ASC, f.agendado_para ASC
-      LIMIT ${limit} OFFSET ${offset}
-    `, params);
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `, [...params, limit, offset]);
 
     const contagemRows = await pg.raw<{ status: string; total: string }>(`
       SELECT status, COUNT(*)::text AS total FROM "${REMARKETING_FILA_TABLE}" GROUP BY status
@@ -1066,7 +1089,7 @@ export async function processarFilaItem(id: number): Promise<{ success: boolean;
 // HISTORICO
 // ============================================================
 
-export async function getHistorico(page = 1, limit = 50, contatoId?: number): Promise<{ 
+export async function getHistorico(page = 1, limit = 50, contatoId?: number, tipo?: string): Promise<{
   success: boolean; 
   historico?: RemarketingHistorico[]; 
   pagination?: { page: number; limit: number; total: number; totalPages: number };
@@ -1074,7 +1097,11 @@ export async function getHistorico(page = 1, limit = 50, contatoId?: number): Pr
 }> {
   await requireAdminSession();
   try {
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      return { success: false, error: 'Paginacao invalida' };
+    }
     const offset = (page - 1) * limit;
+    if (!Number.isSafeInteger(offset)) return { success: false, error: 'Paginacao invalida' };
     
     let whereClause = '1=1';
     const params: unknown[] = [];
@@ -1084,6 +1111,11 @@ export async function getHistorico(page = 1, limit = 50, contatoId?: number): Pr
       params.push(contatoId);
     }
     
+    if (tipo) {
+      params.push(tipo);
+      whereClause += ` AND h.tipo = $${params.length}`;
+    }
+
     // Count total
     const countResult = await pg.raw<{ total: string }>(`
       SELECT COUNT(*) as total FROM "${REMARKETING_HISTORICO_TABLE}" h WHERE ${whereClause}
@@ -1098,9 +1130,9 @@ export async function getHistorico(page = 1, limit = 50, contatoId?: number): Pr
       FROM "${REMARKETING_HISTORICO_TABLE}" h
       LEFT JOIN "${REMARKETING_CONTATOS_TABLE}" c ON c.id = h.contato_id
       WHERE ${whereClause}
-      ORDER BY h.created_at DESC
-      LIMIT ${limit} OFFSET ${offset}
-    `, params);
+      ORDER BY h.created_at DESC, h.id DESC
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `, [...params, limit, offset]);
     
     return { 
       success: true, 
