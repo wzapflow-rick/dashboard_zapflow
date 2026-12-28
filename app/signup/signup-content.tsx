@@ -8,6 +8,7 @@ import { beginQuotaStartSignup, getQuotaStartSignupStatus } from '@/app/actions/
 import { useSearchParams } from 'next/navigation';
 import { createCheckoutSession, createPixCheckoutSession } from '@/app/actions/signup';
 import { createTrialAccount } from '@/app/actions/signup-trial';
+import { MetaEvents } from '@/components/meta-pixel';
 import { useRouter } from 'next/navigation';
 import { Mail, User, Phone, CreditCard, QrCode, Check, Lock, ArrowRight, Eye, EyeOff } from 'lucide-react';
 import Link from 'next/link';
@@ -109,6 +110,7 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
     try {
       const result = await getQuotaStartSignupStatus(startSecret);
       setStartResult(result);
+      if (result.success && result.stage === 'completed') MetaEvents.completeRegistration('start:' + startSecret);
       if (!result.success) setError(result.error);
     } catch {
       setError('Não foi possível conferir agora. Não pague outro Pix.');
@@ -151,6 +153,7 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
           return;
         }
         
+        MetaEvents.completedTrial('trial:' + result.empresaId);
         router.push('/onboarding');
         return;
       }
@@ -161,6 +164,7 @@ function SignupContent({ quotaTrial, quotaStart }: { quotaTrial: boolean; quotaS
         try { sessionStorage.setItem('zapflash-start-pix', secret); } catch { /* preserve in component */ }
         const result = await beginQuotaStartSignup({ secret, email, nome, telefone: cleanPhone, password: senha });
         setStartResult(result);
+        if (result.success && result.stage === 'completed') MetaEvents.completeRegistration('start:' + secret);
         if (!result.success) setError(result.error);
         setLoading(false);
         return;
