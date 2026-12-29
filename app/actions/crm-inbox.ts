@@ -1,7 +1,7 @@
 'use server';
 import { requireCrmAccess } from '@/lib/crm-operator-session';
 import { aplicarEtiquetaCRM,cancelarEnviosEtiqueta } from '@/lib/crm-etiquetas';
-import { getEtiquetas,getMensagens } from '@/app/actions/remarketing';
+import { getMensagens } from '@/app/actions/remarketing';
 import { getRegrasEtiqueta } from '@/app/actions/crm';
 import { concluirAtendimentoContato } from '@/lib/crm-interacoes';
 import { pg } from '@/lib/postgres';
@@ -11,6 +11,8 @@ import { directJid, telefoneJid, inboxConnection, inboxChats, inboxMessages, inb
 import { NOTE_CATEGORIES, type InboxLead, type InboxRow, type InboxNote, type NoteCategory, type ConversationMessage } from '@/lib/crm-inbox-types';
 import { accessKey, listarResponsaveis, carregarAtendimento, registrarMetaAtendimento } from '@/lib/crm-atendimento-db';
 import { ASSIGN_EVENT, RETURN_EVENT, EMPTY_ATENDIMENTO, matchesAtendimento, type AtendimentoFilter } from '@/lib/crm-atendimento';
+import {FUNIL_ESTAGIOS,type FunilEstagio} from '@/lib/funil-config';
+import {moverEstagioInbox} from '@/lib/crm-estagio-db';
 import { avaliarRespostaEvolution } from '@/lib/whatsapp-jid';
 
 const SELECT_LEADS = `SELECT c.id,c.remote_jid,c.nome,c.telefone,c.estagio,c.ativo,c.bloqueado,c.consentimento_status,
@@ -25,7 +27,7 @@ function sameLead(lead:InboxLead, jid:string, alias?:string|null) {
   const phone=telefoneJid(jid)||telefoneJid(alias);
   return !!phone&&!!lead.telefone&&phoneKey(lead.telefone)===phoneKey(phone);
 }
-export async function getInbox(options:{search?:string;filter?:AtendimentoFilter;responsavel?:string;etiqueta?:number;page?:number}={}) {
+export async function getInbox(options:{search?:string;filter?:AtendimentoFilter;responsavel?:string;etiqueta?:number;estagio?:FunilEstagio;page?:number}={}) {
   const access=await requireCrmAccess();
   const [connection,chats,leads,meta,team]=await Promise.allSettled([inboxConnection(),inboxChats(),pg.raw<InboxLead>(SELECT_LEADS+' ORDER BY c.ultima_interacao DESC NULLS LAST,c.id DESC'),carregarAtendimento(),listarResponsaveis(access)]);
   if(leads.status==='rejected')return {success:false as const,error:'Não foi possível carregar os contatos do CRM.'};
@@ -56,6 +58,7 @@ export async function getInbox(options:{search?:string;filter?:AtendimentoFilter
   const filtered=rows.filter(r=>matchesAtendimento(r,filter,mine,now)&&
     (!options.responsavel||r.atendimento?.responsavel?.key===options.responsavel)&&
     (!options.etiqueta||r.lead?.etiquetas.some(e=>e.id===options.etiqueta))&&
+    (!options.estagio||r.lead?.estagio===options.estagio)&&
     (!search||[r.nome,r.telefone,r.preview].some(v=>v?.toLocaleLowerCase('pt-BR').includes(search))));
   filtered.sort((a,b)=>filter==='return'||filter==='due'?String(a.atendimento?.retorno?.em||'').localeCompare(String(b.atendimento?.retorno?.em||'')):String(b.at||'').localeCompare(String(a.at||'')));
   const page=Number.isSafeInteger(options.page)&&options.page!>0?Math.min(options.page!,10000):1;
@@ -256,21 +259,27 @@ export async function getLeadInbox(id:number) {
 }
 export async function getEtiquetasInbox(){
  const access=await requireCrmAccess();
- try{
-  if(access.role==='admin'){
-   const [t,m,r]=await Promise.all([getEtiquetas(),getMensagens(),getRegrasEtiqueta()]);
-   if(!t.success||!m.success||!r.success)throw new Error('Não foi possível carregar etiquetas.');
-   return {success:true as const,etiquetas:t.etiquetas||[],mensagens:m.mensagens||[],regras:r.regras||[]};
-  }
-  const etiquetas=await pg.raw<import('@/app/actions/remarketing').RemarketingEtiqueta>('SELECT id,nome,cor,descricao,ativo,ordem FROM remarketing_etiquetas ORDER BY ordem,id LIMIT 100');
-  const [schema]=await pg.raw<{ok:boolean}>("SELECT to_regclass('remarketing_crm_etiqueta_regras') IS NOT NULL AS ok");
-  const regras=schema?.ok?await pg.raw<import('@/lib/crm-etiquetas').RegraEtiqueta>("SELECT etiqueta_id,ativo,'[]'::jsonb AS passos FROM remarketing_crm_etiqueta_regras"):[];
-  return {success:true as const,etiquetas,mensagens:[],regras};
- }catch{return {success:false as const,error:'Não foi possível carregar as etiquetas.'}}
+ // Tag catalog is independent of the automation and message-template tables. Never turn a secondary failure into an empty list.
+ const tags=pg.raw<import('@/app/actions/remarketing').RemarketingEtiqueta>('SELECT id,nome,cor,descricao,ativo,ordem FROM remarketing_etiquetas ORDER BY ordem NULLS LAST,id');
+ const rules=access.role==='admin'?getRegrasEtiqueta(): (async()=>{
+   const [schema]=await pg.raw<{ok:boolean}>("SELECT to_regclass('remarketing_crm_etiqueta_regras') IS NOT NULL AS ok");
+   const regras=schema?.ok?await pg.raw<import('@/lib/crm-etiquetas').RegraEtiqueta>("SELECT etiqueta_id,ativo,'[]'::jsonb AS passos FROM remarketing_crm_etiqueta_regras"):[];
+   return {success:true,regras};
+ })();
+ const templates=access.role==='admin'?getMensagens():Promise.resolve({success:true,mensagens:[]});
+ const [t,r,m]=await Promise.allSettled([tags,rules,templates]);
+ if(t.status==='rejected')return {success:false as const,error:'Não foi possível carregar as etiquetas cadastradas. Tente novamente.'};
+ const rulesAvailable=r.status==='fulfilled'&&r.value.success,templatesAvailable=m.status==='fulfilled'&&m.value.success;
+ return {success:true as const,etiquetas:t.value,regras:rulesAvailable&&r.status==='fulfilled'?r.value.regras||[]:[],mensagens:templatesAvailable&&m.status==='fulfilled'?m.value.mensagens||[]:[],rulesAvailable,templatesAvailable};
 }
-export async function aplicarEtiquetaInbox(leadId:number,tagId:number){
+export async function aplicarEtiquetaInbox(leadId:number,tagId:number,confirmarAutomacao=false){
  await requireCrmAccess();
- try{return {success:true as const,...await aplicarEtiquetaCRM(leadId,tagId)}}catch{return {success:false as const,error:'Não foi possível aplicar etiqueta.'}}
+ try{return {success:true as const,...await aplicarEtiquetaCRM(leadId,tagId,confirmarAutomacao===true)}}catch(e){return {success:false as const,error:err(e)}}
+}
+export async function alterarEstagioInbox(leadId:number,estagio:FunilEstagio,confirmado:boolean){
+ const access=await requireCrmAccess();
+ if(confirmado!==true||!FUNIL_ESTAGIOS.includes(estagio))return {success:false as const,error:'Confirme a mudança de etapa.'};
+ try{return {success:true as const,...await moverEstagioInbox(access,leadId,estagio)}}catch(e){return {success:false as const,error:err(e)}}
 }
 export async function removerEtiquetaInbox(leadId:number,tagId:number){
  await requireCrmAccess();

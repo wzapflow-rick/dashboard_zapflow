@@ -75,7 +75,7 @@ export async function cancelarEnviosEtiqueta(client: Client, etiquetaId: number,
 
 /** Etiquetar é atômico com o agendamento; apenas uma nova associação dispara a regra.
  * Nenhuma execução retroativa e nenhuma chamada direta ao WhatsApp. */
-export async function aplicarEtiquetaCRM(contatoId: number, etiquetaId: number) {
+export async function aplicarEtiquetaCRM(contatoId: number, etiquetaId: number, confirmarAutomacao = true) {
   return transacaoCRM(async client => {
     const { rows: [contato] } = await client.query<Contato>(
       'SELECT * FROM remarketing_contatos WHERE id=$1 FOR UPDATE', [contatoId]);
@@ -91,6 +91,7 @@ export async function aplicarEtiquetaCRM(contatoId: number, etiquetaId: number) 
     const { rows: [regra] } = await client.query<RegraEtiqueta>(
       'SELECT * FROM remarketing_crm_etiqueta_regras WHERE etiqueta_id=$1 AND ativo=true', [etiquetaId]);
     if (!regra?.passos.length) return { agendados: 0 };
+    if (!confirmarAutomacao) throw new Error('Esta etiqueta tem uma automação ativa. Confirme antes de aplicar.');
     const motivo = motivoBloqueioEnvio(contato);
     // Um contato pode ser organizado mesmo quando não pode receber disparos.
     if (motivo) return { agendados: 0, aviso: DESCRICAO_MOTIVO_BLOQUEIO[motivo] };

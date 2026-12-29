@@ -52,6 +52,13 @@ suite('CRM isolated database',()=>{
     expect((await getContatos(1,50,'',{etiquetaId:res.id})).pagination?.total).toBe(1);
     expect((await getRegrasEtiqueta()).regras?.[0].passos).toHaveLength(2);
   });
+  test('inbox must confirm active automation before associating the tag, rollback leaves no queue or association',async()=>{
+    const res=await config();expect(res.success).toBe(true);
+    await expect(aplicarEtiquetaCRM(1,res.id!,false)).rejects.toThrow('Confirme antes de aplicar');
+    expect((await db.query('SELECT * FROM remarketing_contatos_etiquetas')).rows).toHaveLength(0);
+    expect((await db.query('SELECT * FROM remarketing_fila')).rows).toHaveLength(0);
+    expect(await aplicarEtiquetaCRM(1,res.id!,true)).toMatchObject({agendados:2});
+  });
   test('no consent uses approval; revoked only organizes; remove cancels future unsent entries',async()=>{
     const res=await config();
     expect(await aplicarEtiquetaCRM(2,res.id!)).toMatchObject({agendados:2});
