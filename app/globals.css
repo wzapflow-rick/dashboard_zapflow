@@ -279,3 +279,39 @@
     from { opacity: .73; }
     to { opacity: .98; }
 }
+
+/* Réveillon: reuse the exact safe, non-interactive decoration areas. */
+.zf-holiday-menu.zf-holiday-new-year .zf-holiday-banner::after {
+    height: 82px;
+    background-image: url('/images/seasonal/new-year-banner.svg'),
+        url('/images/seasonal/new-year-banner.svg'),
+        url('/images/seasonal/new-year-confetti.svg');
+    background-position: left 7px top 3px, right 7px top 3px, center top;
+    background-repeat: no-repeat, no-repeat, repeat-x;
+    background-size: 114px 78px, 100px 69px, 246px 37px;
+    opacity: 1;
+    animation: zf-new-year-glow 7s ease-in-out infinite alternate;
+    filter: drop-shadow(0 0 2px rgba(255, 221, 135, .55));
+}
+.zf-holiday-menu.zf-holiday-new-year .zf-holiday-product::after {
+    background-image: url('/images/seasonal/new-year-product.svg');
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .zf-holiday-menu.zf-holiday-new-year .zf-holiday-banner::after { animation: none; }
+}
+
+/* The pattern lives on the black menu background, behind cards and controls. */
+.zf-holiday-menu.zf-holiday-new-year {
+    background-image: url('/images/seasonal/new-year-page.svg');
+    background-repeat: repeat;
+    background-position: center 224px;
+    background-size: 430px 710px;
+}
+@keyframes zf-new-year-glow {
+    from { opacity: .89; }
+    to { opacity: 1; }
+}
+@media (min-width: 640px) {
+    .zf-holiday-menu.zf-holiday-new-year { background-size: 610px 790px; }
+}
