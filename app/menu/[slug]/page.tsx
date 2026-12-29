@@ -5,7 +5,7 @@ import MenuClientWrapper from '@/components/menu/menu-client-wrapper';
 import MenuFilter from '@/components/menu/menu-filter';
 import type { Metadata } from 'next';
 import Image from 'next/image';
-import { isMenuHolidaySeason } from '@/lib/menu-holiday';
+import { getMenuHolidayTheme } from '@/lib/menu-holiday';
 
 export const dynamic = 'force-dynamic';
 
@@ -180,6 +180,7 @@ export default async function PublicMenuPage({
     const safeComposites = (compositeProducts || []).map(transformComposite);
     const safeUpsell = Array.isArray(upsellProducts) ? upsellProducts : [];
     const safeAllGroups = Array.isArray(allGroups) ? allGroups : [];
+    const holidayTheme = getMenuHolidayTheme();
 
     return (
         <MenuClientWrapper
@@ -199,7 +200,7 @@ export default async function PublicMenuPage({
             proximaAberturaIso={proximaAbertura?.iso ?? null}
             proximaAberturaLabel={proximaAbertura?.label ?? null}
         >
-            <div className={`min-h-screen bg-[#0a0a0a] pb-32 ${isMenuHolidaySeason() ? 'zf-holiday-menu' : ''}`}>
+            <div className={`min-h-screen bg-[#0a0a0a] pb-32 ${holidayTheme ? 'zf-holiday-menu' : ''} ${holidayTheme === 'new-year' ? 'zf-holiday-new-year' : ''}`}>
                 {/* Header */}
                 <header>
                     {/* Banner com Logo sobreposta */}
