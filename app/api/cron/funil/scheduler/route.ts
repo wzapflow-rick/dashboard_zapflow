@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { pg } from '@/lib/postgres';
 import { listAssinaturasAtivas } from '@/lib/assinaturas';
 import {
-  aplicarRodapeOptOut,
+  removerRodapeOptOut,
   podeReceberAutomacao,
   sqlFiltroElegivel,
   type ContatoElegibilidade,
@@ -309,7 +309,7 @@ async function handleRequest(cronKey: string | null, authHeader: string | null) 
 
       if (!cad.msg_conteudo) continue; // cadencia sem mensagem associada
 
-      const conteudoFinal = aplicarRodapeOptOut(
+      const conteudoFinal = removerRodapeOptOut(
         aplicarVariaveis(cad.msg_conteudo, contato),
         contato.estagio,
       );

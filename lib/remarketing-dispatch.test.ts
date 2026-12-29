@@ -16,7 +16,7 @@ jest.mock('@/lib/crm-interacoes', () => ({ registrarInteracao: jest.fn() }));
 
 const opcoes = { manual: true, instancia: 'somente-teste', baseUrl: 'https://invalid.example', apiKey: 'mock' };
 const filaBase = {
-  id: 1, contato_id: 2, mensagem_id: null, tipo_midia: 'texto', midia_url: null,
+  id: 1, contato_id: 2, mensagem_id: null, tipo_midia: 'texto', midia_url: null as string|null,
   conteudo_final: 'Simulação, não enviar', max_tentativas: 3,
   status: 'pendente', tentativas: 0, erro: null as string | null, enviado_em: null as string | null,
 };
@@ -145,4 +145,19 @@ it.each([
   fila = { ...fila, ...legado };
   expect((await despacharFila(1, opcoes)).status).toBe('pulado');
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it.each(['texto','imagem','video'])('removes footer from previously queued %s, including captions',async(tipo)=>{
+ fila.conteudo_final='Mensagem de teste\n\nResponda SAIR para não receber mais mensagens.';
+ fila.tipo_midia=tipo;
+ if(tipo!=='texto')fila.midia_url='https://invalid.example/fixture';
+ expect(await despacharFila(1,opcoes)).toEqual({status:'enviado'});
+ const payload=JSON.parse(fetchMock.mock.calls[0][1].body);
+ expect(payload.text??payload.caption).toBe('Mensagem de teste');
+ expect(registrarInteracao).toHaveBeenCalledWith(expect.objectContaining({conteudo:'Mensagem de teste'}));
+});
+it('cancels footer-only queue rows without sending an empty message',async()=>{
+ fila.conteudo_final='Responda SAIR para não receber mais mensagens.';
+ expect(await despacharFila(1,opcoes)).toMatchObject({status:'pulado'});
+ expect(fetchMock).not.toHaveBeenCalled();
 });

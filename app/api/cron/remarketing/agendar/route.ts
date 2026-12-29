@@ -13,7 +13,7 @@ import {
   REMARKETING_HISTORICO_TABLE,
 } from '@/lib/tables';
 import {
-  aplicarRodapeOptOut,
+  removerRodapeOptOut,
   podeReceberAutomacao,
   sqlFiltroElegivel,
   type ContatoElegibilidade,
@@ -203,7 +203,7 @@ async function handleRequest(cronKey: string | null) {
       } else {
         conteudoFinal = conteudoFinal.replace(/\{\{dias_ausente\}\}/g, '');
       }
-      conteudoFinal = aplicarRodapeOptOut(conteudoFinal, contato.estagio);
+      conteudoFinal = removerRodapeOptOut(conteudoFinal, contato.estagio);
       
       // Adicionar na fila
       await pg.create(REMARKETING_FILA_TABLE, {

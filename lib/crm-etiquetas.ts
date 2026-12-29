@@ -1,5 +1,5 @@
 import { pg } from '@/lib/postgres';
-import { aplicarRodapeOptOut, motivoBloqueioEnvio, DESCRICAO_MOTIVO_BLOQUEIO, type ContatoElegibilidade } from '@/lib/crm-consentimento';
+import { removerRodapeOptOut, motivoBloqueioEnvio, DESCRICAO_MOTIVO_BLOQUEIO, type ContatoElegibilidade } from '@/lib/crm-consentimento';
 
 export type PassoEtiqueta = { mensagem_id: number; horas: number; modo: 'auto' | 'aprovacao' };
 export type RegraEtiqueta = { etiqueta_id: number; passos: PassoEtiqueta[]; ativo: boolean };
@@ -59,7 +59,7 @@ export function renderizarEtiqueta(texto: string, contato: Contato) {
   const mensagem = texto.replace(/\{\{\s*nome\s*\}\}/gi, () => contato.nome || 'tudo bem')
     .replace(/\{\{\s*telefone\s*\}\}/gi, () => contato.telefone || '');
   if (/\{\{[^}]+\}\}/.test(mensagem)) throw new Error('O modelo contém uma variável incompatível com etiquetas.');
-  return aplicarRodapeOptOut(mensagem, contato.estagio);
+  return removerRodapeOptOut(mensagem, contato.estagio);
 }
 
 export async function cancelarEnviosEtiqueta(client: Client, etiquetaId: number, contatoId?: number) {

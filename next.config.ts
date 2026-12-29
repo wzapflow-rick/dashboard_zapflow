@@ -148,6 +148,10 @@ const nextConfig: NextConfig = {
           },
         ],
       },
+      // Microphone is only available in the CRM; browser still asks permission.
+      ...['/crm/:path*','/admin/remarketing/:path*'].map(source=>({
+        source,headers:[{key:'Permissions-Policy',value:'camera=(), microphone=(self), geolocation=()'}],
+      })),
       // Later rule overrides only CSP for these public routes.
       ...['/signup', '/landing'].map((source) => ({
         source,

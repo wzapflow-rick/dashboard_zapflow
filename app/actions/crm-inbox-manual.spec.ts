@@ -1,5 +1,5 @@
 /** @jest-environment node */
-import {enviarMensagemInbox} from './crm-inbox';
+import {enviarMensagemInbox,getConversaInbox} from './crm-inbox';
 import {requireCrmAccess} from '@/lib/crm-operator-session';
 import {pg} from '@/lib/postgres';
 import {transacaoCRM} from '@/lib/crm-etiquetas';
@@ -82,4 +82,66 @@ test('does not send duplicate request or suppressed matching phone',async()=>{
  duplicate=false;suppressed=true;
  expect(await enviarMensagemInbox(input)).toMatchObject({success:false});
  expect(inboxEvo).not.toHaveBeenCalled();
+});
+
+const tinyPng=Buffer.from('89504e470d0a1a0a','hex').toString('base64');
+const tinyMp4=Buffer.from('00000018667479706d703432','hex').toString('base64');
+const tinyAudio=Buffer.from('OggSfixture-only').toString('base64');
+test.each([
+ ['Imagem','image/png','foto.png',tinyPng,'/message/sendMedia','image'],
+ ['Vídeo','video/mp4','video.mp4',tinyMp4,'/message/sendMedia','video'],
+ ['Áudio','audio/ogg','audio.ogg',tinyAudio,'/message/sendWhatsAppAudio',null],
+])('sends %s using the same claim and verified recipient',async(kind,mime,nome,base64,endpoint,mediatype)=>{
+ (inboxMessages as jest.Mock).mockResolvedValue({messages:[message('Oi')],hasMore:false});
+ const texto=kind==='Áudio'?'':'Veja o exemplo';
+ const result=await enviarMensagemInbox({...input,texto,midia:{mime,nome,base64}});
+ expect(result).toMatchObject({success:true,kind,media:true});
+ const expected=mediatype?{number:jid,media:base64,mediatype,mimetype:mime,caption:texto,fileName:nome}:{number:jid,audio:base64,encoding:true};
+ expect(inboxEvo).toHaveBeenCalledWith(endpoint,expected);
+ expect(JSON.stringify(query.mock.calls)).not.toContain(base64);
+});
+test('rejects mismatched file bytes before external calls',async()=>{
+ expect(await enviarMensagemInbox({...input,midia:{mime:'image/png',nome:'fake.png',base64:tinyMp4}})).toMatchObject({success:false});
+ expect(inboxEvo).not.toHaveBeenCalled();
+ expect(query).not.toHaveBeenCalled();
+});
+test('media cannot bypass opt-out or the first outreach guard',async()=>{
+ const midia={mime:'image/png',nome:'foto.png',base64:tinyPng};
+ expect(await enviarMensagemInbox({...input,texto:'',midia})).toMatchObject({success:false,error:expect.stringContaining('Aguarde')});
+ (inboxMessages as jest.Mock).mockResolvedValue({messages:[message('Oi')],hasMore:false});contato.opt_out_em='2026-12-29';
+ expect(await enviarMensagemInbox({...input,texto:'',midia})).toMatchObject({success:false});
+ expect(inboxEvo).not.toHaveBeenCalled();
+});
+test('removes old automatic footer from text inserted by a template',async()=>{
+ (inboxMessages as jest.Mock).mockResolvedValue({messages:[message('Oi')],hasMore:false});
+ expect(await enviarMensagemInbox({...input,texto:input.texto+'\n\nResponda SAIR para não receber mais mensagens.'})).toMatchObject({success:true,texto:input.texto});
+ expect(inboxEvo).toHaveBeenCalledWith('/message/sendText',{number:jid,text:input.texto});
+});
+
+test('starts independent connection and DB reads concurrently, then number and history concurrently',async()=>{
+ let resolveConnection!:(value:string)=>void;
+ (inboxConnection as jest.Mock).mockReturnValueOnce(new Promise<string>(r=>resolveConnection=r));
+ let resolveNumber!:(value:{jid:string;telefone:string})=>void;
+ (verificarNumero as jest.Mock).mockReturnValueOnce(new Promise(r=>resolveNumber=r));
+ (inboxMessages as jest.Mock).mockResolvedValueOnce({messages:[message('Oi')],hasMore:false});
+ const sending=enviarMensagemInbox(input);
+ await new Promise(r=>setImmediate(r));
+ expect(pg.raw).toHaveBeenCalled();
+ expect(verificarNumero).not.toHaveBeenCalled();
+ resolveConnection('open');await new Promise(r=>setImmediate(r));
+ expect(verificarNumero).toHaveBeenCalled();expect(inboxMessages).toHaveBeenCalled();
+ expect(inboxEvo).not.toHaveBeenCalled();
+ resolveNumber({jid,telefone:contato.telefone});
+ expect(await sending).toMatchObject({success:true});
+ expect(inboxEvo).toHaveBeenCalledTimes(1);
+});
+test('loads local message history while the Evolution response is still pending',async()=>{
+ let release!:(value:{messages:InboxMessage[];hasMore:boolean})=>void;
+ (inboxMessages as jest.Mock).mockReturnValueOnce(new Promise(r=>release=r));
+ (pg.raw as jest.Mock).mockResolvedValueOnce([contato]).mockResolvedValueOnce([]);
+ const result=getConversaInbox(jid,1);
+ await new Promise(r=>setImmediate(r));
+ expect(pg.raw).toHaveBeenCalledTimes(2);
+ release({messages:[message('Oi')],hasMore:false});
+ expect(await result).toMatchObject({success:true,messages:[expect.objectContaining({text:'Oi'})]});
 });

@@ -47,7 +47,7 @@ suite('CRM isolated database',()=>{
     const {rows}=await db.query('SELECT * FROM remarketing_fila ORDER BY id');
     expect(rows.map((r:any)=>r.status)).toEqual(['pendente','aguardando_aprovacao']);
     expect(rows[0].conteudo_final).toContain('Oi Ana');
-    expect(rows[0].conteudo_final).toContain('SAIR');
+    expect(rows[0].conteudo_final).not.toContain('Responda SAIR');
     expect(new Date(rows[0].agendado_para).getTime()-Date.now()).toBeGreaterThan(7_000_000);
     expect((await getContatos(1,50,'',{etiquetaId:res.id})).pagination?.total).toBe(1);
     expect((await getRegrasEtiqueta()).regras?.[0].passos).toHaveLength(2);

@@ -1,6 +1,6 @@
 import { pg } from '@/lib/postgres';
 import {
-  motivoBloqueioEnvio, DESCRICAO_MOTIVO_BLOQUEIO, ehPrimeiroContato,
+  motivoBloqueioEnvio, DESCRICAO_MOTIVO_BLOQUEIO, ehPrimeiroContato, removerRodapeOptOut,
   reservarPrimeiroContato, liberarPrimeiroContato, type ContatoElegibilidade,
 } from '@/lib/crm-consentimento';
 import { registrarInteracao } from '@/lib/crm-interacoes';
@@ -149,6 +149,10 @@ function payloadDeEnvio(item: Item, jid: string): { endpoint: string; body: Reco
 export async function despacharFila(id: number, opcoes: Opcoes): Promise<ResultadoFila> {
   const item = await reivindicarFila(id, opcoes.manual);
   if (!item) return { status: 'pulado', error: 'Item já processado, cancelado ou precisa de revisão no WhatsApp.' };
+
+  // Old queue rows may already contain the automatically appended footer.
+  item.conteudo_final = removerRodapeOptOut(item.conteudo_final || '');
+  if (!item.conteudo_final.trim() && !item.midia_url) return cancelarClaim(item, 'Mensagem vazia após remover rodapé antigo.');
 
   let reservado = false;
   let contato: Contato | null;
