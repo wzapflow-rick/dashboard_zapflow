@@ -2,7 +2,7 @@
 import {useEffect,useRef,useState,useCallback} from 'react';
 import Link from 'next/link';
 import {ArrowLeft,ChevronDown,ChevronLeft,ChevronRight,Check,CheckCheck,MessageCircle,Plus,Search,Send,Tag,RefreshCw,PanelRight, X,UserPlus,FileText,ImageIcon,Mic,Video,Clock3,WifiOff,MoreHorizontal,ExternalLink,NotebookPen,Settings2,CalendarClock,UserRound,Inbox,SlidersHorizontal} from 'lucide-react';
-import {getInbox,getConversaInbox,salvarConversaComoLead,adicionarProspecto,adicionarNotaInbox,getNotasInbox,atualizarLeadInbox,enviarMensagemInbox,getMidiaInbox,getLeadInbox,getEtiquetasInbox,aplicarEtiquetaInbox,removerEtiquetaInbox,concluirAtendimentoInbox,atribuirResponsavelInbox,salvarRetornoInbox,alterarEstagioInbox} from '@/app/actions/crm-inbox';
+import {getInbox,salvarConversaComoLead,adicionarProspecto,adicionarNotaInbox,getNotasInbox,atualizarLeadInbox,getMidiaInbox,getLeadInbox,getEtiquetasInbox,aplicarEtiquetaInbox,removerEtiquetaInbox,concluirAtendimentoInbox,atribuirResponsavelInbox,salvarRetornoInbox,alterarEstagioInbox} from '@/app/actions/crm-inbox';
 import {type RemarketingEtiqueta,type RemarketingMensagem} from '@/app/actions/remarketing';
 import {retomarAutomacao} from '@/app/actions/funil';
 import {type FunilEstagio} from '@/lib/funil-config';
@@ -12,12 +12,17 @@ import {EMPTY_ATENDIMENTO,type AtendimentoFilter,type AtendimentoMeta,type Atend
 import {AtendimentoControls,QuickReplies,formatRetorno} from './crm-atendimento-controls';
 import {CRM_ESTAGIOS,CRM_ESTAGIOS_ORDEM} from '@/lib/crm-estagios';
 import {CRMEtiquetaEditor} from '@/components/admin/crm-etiqueta-editor';
+import {CrmAttachmentButtons,CrmAttachmentPreview} from './crm-attachment';
+import {normalizarMimeCrm,tipoMidiaCrm} from '@/lib/crm-media-types';
+import {chatPollDelay,mergeConversationMessages} from '@/lib/crm-inbox-live';
+import type {getConversaInbox,enviarMensagemInbox} from '@/app/actions/crm-inbox';
 
 const stageName=(estagio:FunilEstagio)=>CRM_ESTAGIOS[estagio]?.nome||estagio;
 const baseBtn='shrink-0 rounded-lg min-h-11 px-3 py-2 text-sm text-slate-300 hover:bg-[#2a313d] hover:text-white disabled:opacity-40';
 const field='w-full rounded-lg bg-[#202630] border border-[#323b49] px-3 py-3 text-base sm:text-sm text-white outline-none focus:border-emerald-500';
 const date=(v?:string|null)=>v?new Date(v).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
 const time=(v?:string|null)=>v?new Date(v).toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}):'';
+const dayLabel=(v:string)=>{const d=new Date(v),now=new Date(),yesterday=new Date();yesterday.setDate(now.getDate()-1);return d.toDateString()===now.toDateString()?'Hoje':d.toDateString()===yesterday.toDateString()?'Ontem':d.toLocaleDateString('pt-BR')};
 const name=(r:InboxRow)=>r.lead?.nome||r.nome||r.telefone||'Contato WhatsApp';
 const initials=(r:InboxRow)=>name(r).split(' ').slice(0,2).map(v=>v[0]).join('').toUpperCase();
 const filterItems=[{id:'all',label:'Todas'},{id:'unread',label:'Não lidas'},{id:'reply',label:'A responder'},{id:'return',label:'Retornos'}] as const;
@@ -65,11 +70,14 @@ export default function InboxPage({operator=false}:{operator?:boolean}={}){
   const [noteList,setNoteList]=useState<InboxNote[]>([]);const [notesError,setNotesError]=useState('');
   const [noteCategory,setNoteCategory]=useState<NoteCategory>('Contexto');const [note,setNote]=useState('');
   const [draft,setDraft]=useState('');const [sending,setSending]=useState(false);const [uncertain,setUncertain]=useState(false);
+  const [attachment,setAttachment]=useState<File|null>(null);const [recording,setRecording]=useState(false);
+  const [pendingSend,setPendingSend]=useState<ConversationMessage|null>(null);
   const [busy,setBusy]=useState(false);const [alert,setAlert]=useState('');
   const [details,setDetails]=useState(false);const [mobileChat,setMobileChat]=useState(false);
   const [newTag,setNewTag]=useState(false);const [showMenu,setShowMenu]=useState(false);
   const [showNew,setShowNew]=useState(false);const [newName,setNewName]=useState('');const [newPhone,setNewPhone]=useState('');const [rename,setRename]=useState(false);const [nameDraft,setNameDraft]=useState('');
   const listSeq=useRef(0),chatSeq=useRef(0),noteSeq=useRef(0),scrollBox=useRef<HTMLDivElement>(null),selectedRef=useRef<InboxRow|null>(null),sendLock=useRef(false),pendingDrafts=useRef<Record<string,string>>({}),lastSentRef=useRef<string|null>(null),acknowledgedUncertain=useRef(new Set<string>());
+  const chatInFlight=useRef<{jid:string;seq:number}|null>(null),lastChatActivity=useRef(Date.now()),lastIncomingObserved=useRef<{jid:string;id:string}|null>(null);
   const media=useMedia();
   const refreshList=useCallback(async(silent=false)=>{
     const seq=++listSeq.current;if(!silent)setListLoading(true);
@@ -92,26 +100,30 @@ export default function InboxPage({operator=false}:{operator?:boolean}={}){
   useEffect(()=>{const t=setInterval(()=>{if(document.visibilityState==='visible')void refreshList(true)},20000);return()=>clearInterval(t)},[refreshList]);
   function openChat(row:InboxRow){
     if(selectedRef.current)pendingDrafts.current[selectedRef.current.jid]=draft;
-    selectedRef.current=row;setSelected(row);setMobileChat(true);setDetails(false);setShowMenu(false);setRename(false);setDraft(pendingDrafts.current[row.jid]||'');setAlert('');setUncertain(false);setNote('');setMessages([]);setMore(false);setHistoryPage(1);setNoteList([]);media.reset();
+    lastChatActivity.current=Date.now();setAttachment(null);setRecording(false);selectedRef.current=row;setSelected(row);setMobileChat(true);setDetails(false);setShowMenu(false);setRename(false);setDraft(pendingDrafts.current[row.jid]||'');setAlert('');setUncertain(false);setNote('');setMessages([]);setMore(false);setHistoryPage(1);setNoteList([]);media.reset();
   }
   const readChat=useCallback(async (row:InboxRow,p=1,silent=false)=>{
-    const seq=++chatSeq.current;if(!silent)setMessageLoading(true);
+    if(silent&&chatInFlight.current?.jid===row.jid)return;
+    const seq=++chatSeq.current;chatInFlight.current={jid:row.jid,seq};if(!silent)setMessageLoading(true);
     const oldAtBottom=scrollBox.current?scrollBox.current.scrollHeight-scrollBox.current.scrollTop-scrollBox.current.clientHeight<100:true;
     const oldHeight=scrollBox.current?.scrollHeight||0;
     try{
-      const r=await getConversaInbox(row.jid,row.lead?.id,p);
+      const response=await fetch('/api/crm/chat',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'history',jid:row.jid,leadId:row.lead?.id,page:p})});
+      const r:Awaited<ReturnType<typeof getConversaInbox>>=await response.json();
       if(seq!==chatSeq.current||selectedRef.current?.jid!==row.jid)return;
       if(!r.success){setMessageWarning(r.error);return;}
       setMessageWarning(r.warning);
-      if(r.messages.some(m=>(m.uncertain||m.pending)&&!acknowledgedUncertain.current.has(m.id)))setUncertain(true);
-      setMessages(old=>{const map=new Map<string,ConversationMessage>();if(p>1||silent)old.forEach(m=>map.set(m.id,m));r.messages.forEach(m=>map.set(m.id,m));
-        // If the provider no longer shows a pending local record after resolving it, remove it.
-        if(p===1&&silent&&!r.warning)for(const [id,m] of map)if(m.pending&&!r.messages.some(x=>x.id===id))map.delete(id);
-        return [...map.values()].sort((a,b)=>String(a.at||'').localeCompare(String(b.at||'')))});
+      const latestInbound=[...r.messages].reverse().find(m=>!m.fromMe);
+      if(p===1&&latestInbound&&(lastIncomingObserved.current?.jid!==row.jid||lastIncomingObserved.current?.id!==latestInbound.id)){
+        lastIncomingObserved.current={jid:row.jid,id:latestInbound.id};lastChatActivity.current=Date.now();
+      }
+      if(!sendLock.current&&r.messages.some(m=>(m.uncertain||m.pending)&&!acknowledgedUncertain.current.has(m.id)))setUncertain(true);
+      const incoming=sendLock.current?r.messages.filter(m=>!(m.pending&&m.id===lastSentRef.current)):r.messages;
+      setMessages(old=>mergeConversationMessages(old,incoming,{merge:p>1||silent,removeResolvedPending:p===1&&silent&&!r.warning}));
       if(!silent){setMore(r.hasMore);setHistoryPage(p);}
       requestAnimationFrame(()=>{const el=scrollBox.current;if(!el)return;if(p>1)el.scrollTop+=el.scrollHeight-oldHeight;else if(!silent||oldAtBottom)el.scrollTop=el.scrollHeight});
     }catch{if(seq===chatSeq.current)setMessageWarning('Não foi possível atualizar as mensagens.')}
-    finally{if(seq===chatSeq.current)setMessageLoading(false);}
+    finally{if(chatInFlight.current?.seq===seq)chatInFlight.current=null;if(seq===chatSeq.current)setMessageLoading(false);}
   },[]);
   const readNotes=useCallback(async(leadId:number)=>{
     const seq=++noteSeq.current;setNotesError('');
@@ -120,9 +132,20 @@ export default function InboxPage({operator=false}:{operator?:boolean}={}){
   },[]);
   useEffect(()=>{
     selectedRef.current=selected;if(!selected){chatSeq.current++;noteSeq.current++;return;}
-    void readChat(selected);if(selected.lead)void readNotes(selected.lead.id);
-    const timer=setInterval(()=>{if(document.visibilityState==='visible'&&!sendLock.current&&selectedRef.current)void readChat(selectedRef.current,1,true)},8000);
-    return()=>{clearInterval(timer);chatSeq.current++;noteSeq.current++};
+    lastChatActivity.current=Date.now();
+    let cancelled=false,timer:ReturnType<typeof setTimeout>|undefined,running=false;
+    const schedule=()=>{if(!cancelled){if(timer)clearTimeout(timer);timer=setTimeout(tick,chatPollDelay(Date.now(),lastChatActivity.current))}};
+    const tick=async()=>{
+      if(cancelled||running)return;running=true;
+      try{if(document.visibilityState==='visible'&&!sendLock.current&&selectedRef.current)await readChat(selectedRef.current,1,true);}
+      finally{running=false;schedule()}
+    };
+    const onVisible=()=>{if(document.visibilityState==='visible'){lastChatActivity.current=Date.now();if(!running&&!chatInFlight.current)void tick();else schedule()}};
+    // A new fetch is scheduled only after the previous one finishes.
+    running=true;void readChat(selected).finally(()=>{running=false;schedule()});
+    if(selected.lead)void readNotes(selected.lead.id);
+    document.addEventListener('visibilitychange',onVisible);
+    return()=>{cancelled=true;if(timer)clearTimeout(timer);document.removeEventListener('visibilitychange',onVisible);chatSeq.current++;noteSeq.current++};
   },[selected?.jid,selected?.lead?.id,readChat,readNotes]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(()=>{selectedRef.current=selected},[selected]);
   const activeLead=selected?.lead;
@@ -168,16 +191,32 @@ export default function InboxPage({operator=false}:{operator?:boolean}={}){
       setNote('');await readNotes(lead.id);setAlert('Nota interna salva.');}catch{setAlert('Não foi possível salvar a nota.')}finally{setBusy(false)}
   }
   async function send(e:React.FormEvent){
-    e.preventDefault();const row=selectedRef.current;const body=draft.trim();
-    if(!row?.lead||!body||!connected||sendLock.current||uncertain)return;
+    e.preventDefault();const row=selectedRef.current;const file=attachment;const draftText=draft.trim();
+    const audio=!!file&&tipoMidiaCrm(normalizarMimeCrm(file.type,file.name))==='Áudio';const body=audio?'':draftText;
+    if(!row?.lead||(!body&&!file)||recording||!connected||sendLock.current||uncertain)return;
     sendLock.current=true;setSending(true);setAlert('');
-    const id=crypto.randomUUID();lastSentRef.current=id;
-    try{const r=await enviarMensagemInbox({leadId:row.lead.id,jid:row.jid,texto:body,requestId:id});
+    const id=crypto.randomUUID();lastSentRef.current=id;lastChatActivity.current=Date.now();
+    const kind=file?tipoMidiaCrm(normalizarMimeCrm(file.type,file.name))||'Anexo':'texto';
+    const optimistic:ConversationMessage={id:'sending:'+id,jid:row.jid,alias:null,fromMe:true,text:body||kind,kind,at:new Date().toISOString(),status:'ENVIANDO',media:false,pending:true,local:true};
+    setPendingSend(optimistic);
+    requestAnimationFrame(()=>{if(scrollBox.current&&selectedRef.current?.jid===row.jid)scrollBox.current.scrollTop=scrollBox.current.scrollHeight});
+    try{
+      let r:Awaited<ReturnType<typeof enviarMensagemInbox>>;
+      if(file){const form=new FormData();form.set('arquivo',file);form.set('leadId',String(row.lead.id));form.set('jid',row.jid);form.set('texto',body);form.set('requestId',id);
+        const response=await fetch('/api/crm/media',{method:'POST',body:form,credentials:'same-origin'});
+        if(response.status===413){setAlert('O arquivo deve ter até 3 MB.');return;}
+        if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('Resposta inesperada.');
+        r=await response.json();
+      }else{
+        const response=await fetch('/api/crm/chat',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'send',leadId:row.lead.id,jid:row.jid,texto:body,requestId:id})});
+        if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('Resposta inesperada.');
+        r=await response.json();
+      }
       if(!r.success){if(selectedRef.current?.jid===row.jid){setAlert(r.error);if(r.uncertain)setUncertain(true);}return;}
-      pendingDrafts.current[row.jid]='';
-      if(selectedRef.current?.jid===row.jid){setDraft('');setMessages(old=>[...old.filter(m=>m.id!==r.id),{id:r.id,jid:row.jid,alias:null,fromMe:true,text:r.texto,kind:'texto',at:new Date().toISOString(),status:r.status,media:false,local:true}]);requestAnimationFrame(()=>{if(scrollBox.current)scrollBox.current.scrollTop=scrollBox.current.scrollHeight});void readChat(row,1,true);}
-      void refreshList(true);
-    }catch{if(selectedRef.current?.jid===row.jid){setUncertain(true);setAlert('Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.');}}finally{sendLock.current=false;setSending(false);}
+      pendingDrafts.current[row.jid]=audio?draftText:'';
+      if(selectedRef.current?.jid===row.jid){if(!audio)setDraft('');setAttachment(null);setMessages(old=>[...old.filter(m=>m.id!==r.id&&m.id!==id),{id:r.id,jid:row.jid,alias:null,fromMe:true,text:r.texto,kind:r.kind||'texto',at:optimistic.at,status:r.status,media:!!r.media,local:true}]);requestAnimationFrame(()=>{if(scrollBox.current)scrollBox.current.scrollTop=scrollBox.current.scrollHeight});void readChat(row,1,true);}
+      setRows(old=>old.map(r0=>r0.jid===row.jid?{...r0,preview:r.texto.slice(0,180),at:optimistic.at,fromMe:true}:r0));
+    }catch{if(selectedRef.current?.jid===row.jid){setUncertain(true);setAlert('Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.');}}finally{setPendingSend(null);sendLock.current=false;setSending(false);}
   }
   function toggleTag(t:RemarketingEtiqueta){
     if(!activeLead)return;
@@ -192,9 +231,11 @@ export default function InboxPage({operator=false}:{operator?:boolean}={}){
     if(!confirm(`Alterar para ${stageName(v)}? A mudança pode alterar as cadências de acompanhamento existentes. Automações pausadas continuarão pausadas.`))return;
     void leadAction(()=>alterarEstagioInbox(activeLead.id,v,true),'Etapa atualizada.');
   }
+  const visiblePending=pendingSend?.jid===selected?.jid?pendingSend:null;
+  const visibleMessages=visiblePending?[...messages,visiblePending]:messages;
   const allowedSend=!!activeLead&&activeLead.ativo&&!activeLead.bloqueado&&!activeLead.opt_out_em&&activeLead.consentimento_status!=='revogado';
   const renderMedia=(m:ConversationMessage)=>{
-    const a=media.media[m.id];if(a){if(a.mime.startsWith('image/'))return <img src={a.url} alt="Imagem recebida" className="rounded-lg max-h-64 max-w-full object-contain mb-2"/>;
+    const a=media.media[m.id];if(a){if(a.mime.startsWith('image/'))return <img src={a.url} alt="Imagem da conversa" className="rounded-lg max-h-64 max-w-full object-contain mb-2"/>;
       if(a.mime.startsWith('audio/'))return <audio controls src={a.url} className="max-w-full mb-2"/>;
       if(a.mime.startsWith('video/'))return <video controls src={a.url} className="rounded-lg max-h-64 max-w-full mb-2"/>;
       return <a href={a.url} download="documento.pdf" className="text-sm underline block mb-2">Baixar documento</a>}
@@ -205,7 +246,7 @@ export default function InboxPage({operator=false}:{operator?:boolean}={}){
     {(warning||listError||metaWarning)&&<p role="alert" className="rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-200 p-2 text-xs">{[listError||warning,metaWarning].filter(Boolean).join(" • ")}</p>}
     <div className="flex min-h-0 flex-1 lg:flex-none lg:h-[calc(100dvh-220px)] lg:min-h-[530px] lg:border border-[#2a303b] lg:rounded-2xl overflow-hidden bg-[#10141b] lg:shadow-xl shadow-black/25">
       {/* one practical sidebar, no cards or pipeline */}
-      <aside className={`w-full lg:w-[300px] 2xl:w-[350px] shrink-0 flex-col border-r border-[#2a303b] bg-[#161b23] ${mobileChat?'hidden lg:flex':'flex'}`}>
+      <aside className={`w-full lg:w-[320px] 2xl:w-[360px] shrink-0 flex-col border-r border-[#2a303b] bg-[#161b23] ${mobileChat?'hidden lg:flex':'flex'}`}>
         <div className="px-3 lg:px-4 pt-2 pb-3 space-y-2.5 border-b border-white/[.05] shrink-0"><div className="flex justify-between items-center"><h2 className="text-[21px] lg:text-[19px] font-bold tracking-tight text-white">Conversas</h2><button type="button" onClick={()=>{setShowNew(true);setAlert('')}} className="rounded-xl bg-emerald-500 text-[#071a12] px-3 min-h-11 py-2 text-sm lg:text-xs font-bold flex items-center gap-1.5 hover:bg-emerald-400"><Plus className="size-4"/> Novo lead</button></div>
           <label className="flex items-center gap-2 bg-[#222833] rounded-xl p-2.5 min-h-11"><Search className="size-4 text-slate-400"/><input aria-label="Pesquisar conversas" placeholder="Buscar conversas" value={search} onChange={e=>{setSearch(e.target.value);setPage(1)}} className="bg-transparent outline-none text-white text-base sm:text-sm w-full"/></label>
           <div className="flex gap-1.5 overflow-x-auto lg:grid lg:grid-cols-2 [scrollbar-width:none]">{filterItems.map(f=><button key={f.id} aria-pressed={filter===f.id} onClick={()=>{setFilter(f.id);setPage(1)}} className={`shrink-0 px-3 py-2 min-h-10 lg:min-h-0 text-xs lg:text-[11px] whitespace-nowrap rounded-full lg:rounded-lg transition-colors ${filter===f.id?'bg-emerald-400/15 text-emerald-300 font-semibold ring-1 ring-emerald-400/25':'bg-white/[.035] text-slate-400 hover:bg-white/10'}`}>{f.label}{f.id!=='all'&&counts[f.id==='return'?'due':f.id]>0&&<span className="ml-1 font-bold">{counts[f.id==='return'?'due':f.id]}</span>}</button>)}</div>
@@ -225,28 +266,29 @@ export default function InboxPage({operator=false}:{operator?:boolean}={}){
       </aside>
       <section className={`min-w-0 flex-1 flex-col lg:relative ${mobileChat?'flex max-lg:fixed max-lg:inset-x-0 max-lg:top-0 max-lg:h-[var(--crm-viewport,100dvh)] max-lg:z-[60] max-lg:bg-[#11151c]':'hidden lg:flex'}`}>
         {!selected ? <div className="flex-1 flex flex-col items-center justify-center p-8 text-center"><div className="rounded-3xl bg-emerald-500/10 border border-emerald-500/10 p-6 mb-4"><MessageCircle className="size-12 text-emerald-400"/></div><h3 className="text-white text-xl font-medium">Atendimento, em um só lugar</h3><p className="text-slate-400 text-sm mt-2 max-w-xs">Abra uma conversa para responder, atribuir um atendimento ou lembrar de retornar.</p><button onClick={()=>setShowNew(true)} className="mt-5 px-4 py-2 rounded-lg border border-emerald-800 text-emerald-300 flex gap-2 items-center"><Plus className="size-4"/> Começar uma prospecção</button></div>:<>
-          <header className="flex shrink-0 gap-2 sm:gap-3 items-center px-2 sm:px-4 py-2 sm:py-3 max-lg:pt-[max(.5rem,env(safe-area-inset-top))] bg-[#191e27] border-b border-[#2b323e]"><button className="lg:hidden p-2.5 min-h-11 min-w-11 rounded-full text-slate-200" aria-label="Voltar às conversas" onClick={()=>{setMobileChat(false);setDetails(false);setShowMenu(false)}}><ArrowLeft className="size-5"/></button><Avatar row={selected} size="size-10"/><div className="flex-1 min-w-0"><h3 className="font-semibold text-white text-[16px] truncate">{name(selected)}</h3><p className="text-xs text-slate-400 truncate">{selected.telefone||'Contato WhatsApp'}{activeLead?' • Lead cadastrado':''}</p></div>
+          <header className="flex shrink-0 gap-2 sm:gap-3 items-center px-2 sm:px-4 py-2 sm:py-3 max-lg:pt-[max(.5rem,env(safe-area-inset-top))] bg-[#191e27] border-b border-[#2b323e]"><button className="lg:hidden p-2.5 min-h-11 min-w-11 rounded-full text-slate-200" aria-label="Voltar às conversas" onClick={()=>{if(selectedRef.current)pendingDrafts.current[selectedRef.current.jid]=draft;selectedRef.current=null;setSelected(null);setAttachment(null);setRecording(false);media.reset();setMobileChat(false);setDetails(false);setShowMenu(false)}}><ArrowLeft className="size-5"/></button><Avatar row={selected} size="size-10"/><div className="flex-1 min-w-0"><h3 className="font-semibold text-white text-[16px] truncate">{name(selected)}</h3><p className="text-xs text-slate-400 truncate">{selected.telefone||'Contato WhatsApp'}{activeLead?' • Lead cadastrado':''}</p></div>
             {!activeLead?<button type="button" disabled={busy} onClick={saveLead} className="bg-emerald-600 text-xs text-white rounded-lg px-3 py-2 flex items-center gap-1.5 disabled:opacity-40"><UserPlus className="size-4"/><span>Salvar lead</span></button>:<button type="button" aria-label="Detalhes do lead" onClick={()=>{setDetails(v=>!v);setShowMenu(false)}} className={`${baseBtn} flex items-center gap-1.5 ${details?'bg-emerald-950 text-emerald-300':''}`}><PanelRight className="size-4"/><span className="hidden sm:inline">Lead</span></button>}
             <button type="button" aria-label="Mais opções" onClick={()=>setShowMenu(v=>!v)} className={baseBtn}><MoreHorizontal className="size-5"/></button>
             {showMenu&&<div className="absolute z-20 top-16 right-2 bg-[#242b36] border border-[#343e4b] shadow-lg rounded-lg p-2 min-w-44"><button onClick={()=>{void readChat(selected);setShowMenu(false)}} className="block text-left text-sm text-slate-200 p-2 w-full hover:bg-[#2d3643] rounded">Atualizar conversa</button>{selected.telefone&&/^\d{10,15}$/.test(selected.telefone)&&<a href={`https://wa.me/${selected.telefone}`} rel="noreferrer" target="_blank" className="block text-sm text-slate-200 p-2 hover:bg-[#2d3643] rounded">Abrir no WhatsApp</a>}</div>}
           </header>
           {activeLead&&<div className="flex shrink-0 items-center gap-2 px-3 lg:px-4 py-1.5 bg-[#191e27] border-b border-white/[.06]"><button type="button" aria-label="Classificar lead e etiquetas" onClick={()=>{setDetails(true);setShowMenu(false)}} className="flex min-h-10 items-center gap-2 text-sm lg:text-xs text-emerald-300 font-medium"><span className="size-2 rounded-full" style={{background:CRM_ESTAGIOS[activeLead.estagio]?.cor||'#94a3b8'}}/>{stageName(activeLead.estagio)} <ChevronDown className="size-3.5"/><Tag className="size-4 ml-1"/><span className="text-slate-400 text-[11px] whitespace-nowrap">Etiquetas{activeLead.etiquetas.length?' · '+activeLead.etiquetas.length:''}</span></button><div className="hidden lg:flex items-center gap-1.5 max-w-[40%] overflow-hidden">{activeLead.etiquetas.slice(0,2).map(t=><Chip key={t.id} {...t}/>)}</div><button type="button" aria-label="Organizar atendimento" className="lg:hidden ml-auto flex items-center gap-1 text-xs text-slate-300 min-h-10" onClick={()=>{setDetails(true);}}>{selected.atendimento?.retorno?<><CalendarClock className="size-4 text-amber-300"/>{formatRetorno(selected.atendimento.retorno.em)}</>:<><UserRound className="size-4"/> Atendimento</>}</button>{activeLead.atendimento_pendente_em&&<span className="hidden lg:inline text-[11px] ml-auto text-amber-300">Aguardando atendimento</span>}</div>}
           {activeLead&&<div className="hidden lg:flex items-center gap-2 justify-between px-4 py-2 bg-[#161b23] border-b border-white/[.06]"><AtendimentoControls key={selected.jid} meta={selected.atendimento??EMPTY_ATENDIMENTO} team={team} mine={mine} busy={busy} onAssign={v=>updateAtendimento('assign',v)} onReturn={(em,nota)=>updateAtendimento('return',em,nota)}/>{selected.atendimento?.retorno?.nota&&<span title={selected.atendimento.retorno.nota} className="hidden xl:block text-[11px] text-slate-500 truncate max-w-[180px]">{selected.atendimento.retorno.nota}</span>}</div>}
-          <div ref={scrollBox} className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 sm:p-6 bg-[#11151c]" style={{backgroundImage:'radial-gradient(#26303e 0.55px, transparent 0.55px)',backgroundSize:'22px 22px'}}>
-            <div className="flex min-h-full flex-col"><div className="mt-auto space-y-3">
+          <div ref={scrollBox} className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3 sm:p-6 bg-[#10161b]" style={{backgroundImage:'radial-gradient(circle at 15% 15%,rgba(22,64,50,.16),transparent 42%),radial-gradient(#26343c 0.55px,transparent 0.55px)',backgroundSize:'auto,22px 22px'}}>
+            <div className="flex min-h-full flex-col max-w-[1120px] mx-auto"><div className="mt-auto space-y-2.5">
             {messageWarning&&<p role="alert" className="text-xs text-center p-2 bg-[#373023] border border-amber-700/40 rounded text-amber-200">{messageWarning}</p>}
             {more&&<div className="text-center"><button onClick={()=>readChat(selected,historyPage+1)} disabled={messageLoading} className="text-xs rounded-full bg-[#28352c] px-4 py-2 text-slate-300">Carregar mensagens anteriores</button></div>}
-            {messageLoading&&!messages.length?<p className="text-center text-sm text-slate-400">Sincronizando mensagens…</p>:!messages.length?<p className="text-center text-sm text-slate-400 mt-12">Nenhuma mensagem disponível nesta conversa.</p>:messages.map((m,i)=><div key={m.id}>
-              {(i===0||m.at?.slice(0,10)!==messages[i-1].at?.slice(0,10))&&m.at&&<div className="text-center mb-3"><span className="text-[11px] text-slate-400 bg-[#242b36] rounded-md px-3 py-1">{new Date(m.at).toLocaleDateString('pt-BR')}</span></div>}
-              <div className={`flex ${m.fromMe?'justify-end':'justify-start'}`}><div className={`relative py-2 px-3 text-[15px] lg:text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] max-w-[88%] sm:max-w-[75%] rounded-xl shadow-sm ${m.fromMe?'bg-[#164734] text-white rounded-tr-sm':'bg-[#232a35] text-slate-100 rounded-tl-sm'}`}>{m.media&&renderMedia(m)}{m.text}<div className="mt-1 text-[10px] flex justify-end items-center gap-1 text-slate-400">{m.autor&&<span>{m.autor} • </span>}{time(m.at)}{m.fromMe&&<span title={m.status||'Mensagem enviada'}>{m.uncertain||m.pending?' • Sem confirmação':m.status==='READ'||m.status==='DELIVERY_ACK'?<CheckCheck className="size-3.5 text-emerald-300"/>:<Check className="size-3.5"/>}</span>}</div></div></div>
+            {messageLoading&&!visibleMessages.length?<p className="text-center text-sm text-slate-400">Sincronizando mensagens…</p>:!visibleMessages.length?<p className="text-center text-sm text-slate-400 mt-12">Nenhuma mensagem disponível nesta conversa.</p>:visibleMessages.map((m,i)=><div key={m.id}>
+              {(i===0||m.at?.slice(0,10)!==visibleMessages[i-1].at?.slice(0,10))&&m.at&&<div className="text-center mb-3"><span className="text-[11px] text-slate-400 bg-[#242b36] rounded-md px-3 py-1">{dayLabel(m.at)}</span></div>}
+              <div className={`flex ${m.fromMe?'justify-end':'justify-start'}`}><div className={`relative py-2.5 px-3 text-[15px] leading-[1.45] whitespace-pre-wrap break-words [overflow-wrap:anywhere] max-w-[88%] sm:max-w-[76%] lg:max-w-[72%] rounded-xl shadow-sm border border-white/[.035] ${m.fromMe?'bg-[#194a3a] text-white rounded-tr-sm':'bg-[#222b35] text-slate-100 rounded-tl-sm'}`}>{m.media&&renderMedia(m)}{m.text}<div className="mt-1 text-[10px] flex justify-end items-center gap-1 text-slate-400">{m.autor&&<span>{m.autor} • </span>}{time(m.at)}{m.fromMe&&<span title={m.status||'Mensagem enviada'}>{m.id.startsWith('sending:')?<span role="status" className="inline-flex items-center gap-1 text-emerald-200"><Clock3 className="size-3"/>Enviando…</span>:m.uncertain||m.pending?' • Sem confirmação':m.status==='READ'||m.status==='PLAYED'?<CheckCheck className="size-3.5 text-emerald-300"/>:m.status==='DELIVERY_ACK'?<CheckCheck className="size-3.5"/>:m.status?.toUpperCase()==='PENDING'?<Clock3 className="size-3.5"/>:<Check className="size-3.5"/>}</span>}</div></div></div>
             </div>)}
             </div></div>
           </div>
           <footer className="shrink-0 bg-[#191e27] px-2 sm:px-3 pt-2 sm:pt-3 pb-[max(.5rem,env(safe-area-inset-bottom))] lg:pb-3 border-t border-[#2b323e] space-y-2">
             {alert&&!showNew&&<p role="status" className="text-xs text-amber-200">{alert}</p>}
             {uncertain&&<div className="text-xs text-amber-200 flex gap-2 items-center">Confira se a mensagem chegou antes de qualquer novo envio.<button className="underline" onClick={()=>{messages.filter(m=>m.uncertain||m.pending).forEach(m=>acknowledgedUncertain.current.add(m.id));setUncertain(false);void readChat(selected)}}>Conferi, atualizar</button></div>}
-            {allowedSend?<form onSubmit={send} className="flex items-end gap-2"><QuickReplies key={selected.jid} disabled={sending||uncertain||!connected} onInsert={text=>{setDraft(old=>[old.trimEnd(),text].filter(Boolean).join('\n\n').slice(0,4000))}}/><textarea ref={composerRef} aria-label="Mensagem" rows={1} maxLength={4000} value={draft} disabled={sending||uncertain||!connected} placeholder={connected?'Digite uma mensagem…':'WhatsApp desconectado'} onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&window.innerWidth>=1024){e.preventDefault();e.currentTarget.form?.requestSubmit()}}} className="min-w-0 flex-1 resize-none rounded-xl bg-[#222833] px-3 py-3 text-base lg:text-sm text-white min-h-11 max-h-[120px] focus:outline-none focus:ring-1 focus:ring-emerald-600 disabled:opacity-50"/>
-              <button aria-label="Enviar mensagem" type="submit" disabled={!draft.trim()||sending||!connected||uncertain} className="rounded-full bg-emerald-600 hover:bg-emerald-500 text-white p-3 disabled:opacity-40"><Send className="size-5"/></button></form>:<div className="text-center text-sm text-slate-400 py-2">{!activeLead?'Salve esta conversa como lead para responder pelo CRM.':'Contato bloqueado, inativo ou descadastrado. Envio indisponível.'}</div>}
+            {allowedSend&&attachment&&<CrmAttachmentPreview file={attachment} disabled={sending||uncertain} onRemove={()=>setAttachment(null)}/>}
+            {allowedSend?<form onSubmit={send} className="flex items-end gap-1 sm:gap-2"><CrmAttachmentButtons key={'attachment:'+selected.jid} disabled={sending||uncertain||!connected||!!attachment} onFile={file=>{setAttachment(file);setAlert('')}} onError={setAlert} onRecording={setRecording}/><QuickReplies key={'quick:'+selected.jid} disabled={sending||uncertain||!connected} onInsert={text=>{setDraft(old=>[old.trimEnd(),text].filter(Boolean).join('\n\n').slice(0,4000))}}/><textarea ref={composerRef} aria-label="Mensagem" rows={1} maxLength={4000} value={visiblePending&&visiblePending.kind!=='Áudio'?'':draft} disabled={sending||uncertain||!connected} placeholder={visiblePending?'Enviando…':connected?'Digite uma mensagem…':'WhatsApp desconectado'} onChange={e=>setDraft(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&window.innerWidth>=1024){e.preventDefault();e.currentTarget.form?.requestSubmit()}}} className="min-w-0 flex-1 resize-none rounded-xl bg-[#222833] px-3 py-3 text-base lg:text-sm text-white min-h-11 max-h-[120px] focus:outline-none focus:ring-1 focus:ring-emerald-600 disabled:opacity-50"/>
+              <button aria-label={attachment?'Enviar anexo':'Enviar mensagem'} type="submit" disabled={(!draft.trim()&&!attachment)||recording||sending||!connected||uncertain} className="rounded-full bg-emerald-600 hover:bg-emerald-500 text-white p-3 disabled:opacity-40"><Send className="size-5"/></button></form>:<div className="text-center text-sm text-slate-400 py-2">{!activeLead?'Salve esta conversa como lead para responder pelo CRM.':'Contato bloqueado, inativo ou descadastrado. Envio indisponível.'}</div>}
             <p className={`text-[10px] text-slate-500 ${connected?'hidden lg:block':''}`}>{connected?'Envio manual pela conta ZapFlow. Nenhum disparo automático nesta caixa.':'Reconecte a instância na Evolution para enviar mensagens.'}</p>
           </footer>
         </>}

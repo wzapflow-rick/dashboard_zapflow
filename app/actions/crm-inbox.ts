@@ -5,7 +5,7 @@ import { getMensagens } from '@/app/actions/remarketing';
 import { getRegrasEtiqueta } from '@/app/actions/crm';
 import { concluirAtendimentoContato } from '@/lib/crm-interacoes';
 import { pg } from '@/lib/postgres';
-import { CRM_INSTANCE, detectarOptOut, chaveTelefone, travarRemetente, buscarContatosDoRemetente } from '@/lib/crm-consentimento';
+import { CRM_INSTANCE, detectarOptOut, removerRodapeOptOut, chaveTelefone, travarRemetente, buscarContatosDoRemetente } from '@/lib/crm-consentimento';
 import { transacaoCRM } from '@/lib/crm-etiquetas';
 import { directJid, telefoneJid, inboxConnection, inboxChats, inboxMessages, inboxEvo, verificarNumero, evoDate, type InboxChat } from '@/lib/crm-inbox-evolution';
 import { NOTE_CATEGORIES, type InboxLead, type InboxRow, type InboxNote, type NoteCategory, type ConversationMessage } from '@/lib/crm-inbox-types';
@@ -14,6 +14,8 @@ import { ASSIGN_EVENT, RETURN_EVENT, EMPTY_ATENDIMENTO, matchesAtendimento, type
 import {FUNIL_ESTAGIOS,type FunilEstagio} from '@/lib/funil-config';
 import {moverEstagioInbox} from '@/lib/crm-estagio-db';
 import { avaliarRespostaEvolution } from '@/lib/whatsapp-jid';
+import { validarMidiaCrm,payloadMidiaCrm } from '@/lib/crm-media-server';
+import type { CrmAttachmentInput } from '@/lib/crm-media-types';
 
 const SELECT_LEADS = `SELECT c.id,c.remote_jid,c.nome,c.telefone,c.estagio,c.ativo,c.bloqueado,c.consentimento_status,
  c.opt_out_em::text,c.automacao_pausada_em::text,c.atendimento_pendente_em::text,c.ultima_interacao::text,
@@ -22,7 +24,7 @@ const SELECT_LEADS = `SELECT c.id,c.remote_jid,c.nome,c.telefone,c.estagio,c.ati
  FROM remarketing_contatos c`;
 const err=(e:unknown)=>e instanceof Error && !('code' in e)?e.message:'Não foi possível concluir a operação.';
 function phoneKey(v:string|null|undefined){return chaveTelefone(v) || (v?.replace(/\D/g,'')||null)}
-function sameLead(lead:InboxLead, jid:string, alias?:string|null) {
+function sameLead(lead:Pick<InboxLead,'remote_jid'|'telefone'>, jid:string, alias?:string|null) {
   if(lead.remote_jid===jid||lead.remote_jid===alias)return true;
   const phone=telefoneJid(jid)||telefoneJid(alias);
   return !!phone&&!!lead.telefone&&phoneKey(lead.telefone)===phoneKey(phone);
@@ -104,27 +106,28 @@ export async function salvarConversaComoLead(jid:string) {
 export async function getConversaInbox(jid:string,leadId?:number,page=1):Promise<{success:true;messages:ConversationMessage[];hasMore:boolean;warning:string|null}|{success:false;error:string}> {
   await requireCrmAccess();
   if(!directJid(jid)||!Number.isSafeInteger(page)||page<1||page>1000) return {success:false as const,error:'Conversa inválida.'};
-  const remote=await inboxMessages(jid,page).then(x=>({ok:true as const,...x})).catch(()=>({ok:false as const,messages:[],hasMore:false}));
-  let local:ConversationMessage[]=[];
-  if(leadId&&page===1){
+  // Provider and DB reads are independent. Do not wait for Evolution before starting the
+  // local history query; avoid loading the lead's labels on every chat refresh.
+  const remotePromise=inboxMessages(jid,page).then(x=>({ok:true as const,...x})).catch(()=>({ok:false as const,messages:[],hasMore:false}));
+  const localPromise=(async()=>{
+    if(!leadId||page!==1)return [];
     try{
-      const [lead]=await pg.raw<InboxLead>(SELECT_LEADS+' WHERE c.id=$1',[leadId]);
-      if(lead&&sameLead(lead,jid)){
-        const records=await pg.raw<{id:string;message_id:string|null;direcao:string;tipo:string;conteudo:string|null;dados:Record<string,any>;created_at:string;autor:string|null}>(`
+      const [lead]=await pg.raw<Pick<InboxLead,'remote_jid'|'telefone'>>('SELECT remote_jid,telefone FROM remarketing_contatos WHERE id=$1',[leadId]);
+      if(!lead||!sameLead(lead,jid))return [];
+      return await pg.raw<{id:string;message_id:string|null;direcao:string;tipo:string;conteudo:string|null;dados:Record<string,any>;created_at:string;autor:string|null}>(`
           SELECT id::text,message_id,direcao,tipo,conteudo,dados,created_at::text,autor FROM remarketing_interacoes
           WHERE contato_id=$1 AND ((instancia=$2 AND tipo IN ('mensagem_recebida','mensagem_enviada')) OR instancia='crm_manual')
           ORDER BY created_at DESC,id DESC LIMIT 200`,[leadId,CRM_INSTANCE]);
-        const seen=new Set(remote.messages.map(m=>m.id));
-        local=records.flatMap(r=>{
-          const providerId=r.dados?.provider_id || r.message_id;
-          if(providerId&&seen.has(providerId))return [];
-          if(r.tipo==='envio_manual_falhou')return [];
-          if(providerId)seen.add(providerId);
-          return [{id:providerId||'local:'+r.id,jid,alias:null,fromMe:r.direcao==='saida'||r.tipo.startsWith('envio_manual'),text:r.conteudo||'Mensagem registrada',kind:'texto',at:evoDate(r.created_at),status:r.dados?.estado||null,media:false,local:true,autor:r.autor,pending:r.tipo==='envio_manual_pendente',uncertain:r.tipo==='envio_manual_incerto'}];
-        });
-      }
-    }catch{/* provider data remains usable even if the local history read fails */}
-  }
+    }catch{return []}
+  })();
+  const [remote,records]=await Promise.all([remotePromise,localPromise]);
+  const seen=new Set(remote.messages.map(m=>m.id));
+  const local:ConversationMessage[]=records.flatMap(r=>{
+    const providerId=r.dados?.provider_id || r.message_id;
+    if(providerId&&seen.has(providerId)||r.tipo==='envio_manual_falhou')return [];
+    if(providerId)seen.add(providerId);
+    return [{id:providerId||'local:'+r.id,jid,alias:null,fromMe:r.direcao==='saida'||r.tipo.startsWith('envio_manual'),text:r.conteudo||'Mensagem registrada',kind:r.dados?.tipo_midia||'texto',at:evoDate(r.created_at),status:r.dados?.estado||null,media:!!r.dados?.provider_id&&['Imagem','Vídeo','Áudio'].includes(r.dados?.tipo_midia),local:true,autor:r.autor,pending:r.tipo==='envio_manual_pendente',uncertain:r.tipo==='envio_manual_incerto'}];
+  });
   return {success:true as const,messages:[...remote.messages,...local].sort((a,b)=>String(a.at||'').localeCompare(String(b.at||''))),hasMore:remote.hasMore,warning:remote.ok?null:'Não foi possível ler o WhatsApp agora. Exibindo apenas o histórico registrado no CRM.'};
 }
 export async function getMidiaInbox(jid:string,id:string) {
@@ -137,7 +140,7 @@ export async function getMidiaInbox(jid:string,id:string) {
     const data=await inboxEvo('/chat/getBase64FromMediaMessage',{message:{key:{id:msg.id,remoteJid:msg.jid,fromMe:msg.fromMe}},convertToMp4:false});
     const mime=String(data.mimetype||data.mimeType||'').split(';')[0].toLowerCase();
     const base64=typeof data.base64==='string'?data.base64:'';
-    if(!/^(image\/(jpeg|png|webp|gif)|audio\/(mpeg|ogg|mp4|aac|wav)|video\/mp4|application\/pdf)$/.test(mime)||!base64||base64.length>3_900_000||!/^[A-Za-z0-9+/=]+$/.test(base64))throw new Error('Arquivo indisponível ou muito grande. Abra-o no WhatsApp.');
+    if(!/^(image\/(jpeg|png|webp|gif)|audio\/(mpeg|ogg|mp4|aac|wav|webm)|video\/mp4|application\/pdf)$/.test(mime)||!base64||base64.length>4_200_000||!/^[A-Za-z0-9+/=]+$/.test(base64))throw new Error('Arquivo indisponível ou muito grande. Abra-o no WhatsApp.');
     return {success:true as const,mime,base64};
   }catch(e){return {success:false as const,error:err(e)}}
 }
@@ -177,39 +180,47 @@ export async function atualizarLeadInbox(id:number,nome:string) {
 
 // Manual single-message composer. Never sends on load, never accepts an instance from client.
 // Each request is durable and at-most-once, with a distinct record for uncertain delivery.
-export async function enviarMensagemInbox(input:{leadId:number;jid:string;texto:string;requestId:string}) {
+export async function enviarMensagemInbox(input:{leadId:number;jid:string;texto:string;requestId:string;midia?:CrmAttachmentInput}) {
   const session=await requireCrmAccess();
   const {leadId,jid,requestId}=input;
-  const texto=input.texto?.trim();
-  if(!directJid(jid)||!Number.isSafeInteger(leadId)||!texto||texto.length>4000||!/^([a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})$/i.test(requestId))return {success:false as const,error:'Mensagem ou destinatário inválido.'};
+  const texto=typeof input.texto==='string'?removerRodapeOptOut(input.texto).trim():'';
+  if(!directJid(jid)||!Number.isSafeInteger(leadId)||(!texto&&!input.midia)||texto.length>4000||!/^([a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})$/i.test(requestId))return {success:false as const,error:'Mensagem ou destinatário inválido.'};
   let claimId:string|null=null;
   let postStarted=false;
+  const started=Date.now();let beforePost=0,afterPost=0;
   try {
-    if(await inboxConnection()!=='open')throw new Error('WhatsApp da ZapFlow desconectado.');
-    const [pre]=await pg.raw<InboxLead>(SELECT_LEADS+' WHERE c.id=$1',[leadId]);
+    const midia=input.midia===undefined?null:validarMidiaCrm(input.midia);
+    if(midia?.kind==='Áudio'&&texto)throw new Error('Envie a mensagem de texto separadamente do áudio.');
+    const [connection,[pre]]=await Promise.all([
+      inboxConnection(),pg.raw<InboxLead>('SELECT id,remote_jid,telefone,consentimento_status FROM remarketing_contatos WHERE id=$1',[leadId])
+    ]);
+    if(connection!=='open')throw new Error('WhatsApp da ZapFlow desconectado.');
     if(!pre)throw new Error('Salve o lead antes de enviar.');
-    const chatJid=pre.remote_jid===jid?jid:null;
-    let target=chatJid||jid;
+    let target=jid;
+    // Reuse the same provider snapshot if an alternate JID needs validation.
+    let chatsPromise:ReturnType<typeof inboxChats>|undefined;
+    const chats=()=>chatsPromise??(chatsPromise=inboxChats());
     if(!sameLead(pre,jid)){
-      // Accept LID/phone alternate only if Evolution links that precise chat to the saved lead.
-      const chats=await inboxChats(),chat=chats.find(c=>c.jid===jid||c.alias===jid);
+      const chat=(await chats()).find(c=>c.jid===jid||c.alias===jid);
       if(!chat||!sameLead(pre,chat.jid,chat.alias))throw new Error('O destinatário não corresponde ao contato cadastrado.');
     }
-    // New/legacy phone JIDs must resolve against WhatsApp; never strip a LID to a phone.
-    if(target.endsWith('@s.whatsapp.net')){
-      const verified=await verificarNumero(telefoneJid(target)!);
-      if(phoneKey(verified.telefone)!==phoneKey(telefoneJid(target)))throw new Error('O WhatsApp retornou outro número; confira o contato.');
-      target=verified.jid;
-    } else {
-      const chats=await inboxChats();
-      if(!chats.some(c=>c.jid===target||c.alias===target))throw new Error('Não foi possível confirmar essa conversa.');
-    }
-    // A conversation may already have replies in Evolution even when its lead was
-    // imported afterwards or a webhook has not updated the local consent status.
-    // Use only provider-confirmed incoming messages, never client-supplied history.
-    const historico=pre.consentimento_status!=='concedido'
-      ? await inboxMessages(jid,1,50).then(r=>r.messages).catch(()=>null)
-      : null;
+    // Independent network reads are concurrent. Keep all destination, opt-out,
+    // and first-contact checks before the durable claim and the single send.
+    const [verifiedTarget,historico]=await Promise.all([
+      (async()=>{
+        if(jid.endsWith('@s.whatsapp.net')){
+          const verified=await verificarNumero(telefoneJid(jid)!);
+          if(phoneKey(verified.telefone)!==phoneKey(telefoneJid(jid)))throw new Error('O WhatsApp retornou outro número; confira o contato.');
+          return verified.jid;
+        }
+        if(!(await chats()).some(c=>c.jid===jid||c.alias===jid))throw new Error('Não foi possível confirmar essa conversa.');
+        return jid;
+      })(),
+      pre.consentimento_status!=='concedido'
+        ? inboxMessages(jid,1,50).then(r=>r.messages).catch(()=>null)
+        : Promise.resolve(null)
+    ]);
+    target=verifiedTarget;
     const entradas=historico?.filter(m=>!m.fromMe&&m.kind!=='outro'&&m.at!==null)??[];
     const respostaRecebida=entradas.some(m=>!!m.text.trim()&&!detectarOptOut(m.text));
     if(entradas.some(m=>detectarOptOut(m.text)))throw new Error('O número solicitou descadastro.');
@@ -228,11 +239,10 @@ export async function enviarMensagemInbox(input:{leadId:number;jid:string;texto:
       if(pendente&&c.contato_inicial_em&&!respostaRecebida)
         throw new Error('Aguarde uma resposta do contato antes de enviar outra abordagem.');
       const first=pendente&&!c.contato_inicial_em;
-      // Manual, one-to-one chat sends exactly what the operator wrote. Automated
-      // campaigns still apply their own opt-out footer and eligibility rules.
-      const conteudo=texto;
+      // No implicit footer on any CRM send. Never store the attachment bytes.
+      const conteudo=texto||midia?.kind||'';
       const result=await client.query<{id:string}>(`INSERT INTO remarketing_interacoes(contato_id,tipo,direcao,instancia,message_id,conteudo,dados,autor)
-        VALUES($1,'envio_manual_pendente','saida','crm_manual',$2,$3,$4::jsonb,$5) ON CONFLICT DO NOTHING RETURNING id::text`,[leadId,requestId,conteudo,JSON.stringify({estado:'pendente',jid:target}),session.username]);
+        VALUES($1,'envio_manual_pendente','saida','crm_manual',$2,$3,$4::jsonb,$5) ON CONFLICT DO NOTHING RETURNING id::text`,[leadId,requestId,conteudo,JSON.stringify({estado:'pendente',jid:target,tipo_midia:midia?.kind}),session.username]);
       if(!result.rows[0])throw new Error('Tentativa já registrada.');
       if(first){
         const updated=await client.query('UPDATE remarketing_contatos SET contato_inicial_em=NOW(),updated_at=NOW() WHERE id=$1 AND contato_inicial_em IS NULL RETURNING id',[leadId]);
@@ -247,16 +257,19 @@ export async function enviarMensagemInbox(input:{leadId:number;jid:string;texto:
     // Recheck suppression before making the external call, without resetting first-contact state.
     const [current]=await pg.raw<InboxLead>('SELECT ativo,bloqueado,opt_out_em,consentimento_status FROM remarketing_contatos WHERE id=$1',[leadId]);
     if(!current||!current.ativo||current.bloqueado||current.opt_out_em||current.consentimento_status==='revogado')throw new Error('Contato não elegível para envio.');
-    postStarted=true;
-    const data=await inboxEvo('/message/sendText',{number:target,text:claimed.conteudo});
+    postStarted=true;beforePost=Date.now();
+    const payload=midia?payloadMidiaCrm(midia,target,texto):{endpoint:'/message/sendText',body:{number:target,text:claimed.conteudo}};
+    const data=await inboxEvo(payload.endpoint,payload.body);
+    afterPost=Date.now();
     const check=avaliarRespostaEvolution(true,201,data);
     if(!check.success||typeof data.key?.id!=='string'||data.key?.fromMe!==true||!(data.key.remoteJid===target||data.key.remoteJidAlt===target))throw new Error('O WhatsApp não confirmou o envio.');
     const status=String(data.status||'aceito');
     await transacaoCRM(async client=>{
-      await client.query(`UPDATE remarketing_interacoes SET tipo='envio_manual_confirmado',dados=$2::jsonb WHERE id=$1 AND tipo='envio_manual_pendente'`,[claimId,JSON.stringify({estado:status,provider_id:data.key.id,jid:target})]);
+      await client.query(`UPDATE remarketing_interacoes SET tipo='envio_manual_confirmado',dados=$2::jsonb WHERE id=$1 AND tipo='envio_manual_pendente'`,[claimId,JSON.stringify({estado:status,provider_id:data.key.id,jid:target,tipo_midia:midia?.kind})]);
       await client.query('UPDATE remarketing_contatos SET total_msgs_enviadas=COALESCE(total_msgs_enviadas,0)+1,ultima_interacao=NOW(),primeira_interacao=COALESCE(primeira_interacao,NOW()),updated_at=NOW() WHERE id=$1',[leadId]);
     });
-    return {success:true as const,id:data.key.id,status,texto:claimed.conteudo};
+    console.info('[CRM timing]',{preflightMs:beforePost-started,evolutionMs:afterPost-beforePost,confirmMs:Date.now()-afterPost,totalMs:Date.now()-started});
+    return {success:true as const,id:data.key.id,status,texto:claimed.conteudo,kind:midia?.kind||'texto',media:!!midia};
   }catch(e){
     if(claimId){
       // A timeout or ambiguous API reply never retries, even across two operators.

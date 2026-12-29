@@ -3,7 +3,7 @@
  * @description Regras centrais de consentimento e descadastro (opt-out) do CRM ZapFlash.
  *
  * Fonte unica para: deteccao das palavras de descadastro, elegibilidade de envio,
- * rodape de descadastro e registro transacional/idempotente do opt-out.
+ * remocao do rodape legado e registro transacional/idempotente do opt-out.
  */
 
 import { pg } from '@/lib/postgres';
@@ -28,9 +28,6 @@ export const MENSAGEM_CONFIRMACAO_OPT_OUT =
 
 export const RODAPE_OPT_OUT = 'Responda SAIR para não receber mais mensagens.';
 
-/** Estagios com relacao contratual ativa: nao recebem o rodape comercial. */
-const ESTAGIOS_SEM_RODAPE = new Set(['trial', 'cliente']);
-
 export type ConsentimentoStatus = 'concedido' | 'pendente' | 'revogado';
 
 export type MotivoBloqueioEnvio =
@@ -54,8 +51,8 @@ export const DESCRICAO_MOTIVO_BLOQUEIO: Record<MotivoBloqueioEnvio, string> = {
 
 /**
  * Leads B2B (telefone comercial publico) sem consentimento podem receber UM
- * primeiro contato com base em interesse legitimo (LGPD art. 7, IX), sempre
- * com opcao de descadastro. Depois disso so voltam a receber se responderem.
+ * primeiro contato. Depois disso so voltam a receber se responderem.
+ * O descadastro e as regras de supressao continuam ativos.
  */
 export const ESTAGIOS_PRIMEIRO_CONTATO = ['lead_quente', 'lead_morno', 'lead_frio'] as const;
 const ESTAGIOS_PRIMEIRO_CONTATO_SET = new Set<string>(ESTAGIOS_PRIMEIRO_CONTATO);
@@ -154,11 +151,14 @@ export async function liberarPrimeiroContato(contatoId: number): Promise<void> {
   );
 }
 
-/** Acrescenta o rodape de descadastro em mensagens comerciais para leads. */
-export function aplicarRodapeOptOut(texto: string, estagio?: string | null): string {
-  if (estagio && ESTAGIOS_SEM_RODAPE.has(estagio)) return texto;
-  if (/\bSAIR\b/i.test(texto)) return texto;
-  return `${texto.trimEnd()}\n\n${RODAPE_OPT_OUT}`;
+/** Remove somente o antigo rodapé automático, inclusive em itens já enfileirados.
+ * O reconhecimento de pedidos de descadastro e a elegibilidade permanecem intactos.
+ */
+export function removerRodapeOptOut(texto: string, _estagio?: string | null): string {
+  const rodape = /(?:^|\r?\n)[ \t]*Responda SAIR para não receber mais mensagens\.?[ \t]*(?:\r?\n[ \t]*)*$/i;
+  let resultado = texto;
+  while (rodape.test(resultado)) resultado = resultado.replace(rodape, '').trimEnd();
+  return resultado;
 }
 
 /**
