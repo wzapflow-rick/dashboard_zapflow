@@ -1,0 +1,35 @@
+'use client';
+import {useState} from 'react';
+import { CalendarClock, Check, ChevronDown, Clock3, UserRound, X, Zap } from 'lucide-react';
+import { QUICK_REPLIES, type AtendimentoMeta, type AtendimentoResponsavel, type AtendimentoRetorno } from '@/lib/crm-atendimento';
+
+const input='w-full rounded-lg border border-white/10 bg-[#181d25] px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-emerald-400/70 [color-scheme:dark]';
+const popover='absolute z-30 max-w-[calc(100vw-3rem)] rounded-xl bg-[#1b2029] border border-white/10 shadow-2xl p-3';
+export const formatRetorno=(em:string)=>new Date(em).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+function localDateInput(date:Date){const local=new Date(date.getTime()-date.getTimezoneOffset()*60000);return local.toISOString().slice(0,16)}
+function tomorrow(){const d=new Date();d.setDate(d.getDate()+1);d.setHours(9,0,0,0);return localDateInput(d)}
+
+export function AtendimentoControls({meta,team,mine,busy,onAssign,onReturn}:{meta:AtendimentoMeta;team:AtendimentoResponsavel[];mine:string;busy:boolean;onAssign:(key:string|null)=>Promise<boolean>;onReturn:(em:string|null,nota?:string)=>Promise<boolean>}){
+ const [open,setOpen]=useState<'assign'|'return'|null>(null);
+ const [when,setWhen]=useState(tomorrow);
+ const [note,setNote]=useState('');
+ const due=!!meta.retorno&&Date.parse(meta.retorno.em)<=Date.now();
+ const openReturn=()=>{setWhen(meta.retorno?localDateInput(new Date(meta.retorno.em)):tomorrow());setNote(meta.retorno?.nota??'');setOpen(open==='return'?null:'return')};
+ const assign=async(key:string|null)=>{if(await onAssign(key))setOpen(null)};
+ const save=async(e:React.FormEvent)=>{e.preventDefault();const date=new Date(when);if(!Number.isFinite(date.getTime()))return;if(await onReturn(date.toISOString(),note))setOpen(null)};
+ return <div className="flex items-center gap-1.5 flex-wrap min-w-0 relative">
+  <div className="relative"><button type="button" aria-label="Responsável pelo atendimento" aria-expanded={open==='assign'} onClick={()=>setOpen(open==='assign'?null:'assign')} className="flex items-center gap-1.5 text-xs text-slate-300 hover:text-white rounded-lg border border-white/10 bg-white/[.025] px-2.5 py-1.5"><UserRound className="size-3.5"/><span className="max-w-28 truncate">{meta.responsavel?.nome||'Atribuir'}</span><ChevronDown className="size-3 opacity-60"/></button>
+   {open==='assign'&&<div className={`${popover} top-full left-0 mt-2 w-60`}><div className="flex justify-between items-center mb-2"><p className="text-xs font-semibold text-slate-300">Responsável</p><button aria-label="Fechar responsáveis" onClick={()=>setOpen(null)}><X className="size-4 text-slate-400"/></button></div><p className="text-[11px] text-slate-500 mb-2">Organização interna da equipe.</p>{team.map(t=><button type="button" key={t.key} disabled={busy} onClick={()=>void assign(t.key)} className="flex w-full text-left items-center gap-2 px-2 py-2 rounded-lg hover:bg-white/5 text-sm text-slate-200 disabled:opacity-50"><UserRound className="size-4 text-slate-400"/><span className="truncate flex-1">{t.nome}{t.key===mine?' (eu)':''}</span>{meta.responsavel?.key===t.key&&<Check className="size-4 text-emerald-400"/>}</button>)}<button type="button" disabled={busy} onClick={()=>void assign(null)} className="w-full text-left px-2 py-2 text-xs text-slate-400 hover:bg-white/5 rounded-lg">Sem responsável</button></div>}
+  </div>
+  <div className="static sm:relative"><button type="button" aria-label="Lembrete de retorno" aria-expanded={open==='return'} onClick={openReturn} className={`flex items-center gap-1.5 text-xs rounded-lg border px-2.5 py-1.5 ${due?'text-amber-200 border-amber-400/40 bg-amber-400/10':meta.retorno?'text-emerald-200 border-emerald-400/20 bg-emerald-400/5':'text-slate-300 border-white/10 bg-white/[.025]'}`}><CalendarClock className="size-3.5"/>{meta.retorno?`${due?'Pendente · ':''}${formatRetorno(meta.retorno.em)}`:'Agendar retorno'}</button>
+   {open==='return'&&<div className={`${popover} top-full left-0 sm:left-auto sm:right-0 mt-2 w-[290px]`}><div className="flex justify-between items-center mb-2"><p className="text-sm font-semibold text-white">Lembrar de retornar</p><button aria-label="Fechar lembrete" onClick={()=>setOpen(null)}><X className="size-4 text-slate-400"/></button></div><p className="text-xs text-slate-400 mb-3">Aparece na fila de retornos do CRM. Não envia mensagem ao cliente.</p><form className="space-y-3" onSubmit={save}><label className="block text-xs text-slate-400">Data e hora<input aria-label="Data e hora do retorno" type="datetime-local" required value={when} onChange={e=>setWhen(e.target.value)} className={input+' mt-1'}/></label><label className="block text-xs text-slate-400">Motivo (opcional)<textarea aria-label="Motivo do retorno" maxLength={500} rows={2} placeholder="Ex.: Mostrar a demonstração" value={note} onChange={e=>setNote(e.target.value)} className={input+' mt-1 resize-none'}/></label><button type="submit" disabled={busy} className="w-full rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#071910] font-semibold py-2 text-sm disabled:opacity-50">Salvar lembrete</button>{meta.retorno&&<button type="button" disabled={busy} onClick={async()=>{if(await onReturn(null))setOpen(null)}} className="w-full rounded-lg border border-white/10 py-2 text-xs text-slate-300 flex items-center justify-center gap-1"><Check className="size-4"/> Concluir retorno</button>}</form></div>}
+  </div>
+ </div>;
+}
+
+export function QuickReplies({disabled,onInsert}:{disabled:boolean;onInsert:(text:string)=>void}){
+ const [open,setOpen]=useState(false);
+ return <div className="relative shrink-0"><button type="button" aria-label="Respostas rápidas" aria-expanded={open} disabled={disabled} onClick={()=>setOpen(v=>!v)} className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#202630] text-emerald-300 hover:border-emerald-400/30 p-3 disabled:opacity-40"><Zap className="size-5"/><span className="hidden sm:inline text-xs font-medium">Respostas</span></button>
+ {open&&<div className={`${popover} bottom-full left-0 mb-2 w-[330px] max-h-[min(440px,65vh)] overflow-y-auto`}><header className="flex justify-between items-center"><div><p className="font-semibold text-white text-sm flex items-center gap-1.5"><Zap className="size-4 text-emerald-400"/> Respostas rápidas</p><p className="text-[11px] text-slate-400 mt-1">Insere no campo para você revisar antes de enviar.</p></div><button aria-label="Fechar respostas rápidas" onClick={()=>setOpen(false)} className="p-1"><X className="size-4 text-slate-400"/></button></header><div className="mt-3 space-y-1">{QUICK_REPLIES.map(q=><button type="button" key={q.id} onClick={()=>{onInsert(q.texto);setOpen(false)}} className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-white/5 border border-transparent hover:border-white/10"><span className="text-sm font-semibold text-slate-100">{q.titulo}</span><p className="line-clamp-2 text-[11px] text-slate-400 leading-relaxed mt-0.5">{q.texto}</p></button>)}</div></div>}
+ </div>
+}
