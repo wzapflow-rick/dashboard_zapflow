@@ -10,6 +10,8 @@ import {
   getCombinacoes, getFila, getHistorico, processarFilaItem,
 } from '@/app/actions/remarketing';
 
+jest.mock('@/app/actions/crm', () => ({ getRegrasEtiqueta: jest.fn(async () => ({ success: true, regras: [] })), salvarEtiquetaCRM: jest.fn() }));
+jest.mock('@/components/admin/funil/aprovacao-box', () => ({ AprovacaoBox: () => null }));
 jest.mock('@/components/ui/morphing-infinity', () => ({ MorphingInfinity: () => <span>Carregando teste</span> }));
 jest.mock('@/app/actions/remarketing', () => ({
   getConfig: jest.fn(),
@@ -40,6 +42,7 @@ const mocks = {
 
 beforeEach(() => {
   jest.resetAllMocks();
+  (require('@/app/actions/crm').getRegrasEtiqueta as jest.Mock).mockResolvedValue({success:true,regras:[]});
   mocks.contatos.mockResolvedValue({ success: true, contatos: [], pagination });
   mocks.etiquetas.mockResolvedValue({ success: true, etiquetas: [] });
   mocks.categorias.mockResolvedValue({ success: true, categorias: [] });

@@ -17,20 +17,23 @@ const ESTAGIO_LABEL: Record<string, string> = {
   perdido: 'Perdido',
 };
 
-export function AprovacaoBox() {
+export function AprovacaoBox({ onChanged }: { onChanged?: () => void } = {}) {
   const [itens, setItens] = useState<FilaAprovacaoItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [acaoId, setAcaoId] = useState<number | null>(null);
 
   const load = async () => {
     setLoading(true);
-    const res = await getFilaAprovacao();
-    if (res.success && res.itens) {
+    setLoadError(false);
+    try {
+      const res = await getFilaAprovacao();
+      if (!res.success || !res.itens) throw new Error(res.error);
       setItens(res.itens);
-    } else {
-      toast.error(res.error || 'Erro ao carregar aprovacoes');
-    }
-    setLoading(false);
+    } catch {
+      setLoadError(true);
+      setItens([]);
+    } finally {setLoading(false);}
   };
 
   useEffect(() => {
@@ -41,7 +44,8 @@ export function AprovacaoBox() {
     setAcaoId(item.id);
     const res = await aprovarEnvio(item.id);
     if (res.success) {
-      toast.success('Envio aprovado, sera disparado no proximo ciclo');
+      toast.success('Envio aprovado. A fila respeitará o horário programado.');
+      onChanged?.();
       setItens((prev) => prev.filter((i) => i.id !== item.id));
     } else {
       toast.error(res.error || 'Erro ao aprovar');
@@ -54,12 +58,15 @@ export function AprovacaoBox() {
     const res = await rejeitarEnvio(item.id);
     if (res.success) {
       toast.success('Envio descartado');
+      onChanged?.();
       setItens((prev) => prev.filter((i) => i.id !== item.id));
     } else {
       toast.error(res.error || 'Erro ao descartar');
     }
     setAcaoId(null);
   };
+
+  if (loadError) return <div role="alert" className="text-red-300 text-sm">Não foi possível carregar aprovações. <button onClick={load} className="underline">Tentar novamente</button></div>;
 
   if (loading && itens.length === 0) {
     return (

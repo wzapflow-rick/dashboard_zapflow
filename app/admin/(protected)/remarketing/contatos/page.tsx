@@ -315,18 +315,19 @@ export default function ContatosPage() {
     if (!selectedContato) return;
     
     const key = `etiqueta-${selectedContato.id}-${etiquetaId}`;
-    setActionLoading(key, true);
-    
     const hasEtiqueta = selectedContato.etiquetas?.some(e => e.id === etiquetaId);
-    
-    if (hasEtiqueta) {
-      await removeEtiquetaFromContato(selectedContato.id, etiquetaId);
-    } else {
-      await addEtiquetaToContato(selectedContato.id, etiquetaId);
-    }
-    
-    await loadContatos(pagination.page);
-    setActionLoading(key, false);
+    if (!hasEtiqueta && !confirm('Aplicar etiqueta? Se houver automação ativa, suas mensagens serão programadas.')) return;
+    setActionLoading(key, true);
+    try {
+      if (hasEtiqueta) {
+        const res = await removeEtiquetaFromContato(selectedContato.id, etiquetaId);
+        if (!res.success) alert(res.error || 'Erro ao remover etiqueta.');
+      } else {
+        const res = await addEtiquetaToContato(selectedContato.id, etiquetaId);
+        if (!res.success || res.aviso) alert(res.error || res.aviso);
+      }
+      await loadContatos(pagination.page);
+    } finally { setActionLoading(key, false); }
   };
 
   const handleToggleCategoria = async (categoriaId: number) => {

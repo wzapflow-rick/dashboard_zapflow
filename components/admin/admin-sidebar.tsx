@@ -13,12 +13,7 @@ import {
   Menu,
   X,
   Target,
-  Users,
-  KanbanSquare,
-  Tag,
   MessageSquare,
-  ListTodo,
-  History,
   Settings,
   HelpCircle,
   Activity,
@@ -58,8 +53,7 @@ const comercialMenu: MenuGroup = {
   items: [
     { href: '/admin/comercial', label: 'Resumo comercial', icon: Target },
     { href: '/admin/afiliados', label: 'Afiliados', icon: Link2 },
-    { href: '/admin/remarketing', label: 'Funil', icon: KanbanSquare },
-    { href: '/admin/remarketing/contatos', label: 'Leads', icon: Users },
+    { href: '/admin/remarketing', label: 'CRM', icon: MessageSquare },
     { href: '/admin/captacao', label: 'Captação de Leads', icon: Radar },
     { href: '/admin/demo', label: 'Demo de Cardápio', icon: UtensilsCrossed },
   ],
@@ -69,10 +63,6 @@ const automacaoMenu: MenuGroup = {
   label: 'Automação',
   icon: MessageSquare,
   items: [
-    { href: '/admin/remarketing/mensagens', label: 'Mensagens', icon: MessageSquare },
-    { href: '/admin/remarketing/etiquetas', label: 'Etiquetas', icon: Tag },
-    { href: '/admin/remarketing/fila', label: 'Fila', icon: ListTodo },
-    { href: '/admin/remarketing/historico', label: 'Histórico', icon: History },
     { href: '/admin/remarketing/config', label: 'Configurações', icon: Settings },
     { href: '/admin/remarketing/ajuda', label: 'Ajuda', icon: HelpCircle },
   ],
@@ -177,7 +167,8 @@ export default function AdminSidebar({ username }: AdminSidebarProps) {
                 {group.label}
               </p>
               {group.items.map((item) => {
-                const isActive = pathname === item.href;
+                const isActive = pathname === item.href || (item.href === '/admin/remarketing' &&
+                  pathname.startsWith('/admin/remarketing/') && !['/admin/remarketing/config','/admin/remarketing/ajuda'].includes(pathname));
                 return (
                   <Link
                     key={item.href}

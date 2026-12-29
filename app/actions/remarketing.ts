@@ -3,6 +3,8 @@
 import { requireAdminSession } from '@/lib/admin-session';
 
 import { pg } from '@/lib/postgres';
+import { aplicarEtiquetaCRM, cancelarEnviosEtiqueta, transacaoCRM } from '@/lib/crm-etiquetas';
+import type { FunilEstagio } from '@/lib/funil-config';
 import { despacharFila } from '@/lib/remarketing-dispatch';
 import {
   DESCRICAO_MOTIVO_BLOQUEIO,
@@ -126,6 +128,10 @@ export interface RemarketingContato {
   opt_out_em?: string | null;
   created_at: string;
   updated_at: string;
+  estagio?: FunilEstagio;
+  estagio_desde?: string | null;
+  automacao_pausada_em?: string | null;
+  atendimento_pendente_em?: string | null;
   // Joined
   etiquetas?: RemarketingEtiqueta[];
   categorias?: RemarketingCategoria[];
@@ -383,7 +389,11 @@ export async function updateEtiqueta(id: number, data: Partial<RemarketingEtique
 export async function deleteEtiqueta(id: number): Promise<{ success: boolean; error?: string }> {
   await requireAdminSession();
   try {
-    await pg.delete(REMARKETING_ETIQUETAS_TABLE, id);
+    await transacaoCRM(async client => {
+      await client.query('SELECT id FROM remarketing_etiquetas WHERE id=$1 FOR UPDATE', [id]);
+      await cancelarEnviosEtiqueta(client, id);
+      await client.query('DELETE FROM remarketing_etiquetas WHERE id=$1', [id]);
+    });
     return { success: true };
   } catch (error) {
     console.error('[Remarketing] Erro ao deletar etiqueta:', error);
@@ -526,7 +536,7 @@ export async function deleteCombinacao(id: number): Promise<{ success: boolean; 
 // CONTATOS
 // ============================================================
 
-export async function getContatos(page = 1, limit = 50, search = ''): Promise<{ 
+export async function getContatos(page = 1, limit = 50, search = '', filtro?: { etiquetaId?: number; estagio?: FunilEstagio; atendimento?: boolean }): Promise<{
   success: boolean; 
   contatos?: RemarketingContato[]; 
   pagination?: { page: number; limit: number; total: number; totalPages: number };
@@ -548,6 +558,17 @@ export async function getContatos(page = 1, limit = 50, search = ''): Promise<{
       params.push(`%${search}%`);
     }
     
+    if (filtro?.etiquetaId !== undefined) {
+      if (!Number.isSafeInteger(filtro.etiquetaId) || filtro.etiquetaId <= 0) return { success: false, error: 'Etiqueta inválida' };
+      params.push(filtro.etiquetaId);
+      whereClause += ` AND EXISTS (SELECT 1 FROM "${REMARKETING_CONTATOS_ETIQUETAS_TABLE}" ce WHERE ce.contato_id=c.id AND ce.etiqueta_id=$${params.length})`;
+    }
+    if (filtro?.estagio) {
+      params.push(filtro.estagio);
+      whereClause += ` AND c.estagio=$${params.length}`;
+    }
+    if (filtro?.atendimento) whereClause += ' AND c.atendimento_pendente_em IS NOT NULL';
+
     // Count total
     const countResult = await pg.raw<{ total: string }>(`
       SELECT COUNT(*) as total FROM "${REMARKETING_CONTATOS_TABLE}" c WHERE ${whereClause}
@@ -700,32 +721,28 @@ export async function deleteContato(id: number): Promise<{ success: boolean; err
   }
 }
 
-export async function addEtiquetaToContato(contatoId: number, etiquetaId: number): Promise<{ success: boolean; error?: string }> {
+export async function addEtiquetaToContato(contatoId: number, etiquetaId: number): Promise<{ success: boolean; error?: string; agendados?: number; aviso?: string }> {
   await requireAdminSession();
-  try {
-    await pg.raw(`
-      INSERT INTO "${REMARKETING_CONTATOS_ETIQUETAS_TABLE}" (contato_id, etiqueta_id, adicionado_em, origem)
-      VALUES ($1, $2, NOW(), 'manual')
-      ON CONFLICT (contato_id, etiqueta_id) DO NOTHING
-    `, [contatoId, etiquetaId]);
-    return { success: true };
-  } catch (error) {
-    console.error('[Remarketing] Erro ao adicionar etiqueta:', error);
-    return { success: false, error: 'Erro ao adicionar etiqueta' };
+  try { return { success: true, ...await aplicarEtiquetaCRM(contatoId, etiquetaId) }; }
+  catch (error) {
+    console.error('[CRM] aplicar etiqueta:', error);
+    return { success: false, error: 'Não foi possível aplicar a etiqueta. Nenhum disparo foi criado.' };
   }
 }
 
 export async function removeEtiquetaFromContato(contatoId: number, etiquetaId: number): Promise<{ success: boolean; error?: string }> {
   await requireAdminSession();
   try {
-    await pg.raw(`
-      DELETE FROM "${REMARKETING_CONTATOS_ETIQUETAS_TABLE}" 
-      WHERE contato_id = $1 AND etiqueta_id = $2
-    `, [contatoId, etiquetaId]);
+    await transacaoCRM(async client => {
+      await client.query('SELECT id FROM remarketing_contatos WHERE id=$1 FOR UPDATE', [contatoId]);
+      await client.query('SELECT id FROM remarketing_etiquetas WHERE id=$1 FOR UPDATE', [etiquetaId]);
+      await cancelarEnviosEtiqueta(client, etiquetaId, contatoId);
+      await client.query('DELETE FROM remarketing_contatos_etiquetas WHERE contato_id=$1 AND etiqueta_id=$2', [contatoId, etiquetaId]);
+    });
     return { success: true };
   } catch (error) {
-    console.error('[Remarketing] Erro ao remover etiqueta:', error);
-    return { success: false, error: 'Erro ao remover etiqueta' };
+    console.error('[CRM] remover etiqueta:', error);
+    return { success: false, error: 'Não foi possível remover a etiqueta.' };
   }
 }
 
