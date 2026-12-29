@@ -241,3 +241,41 @@
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+
+/* Decoration only: no layout shift, overlays never intercept touches. */
+.zf-holiday-menu .zf-holiday-banner::after,
+.zf-holiday-menu .zf-holiday-product::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    z-index: 2;
+    background-repeat: no-repeat;
+}
+.zf-holiday-menu .zf-holiday-banner::after {
+    inset: 0 0 auto;
+    height: 37px;
+    background-image: url('/images/seasonal/banner-lights.svg');
+    background-repeat: repeat-x;
+    background-position: center top;
+    background-size: 260px 37px;
+    opacity: .9;
+    animation: zf-holiday-glow 5.5s ease-in-out infinite alternate;
+}
+.zf-holiday-menu .zf-holiday-product::after {
+    top: -1px;
+    left: -1px;
+    width: 105px;
+    height: 65px;
+    background-image: url('/images/seasonal/product-lights.svg');
+    background-position: top left;
+    background-size: contain;
+    opacity: .87;
+}
+@media (prefers-reduced-motion: reduce) {
+    .zf-holiday-menu .zf-holiday-banner::after { animation: none; }
+}
+@keyframes zf-holiday-glow {
+    from { opacity: .73; }
+    to { opacity: .98; }
+}
