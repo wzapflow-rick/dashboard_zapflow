@@ -1,0 +1,43 @@
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import CRMPage from './page';
+import { getContatos, getEtiquetas, getMensagens, addEtiquetaToContato } from '@/app/actions/remarketing';
+import { getRegrasEtiqueta, salvarEtiquetaCRM } from '@/app/actions/crm';
+import { getInteracoesContato } from '@/app/actions/funil';
+jest.mock('@/app/actions/remarketing',()=>({getContatos:jest.fn(),getEtiquetas:jest.fn(),getMensagens:jest.fn(),addEtiquetaToContato:jest.fn(),removeEtiquetaFromContato:jest.fn()}));
+jest.mock('@/app/actions/crm',()=>({getRegrasEtiqueta:jest.fn(),salvarEtiquetaCRM:jest.fn()}));
+jest.mock('@/app/actions/funil',()=>({getInteracoesContato:jest.fn(),moverContatoEstagio:jest.fn(),concluirAtendimento:jest.fn(),retomarAutomacao:jest.fn()}));
+const contato={id:12,nome:'Pizzaria Teste',telefone:'5511980000000',estagio:'lead_morno',etiquetas:[]};
+const etiqueta={id:5,nome:'Interessados',cor:'#22c55e',ativo:true};
+beforeEach(()=>{
+  jest.resetAllMocks();
+  (getContatos as jest.Mock).mockResolvedValue({success:true,contatos:[contato],pagination:{page:1,total:1,totalPages:1}});
+  (getEtiquetas as jest.Mock).mockResolvedValue({success:true,etiquetas:[etiqueta]});
+  (getMensagens as jest.Mock).mockResolvedValue({success:true,mensagens:[{id:2,nome:'Boas-vindas',ativo:true}]});
+  (getRegrasEtiqueta as jest.Mock).mockResolvedValue({success:true,regras:[{etiqueta_id:5,ativo:true,passos:[{mensagem_id:2,horas:24,modo:'aprovacao'}]}]});
+  (getInteracoesContato as jest.Mock).mockResolvedValue({success:true,interacoes:[{id:8,direcao:'entrada',conteudo:'Gostaria de testar',created_at:'2026-12-28T18:00:00Z'}]});
+  (addEtiquetaToContato as jest.Mock).mockResolvedValue({success:true,agendados:1});
+  (salvarEtiquetaCRM as jest.Mock).mockResolvedValue({success:true,id:9});
+  window.confirm=jest.fn(()=>true);
+});
+test('CRM filters whole contact list by tag and displays conversation and schedules only on explicit tagging',async()=>{
+  render(<CRMPage/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Interessados'}));
+  await waitFor(()=>expect(getContatos).toHaveBeenCalledWith(1,50,'',{etiquetaId:5}));
+  fireEvent.click(await screen.findByRole('button',{name:/Pizzaria Teste/}));
+  expect(await screen.findByText('Gostaria de testar')).toBeInTheDocument();
+  expect(addEtiquetaToContato).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:/Etiquetar/}));
+  fireEvent.click(screen.getAllByRole('button',{name:'Interessados'}).at(-1)!);
+  await waitFor(()=>expect(addEtiquetaToContato).toHaveBeenCalledWith(12,5));
+});
+test('new tag plus opens simple editor and saves selected template as approval by default',async()=>{
+  render(<CRMPage/>);
+  await screen.findByRole('button',{name:/Pizzaria Teste/});
+  fireEvent.click(screen.getByRole('button',{name:'Etiqueta'}));
+  fireEvent.change(screen.getByLabelText('Nome'),{target:{value:'Voltar amanhã'}});
+  fireEvent.click(screen.getByRole('button',{name:'Adicionar mensagem'}));
+  fireEvent.change(screen.getByLabelText('Modelo 1'),{target:{value:'2'}});
+  fireEvent.click(screen.getByLabelText('Ativar'));
+  fireEvent.click(screen.getByRole('button',{name:'Salvar etiqueta'}));
+  await waitFor(()=>expect(salvarEtiquetaCRM).toHaveBeenCalledWith(expect.objectContaining({nome:'Voltar amanhã',automacaoAtiva:true,passos:[{mensagem_id:2,horas:24,modo:'aprovacao'}]})));
+});

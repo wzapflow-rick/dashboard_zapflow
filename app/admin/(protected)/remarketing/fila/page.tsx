@@ -11,10 +11,12 @@ import {
   processarFilaItem,
   type RemarketingFilaItem,
 } from '@/app/actions/remarketing';
+import { AprovacaoBox } from '@/components/admin/funil/aprovacao-box';
 import { cn } from '@/lib/utils';
 import { podeTentarEnvio, precisaRevisarEnvio } from '@/lib/remarketing-fila-estado';
 
 const STATUS_CONFIG = {
+  aguardando_aprovacao: { label: 'Aguardando aprovação', color: 'yellow', icon: Clock },
   pendente: { label: 'Pendente', color: 'yellow', icon: Clock },
   enviando: { label: 'Em envio / revisão', color: 'blue', icon: RefreshCw },
   enviado: { label: 'Enviado', color: 'green', icon: CheckCircle2 },
@@ -23,6 +25,7 @@ const STATUS_CONFIG = {
 };
 
 export default function FilaPage() {
+  const [aprovacoesAbertas, setAprovacoesAbertas] = useState(false);
   const [fila, setFila] = useState<RemarketingFilaItem[]>([]);
   const [pagination, setPagination] = useState({ page: 1, limit: 50, total: 0, totalPages: 0 });
   const { loading, loadError, run, invalidate } = useRemarketingRead();
@@ -128,6 +131,7 @@ export default function FilaPage() {
 
   return (
     <div className="space-y-6">
+      <details onToggle={e=>setAprovacoesAbertas(e.currentTarget.open)} className="rounded-xl border border-[#27272a] p-4 bg-[#111113]"><summary className="cursor-pointer text-white font-medium">Aprovar mensagens ({contagens.aguardando_aprovacao ?? 0})</summary><div className="pt-4">{aprovacoesAbertas && <AprovacaoBox onChanged={()=>loadFila(1)}/>}</div></details>
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
@@ -215,6 +219,7 @@ export default function FilaPage() {
           className="bg-[#111113] border border-[#27272a] rounded-xl px-4 py-2.5 text-white focus:outline-none focus:ring-2 focus:ring-orange-500/50 focus:border-orange-500"
         >
           <option value="">Todos os status</option>
+          <option value="aguardando_aprovacao">Aguardando aprovação</option>
           <option value="pendente">Pendente</option>
           <option value="enviando">Em envio / revisão</option>
           <option value="enviado">Enviado</option>

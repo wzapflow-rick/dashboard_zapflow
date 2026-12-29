@@ -369,7 +369,7 @@ export async function aprovarEnvio(filaId: number): Promise<{ success: boolean; 
   await requireAdminSession();
   try {
     const [contato] = await pg.raw<ContatoElegibilidade>(`
-      SELECT c.ativo, c.bloqueado, c.opt_out_em, c.consentimento_status, c.automacao_pausada_em
+      SELECT c.ativo, c.bloqueado, c.opt_out_em, c.consentimento_status, c.automacao_pausada_em, c.estagio, c.contato_inicial_em
       FROM "${REMARKETING_FILA_TABLE}" f
       JOIN "${REMARKETING_CONTATOS_TABLE}" c ON c.id = f.contato_id
       WHERE f.id = $1
@@ -379,11 +379,13 @@ export async function aprovarEnvio(filaId: number): Promise<{ success: boolean; 
       return { success: false, error: DESCRICAO_MOTIVO_BLOQUEIO[motivo] };
     }
 
-    await pg.raw(`
+    const aprovados = await pg.raw<{id: number}>(`
       UPDATE "${REMARKETING_FILA_TABLE}"
-      SET status = 'pendente', agendado_para = NOW()
-      WHERE id = $1 AND status = $2
+      SET status = 'pendente', agendado_para = GREATEST(agendado_para, NOW())
+      WHERE id = $1 AND status = $2 AND enviado_em IS NULL
+      RETURNING id
     `, [filaId, STATUS_AGUARDANDO_APROVACAO]);
+    if (!aprovados.length) return { success: false, error: 'Este envio não aguarda mais aprovação.' };
 
     await pg.create(REMARKETING_HISTORICO_TABLE, {
       tipo: 'funil_aprovado',
