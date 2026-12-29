@@ -5,6 +5,7 @@ import MenuClientWrapper from '@/components/menu/menu-client-wrapper';
 import MenuFilter from '@/components/menu/menu-filter';
 import type { Metadata } from 'next';
 import Image from 'next/image';
+import { isMenuHolidaySeason } from '@/lib/menu-holiday';
 
 export const dynamic = 'force-dynamic';
 
@@ -198,13 +199,13 @@ export default async function PublicMenuPage({
             proximaAberturaIso={proximaAbertura?.iso ?? null}
             proximaAberturaLabel={proximaAbertura?.label ?? null}
         >
-            <div className="min-h-screen bg-[#0a0a0a] pb-32">
+            <div className={`min-h-screen bg-[#0a0a0a] pb-32 ${isMenuHolidaySeason() ? 'zf-holiday-menu' : ''}`}>
                 {/* Header */}
                 <header>
                     {/* Banner com Logo sobreposta */}
                     <div className="relative">
                         {/* Banner Image */}
-                        <div className="h-44 sm:h-56 bg-[#1a1a1a] relative overflow-hidden">
+                        <div className="h-44 sm:h-56 bg-[#1a1a1a] relative overflow-hidden zf-holiday-banner">
                             {empresaBanner ? (
                                 <>
                                     <Image 

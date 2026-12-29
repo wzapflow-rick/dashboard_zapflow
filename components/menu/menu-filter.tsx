@@ -90,7 +90,7 @@ function ProductCard({ product, onClick }: { product: Product; onClick: () => vo
 
     return (
         <div
-            className={`relative bg-[#1a1a1a] rounded-2xl border p-3 flex gap-4 transition-all group ${
+            className={`relative bg-[#1a1a1a] rounded-2xl border p-3 flex gap-4 transition-all group zf-holiday-product ${
                 semEstoque ? 'border-[#2a2a2a]' :
                     isOferta ? 'zf-oferta-glow' : 'border-[#2a2a2a] hover:border-[#3a3a3a]'
             }`}
@@ -185,7 +185,7 @@ function CompositeCard({ product, onClick }: { product: CompositeProduct; onClic
 
     return (
         <div
-            className={`relative bg-[#1a1a1a] rounded-2xl border p-3 flex gap-4 transition-all group ${
+            className={`relative bg-[#1a1a1a] rounded-2xl border p-3 flex gap-4 transition-all group zf-holiday-product ${
                 semEstoque ? 'border-[#2a2a2a]' : 'border-orange-900/50 hover:border-orange-700/50'
             }`}
         >
