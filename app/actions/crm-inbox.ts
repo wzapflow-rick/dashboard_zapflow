@@ -5,7 +5,7 @@ import { getMensagens } from '@/app/actions/remarketing';
 import { getRegrasEtiqueta } from '@/app/actions/crm';
 import { concluirAtendimentoContato } from '@/lib/crm-interacoes';
 import { pg } from '@/lib/postgres';
-import { CRM_INSTANCE, aplicarRodapeOptOut, chaveTelefone, travarRemetente, buscarContatosDoRemetente } from '@/lib/crm-consentimento';
+import { CRM_INSTANCE, detectarOptOut, chaveTelefone, travarRemetente, buscarContatosDoRemetente } from '@/lib/crm-consentimento';
 import { transacaoCRM } from '@/lib/crm-etiquetas';
 import { directJid, telefoneJid, inboxConnection, inboxChats, inboxMessages, inboxEvo, verificarNumero, evoDate, type InboxChat } from '@/lib/crm-inbox-evolution';
 import { NOTE_CATEGORIES, type InboxLead, type InboxRow, type InboxNote, type NoteCategory, type ConversationMessage } from '@/lib/crm-inbox-types';
@@ -204,6 +204,15 @@ export async function enviarMensagemInbox(input:{leadId:number;jid:string;texto:
       const chats=await inboxChats();
       if(!chats.some(c=>c.jid===target||c.alias===target))throw new Error('Não foi possível confirmar essa conversa.');
     }
+    // A conversation may already have replies in Evolution even when its lead was
+    // imported afterwards or a webhook has not updated the local consent status.
+    // Use only provider-confirmed incoming messages, never client-supplied history.
+    const historico=pre.consentimento_status!=='concedido'
+      ? await inboxMessages(jid,1,50).then(r=>r.messages).catch(()=>null)
+      : null;
+    const entradas=historico?.filter(m=>!m.fromMe&&m.kind!=='outro'&&m.at!==null)??[];
+    const respostaRecebida=entradas.some(m=>!!m.text.trim()&&!detectarOptOut(m.text));
+    if(entradas.some(m=>detectarOptOut(m.text)))throw new Error('O número solicitou descadastro.');
     const claimed=await transacaoCRM(async client=>{
       await travarRemetente(client,phoneKey(pre.telefone),pre.remote_jid);
       const {rows:[c]}=await client.query<InboxLead&{contato_inicial_em:string|null}>(`SELECT * FROM remarketing_contatos WHERE id=$1 FOR UPDATE`,[leadId]);
@@ -213,9 +222,15 @@ export async function enviarMensagemInbox(input:{leadId:number;jid:string;texto:
       if(ids.some(x=>x.opt_out_em))throw new Error('O número solicitou descadastro.');
       const existing=await client.query('SELECT id FROM remarketing_interacoes WHERE contato_id=$1 AND instancia=\'crm_manual\' AND message_id=$2',[leadId,requestId]);
       if(existing.rows.length)throw new Error('Esta tentativa já foi registrada. Confira a conversa antes de repetir.');
-      const first=c.consentimento_status!=='concedido';
-      if(first&&c.contato_inicial_em)throw new Error('O primeiro contato já foi enviado. Aguarde resposta antes de nova abordagem.');
-      const conteudo=first?aplicarRodapeOptOut(texto,c.estagio):texto;
+      const pendente=c.consentimento_status!=='concedido';
+      // Preserve the limit on unsolicited approaches; allow a real conversation to
+      // continue without requiring the contact to reply again after every message.
+      if(pendente&&c.contato_inicial_em&&!respostaRecebida)
+        throw new Error('Aguarde uma resposta do contato antes de enviar outra abordagem.');
+      const first=pendente&&!c.contato_inicial_em;
+      // Manual, one-to-one chat sends exactly what the operator wrote. Automated
+      // campaigns still apply their own opt-out footer and eligibility rules.
+      const conteudo=texto;
       const result=await client.query<{id:string}>(`INSERT INTO remarketing_interacoes(contato_id,tipo,direcao,instancia,message_id,conteudo,dados,autor)
         VALUES($1,'envio_manual_pendente','saida','crm_manual',$2,$3,$4::jsonb,$5) ON CONFLICT DO NOTHING RETURNING id::text`,[leadId,requestId,conteudo,JSON.stringify({estado:'pendente',jid:target}),session.username]);
       if(!result.rows[0])throw new Error('Tentativa já registrada.');
