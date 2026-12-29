@@ -83,6 +83,7 @@ const menuGroups: MenuGroup[] = [overviewMenu, comercialMenu, automacaoMenu, sis
 export default function AdminSidebar({ username }: AdminSidebarProps) {
   const pathname = usePathname();
   const router = useRouter();
+  const compactCRM = pathname === '/admin/remarketing';
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
@@ -104,8 +105,8 @@ export default function AdminSidebar({ username }: AdminSidebarProps) {
   return (
     <>
       {/* Mobile Header */}
-      <header className="lg:hidden fixed top-0 left-0 right-0 h-16 bg-[#111113] border-b border-[#27272a]/50 z-50 flex items-center justify-between px-4">
-        <div className="flex items-center gap-3">
+      <header className={cn("lg:hidden fixed top-0 left-0 right-0 bg-[#111113] border-b border-[#27272a]/50 z-50 flex items-center justify-between",compactCRM?"h-12 px-3":"h-16 px-4")}>
+        {compactCRM?<div className="flex items-center gap-2 min-w-0"><MessageSquare className="size-5 text-emerald-400"/><h1 className="font-semibold text-white text-base">ZapFlash <span className="text-emerald-300">CRM</span></h1><span className="text-xs text-slate-400">Admin</span></div>:<div className="flex items-center gap-3">
           <div className="size-10 bg-gradient-to-br from-orange-500 to-orange-600 rounded-lg flex items-center justify-center text-white shadow-lg shadow-orange-500/20">
             <Bolt className="size-6" />
           </div>
@@ -116,14 +117,14 @@ export default function AdminSidebar({ username }: AdminSidebarProps) {
               <span>Admin</span>
             </div>
           </div>
-        </div>
+        </div>}
         <button
           type="button"
           aria-label={mobileMenuOpen ? "Fechar menu do Admin" : "Abrir menu do Admin"}
           aria-expanded={mobileMenuOpen}
           aria-controls="admin-sidebar"
           onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-          className="p-2 text-slate-400 hover:text-white transition-colors"
+          className="min-h-11 min-w-11 flex items-center justify-center text-slate-400 hover:text-white transition-colors"
         >
           {mobileMenuOpen ? <X className="size-6" /> : <Menu className="size-6" />}
         </button>
@@ -139,7 +140,8 @@ export default function AdminSidebar({ username }: AdminSidebarProps) {
 
       {/* Sidebar */}
       <aside id="admin-sidebar" className={cn(
-        "fixed bottom-0 left-0 top-16 w-64 lg:top-0 bg-gradient-to-b from-[#111113] to-[#09090b] border-r border-[#27272a]/50 flex flex-col z-50 transition-transform duration-300",
+        "fixed bottom-0 left-0 w-64 lg:top-0 bg-gradient-to-b from-[#111113] to-[#09090b] border-r border-[#27272a]/50 flex flex-col z-50 transition-transform duration-300",
+        compactCRM?"top-12":"top-16",
         "lg:visible lg:translate-x-0",
         mobileMenuOpen ? "visible translate-x-0" : "invisible -translate-x-full"
       )}>

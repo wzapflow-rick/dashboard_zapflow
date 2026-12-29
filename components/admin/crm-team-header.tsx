@@ -8,10 +8,10 @@ import Link from 'next/link';
 export function CrmTeamHeader({username}:{username:string}){
  const router=useRouter(),path=usePathname();const [open,setOpen]=useState(false);
  return <>
-  <header className="relative shrink-0 flex items-center justify-between gap-2 text-slate-300 px-1 py-1">
+  <header className="relative shrink-0 flex items-center justify-between gap-2 text-slate-300 px-3 py-0.5 lg:px-1 lg:py-1">
    <h1 className="min-w-0 flex items-center gap-2.5 text-white">
-    <span className="rounded-xl bg-emerald-400 text-[#09251b] size-10 flex items-center justify-center shrink-0"><MessageCircle className="size-5" strokeWidth={2.5}/></span>
-    <span className="leading-tight"><span className="block text-[18px] font-bold tracking-tight">ZapFlash <span className="text-emerald-300">CRM</span></span><span className="block text-[11px] text-slate-400 font-normal">Equipe de atendimento</span></span>
+    <span className="rounded-xl bg-emerald-400 text-[#09251b] size-8 lg:size-10 flex items-center justify-center shrink-0"><MessageCircle className="size-5" strokeWidth={2.5}/></span>
+    <span className="leading-tight"><span className="block text-base lg:text-[18px] font-bold tracking-tight">ZapFlash <span className="text-emerald-300">CRM</span></span><span className="hidden lg:block text-[11px] text-slate-400 font-normal">Equipe de atendimento</span></span>
    </h1>
    <nav aria-label="Equipe CRM" className="hidden lg:flex gap-2 items-center"><Link aria-current={path==='/crm/atendimento'?'page':undefined} className={`min-h-11 flex gap-2 items-center rounded-xl px-4 text-sm ${path==='/crm/atendimento'?'bg-emerald-400/15 text-emerald-200':'text-slate-300'}`} href="/crm/atendimento"><MessageCircle className="size-5"/> Conversas</Link><Link aria-current={path==='/crm/aprendizados'?'page':undefined} className={`min-h-11 flex gap-2 items-center rounded-xl px-4 text-sm ${path==='/crm/aprendizados'?'bg-emerald-400/15 text-emerald-200':'text-slate-300'}`} href="/crm/aprendizados"><NotebookPen className="size-5"/> Aprendizados</Link></nav>
    <button type="button" aria-label="Minha conta" aria-expanded={open} onClick={()=>setOpen(v=>!v)} className="min-h-11 px-2 rounded-xl flex items-center gap-1.5 text-slate-200 bg-[#1b2c24] border border-[#33483c]"><UserRound className="size-5"/><span className="hidden sm:inline text-sm max-w-28 truncate">{username}</span><ChevronDown className="size-4"/></button>
@@ -21,7 +21,7 @@ export function CrmTeamHeader({username}:{username:string}){
 }
 export function CrmTeamBottomNav(){
  const path=usePathname();
- return <nav aria-label="Navegação móvel da equipe" className="lg:hidden grid grid-cols-2 shrink-0 rounded-2xl border border-[#31443a] bg-[#17271e] p-1.5 gap-2">
-  {[{href:'/crm/atendimento',label:'Conversas',icon:MessageCircle},{href:'/crm/aprendizados',label:'Aprendizados',icon:NotebookPen}].map(({href,label,icon:Icon})=><Link key={href} href={href} aria-current={path===href?'page':undefined} className={`flex flex-col items-center justify-center gap-1 min-h-[50px] rounded-xl text-xs font-semibold ${path===href?'bg-[#284c39] text-emerald-200':'text-slate-300'}`}><Icon className="size-5"/>{label}</Link>)}
+ return <nav aria-label="Navegação móvel da equipe" className="lg:hidden grid grid-cols-2 shrink-0 border-t border-[#2b3834] bg-[#151c19] px-1 pt-0.5 pb-[max(.25rem,env(safe-area-inset-bottom))] gap-2">
+  {[{href:'/crm/atendimento',label:'Conversas',icon:MessageCircle},{href:'/crm/aprendizados',label:'Aprendizados',icon:NotebookPen}].map(({href,label,icon:Icon})=><Link key={href} href={href} aria-current={path===href?'page':undefined} className={`flex flex-col items-center justify-center gap-1 min-h-12 rounded-lg text-[11px] font-semibold ${path===href?'bg-[#284c39] text-emerald-200':'text-slate-300'}`}><Icon className="size-5"/>{label}</Link>)}
  </nav>
 }

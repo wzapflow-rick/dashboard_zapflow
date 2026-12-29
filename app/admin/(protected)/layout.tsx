@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation';
 import { getAdminSession } from '@/app/actions/admin-auth';
 import AdminSidebar from '@/components/admin/admin-sidebar';
+import AdminContent from '@/components/admin/admin-content';
 
 export default async function AdminProtectedLayout({
   children,
@@ -14,11 +15,11 @@ export default async function AdminProtectedLayout({
   }
 
   return (
-    <div className="min-h-screen bg-[#09090b]">
+    <div className="min-h-dvh bg-[#09090b]">
       <AdminSidebar username={session.username} />
-      <main className="min-h-screen px-4 pb-4 pt-20 lg:ml-64 lg:p-8">
+      <AdminContent>
         {children}
-      </main>
+      </AdminContent>
     </div>
   );
 }
