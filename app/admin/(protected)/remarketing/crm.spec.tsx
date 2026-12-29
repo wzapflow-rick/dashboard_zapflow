@@ -19,6 +19,13 @@ beforeEach(()=>{
  (adicionarProspecto as jest.Mock).mockResolvedValue({success:true,jid:row.jid,lead});
  Object.defineProperty(HTMLElement.prototype,'scrollHeight',{configurable:true,get:()=>0});
  window.confirm=jest.fn(()=>true);
+ HTMLElement.prototype.scrollIntoView=jest.fn();
+ (global.fetch as jest.Mock).mockImplementation(async (_url,options)=>{
+   const body=JSON.parse(options.body);
+   const result=body.op==='history'?await (getConversaInbox as jest.Mock)(body.jid,body.leadId,body.page):await (enviarMensagemInbox as jest.Mock)(body);
+   return {headers:{get:()=> 'application/json'},json:async()=>result};
+ });
+
 });
 afterEach(cleanup);
 test('Inbox opens live conversation and sends only after explicit operator action',async()=>{
@@ -111,4 +118,14 @@ test('partial failure still shows existing active tags, but blocks unconfirmed a
  expect(await screen.findByRole('button',{name:'Lead antigo'})).toBeDisabled();
  expect(screen.getByText(/As etiquetas foram carregadas, mas as automações não/)).toBeInTheDocument();
  expect(screen.queryByText(/Nenhuma etiqueta personalizada cadastrada/)).not.toBeInTheDocument();
+});
+
+test('mobile notes shortcut opens the contact record without sending',async()=>{
+ render(<InboxPage operator/>);
+ fireEvent.click(await screen.findByRole('button',{name:/Pizzaria Teste/}));
+ fireEvent.click(screen.getByRole('button',{name:'Mais opções'}));
+ fireEvent.click(screen.getByRole('button',{name:'Registrar aprendizado'}));
+ expect(screen.getByRole('textbox',{name:'Nota interna'})).toBeInTheDocument();
+ expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
+ expect(enviarMensagemInbox).not.toHaveBeenCalled();
 });
