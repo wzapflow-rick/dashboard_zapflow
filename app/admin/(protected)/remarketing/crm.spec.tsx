@@ -1,19 +1,21 @@
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import InboxPage from '@/components/admin/crm-inbox';
-import {getInbox,getConversaInbox,getEtiquetasInbox,getNotasInbox,adicionarNotaInbox,enviarMensagemInbox,salvarConversaComoLead,adicionarProspecto} from '@/app/actions/crm-inbox';
-jest.mock('@/app/actions/crm-inbox',()=>({getInbox:jest.fn(),getConversaInbox:jest.fn(),getEtiquetasInbox:jest.fn(),getNotasInbox:jest.fn(),adicionarNotaInbox:jest.fn(),enviarMensagemInbox:jest.fn(),salvarConversaComoLead:jest.fn(),adicionarProspecto:jest.fn(),getLeadInbox:jest.fn(),aplicarEtiquetaInbox:jest.fn(),removerEtiquetaInbox:jest.fn(),concluirAtendimentoInbox:jest.fn(),getMidiaInbox:jest.fn()}));
+import {getInbox,getConversaInbox,getEtiquetasInbox,getNotasInbox,adicionarNotaInbox,enviarMensagemInbox,salvarConversaComoLead,adicionarProspecto,atribuirResponsavelInbox,salvarRetornoInbox} from '@/app/actions/crm-inbox';
+jest.mock('@/app/actions/crm-inbox',()=>({getInbox:jest.fn(),getConversaInbox:jest.fn(),getEtiquetasInbox:jest.fn(),getNotasInbox:jest.fn(),adicionarNotaInbox:jest.fn(),enviarMensagemInbox:jest.fn(),salvarConversaComoLead:jest.fn(),adicionarProspecto:jest.fn(),getLeadInbox:jest.fn(),aplicarEtiquetaInbox:jest.fn(),removerEtiquetaInbox:jest.fn(),concluirAtendimentoInbox:jest.fn(),getMidiaInbox:jest.fn(),atribuirResponsavelInbox:jest.fn(),salvarRetornoInbox:jest.fn()}));
 jest.mock('@/app/actions/funil',()=>({moverContatoEstagio:jest.fn(),retomarAutomacao:jest.fn()}));
 jest.mock('@/app/actions/crm',()=>({salvarEtiquetaCRM:jest.fn()}));
 const lead={id:12,nome:'Pizzaria Teste',telefone:'5511980000000',estagio:'lead_morno',etiquetas:[],ativo:true,bloqueado:false,consentimento_status:'concedido',remote_jid:'5511980000000@s.whatsapp.net'};
 const row={jid:lead.remote_jid,nome:lead.nome,telefone:lead.telefone,preview:'Gostaria de testar',unread:1,lead,at:'2026-12-29T01:00:00Z'};
 beforeEach(()=>{
  jest.resetAllMocks();
- (getInbox as jest.Mock).mockResolvedValue({success:true,state:'open',rows:[row],total:1,pages:1});
+ (getInbox as jest.Mock).mockResolvedValue({success:true,state:'open',rows:[row],total:1,pages:1,team:[{key:'admin',nome:'Administrador'},{key:'operator:colega',nome:'colega'}],mine:'admin',counts:{unread:1,reply:1,due:0}});
  (getConversaInbox as jest.Mock).mockResolvedValue({success:true,messages:[{id:'1',jid:row.jid,fromMe:false,text:'Gostaria de testar',at:'2026-12-29T01:00:00Z',media:false}],hasMore:false});
  (getEtiquetasInbox as jest.Mock).mockResolvedValue({success:true,etiquetas:[],mensagens:[],regras:[]});
  (getNotasInbox as jest.Mock).mockResolvedValue({success:true,notas:[]});
  (adicionarNotaInbox as jest.Mock).mockResolvedValue({success:true});
  (enviarMensagemInbox as jest.Mock).mockResolvedValue({success:true,id:'2',status:'PENDING',texto:'Olá!'});
+ (atribuirResponsavelInbox as jest.Mock).mockResolvedValue({success:true,responsavel:{key:'operator:colega',nome:'colega'}});
+ (salvarRetornoInbox as jest.Mock).mockResolvedValue({success:true,retorno:{em:'2027-01-02T12:00:00Z',nota:'Mostrar demo'}});
  (adicionarProspecto as jest.Mock).mockResolvedValue({success:true,jid:row.jid,lead});
  Object.defineProperty(HTMLElement.prototype,'scrollHeight',{configurable:true,get:()=>0});
  window.confirm=jest.fn(()=>true);
@@ -49,4 +51,31 @@ test('new lead does not send message on registration',async()=>{
  fireEvent.click(screen.getByRole('button',{name:'Adicionar e abrir conversa'}));
  await waitFor(()=>expect(adicionarProspecto).toHaveBeenCalledWith({nome:'Pizzaria Teste',telefone:'11980000000'}));
  expect(enviarMensagemInbox).not.toHaveBeenCalled();
+});
+
+test('quick reply inserts editable content without sending',async()=>{
+ render(<InboxPage/>);fireEvent.click(await screen.findByRole('button',{name:/Pizzaria Teste/}));
+ fireEvent.click(screen.getByRole('button',{name:'Respostas rápidas'}));
+ fireEvent.click(screen.getByRole('button',{name:/Como funciona/}));
+ expect((screen.getByRole('textbox',{name:'Mensagem'}) as HTMLTextAreaElement).value).toContain('ZapFlash');
+ expect(enviarMensagemInbox).not.toHaveBeenCalled();
+});
+test('assignment and reminders are explicit internal actions',async()=>{
+ render(<InboxPage/>);fireEvent.click(await screen.findByRole('button',{name:/Pizzaria Teste/}));
+ fireEvent.click(screen.getByRole('button',{name:'Responsável pelo atendimento'}));
+ fireEvent.click(screen.getByRole('button',{name:'colega'}));
+ await waitFor(()=>expect(atribuirResponsavelInbox).toHaveBeenCalledWith(12,'operator:colega'));
+ fireEvent.click(screen.getByRole('button',{name:'Lembrete de retorno'}));
+ fireEvent.change(screen.getByLabelText('Motivo do retorno'),{target:{value:'Mostrar demo'}});
+ fireEvent.click(screen.getByRole('button',{name:'Salvar lembrete'}));
+ await waitFor(()=>expect(salvarRetornoInbox).toHaveBeenCalledWith(12,expect.any(String),'Mostrar demo'));
+ expect(enviarMensagemInbox).not.toHaveBeenCalled();
+});
+test('filters are applied to complete inbox on server',async()=>{
+ render(<InboxPage/>);await screen.findByText('Conectado');
+ fireEvent.click(screen.getByRole('button',{name:/A responder/}));
+ await waitFor(()=>expect(getInbox).toHaveBeenCalledWith(expect.objectContaining({filter:'reply'})));
+ fireEvent.click(screen.getByRole('button',{name:'Mais filtros'}));
+ fireEvent.change(screen.getByLabelText('Filtrar por responsável'),{target:{value:'operator:colega'}});
+ await waitFor(()=>expect(getInbox).toHaveBeenCalledWith(expect.objectContaining({responsavel:'operator:colega'})));
 });

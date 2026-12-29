@@ -9,6 +9,8 @@ import { CRM_INSTANCE, aplicarRodapeOptOut, chaveTelefone, travarRemetente, busc
 import { transacaoCRM } from '@/lib/crm-etiquetas';
 import { directJid, telefoneJid, inboxConnection, inboxChats, inboxMessages, inboxEvo, verificarNumero, evoDate, type InboxChat } from '@/lib/crm-inbox-evolution';
 import { NOTE_CATEGORIES, type InboxLead, type InboxRow, type InboxNote, type NoteCategory, type ConversationMessage } from '@/lib/crm-inbox-types';
+import { accessKey, listarResponsaveis, carregarAtendimento, registrarMetaAtendimento } from '@/lib/crm-atendimento-db';
+import { ASSIGN_EVENT, RETURN_EVENT, EMPTY_ATENDIMENTO, matchesAtendimento, type AtendimentoFilter } from '@/lib/crm-atendimento';
 import { avaliarRespostaEvolution } from '@/lib/whatsapp-jid';
 
 const SELECT_LEADS = `SELECT c.id,c.remote_jid,c.nome,c.telefone,c.estagio,c.ativo,c.bloqueado,c.consentimento_status,
@@ -23,9 +25,9 @@ function sameLead(lead:InboxLead, jid:string, alias?:string|null) {
   const phone=telefoneJid(jid)||telefoneJid(alias);
   return !!phone&&!!lead.telefone&&phoneKey(lead.telefone)===phoneKey(phone);
 }
-export async function getInbox(options:{search?:string;filter?:'all'|'leads'|'pending'|'unread';etiqueta?:number;page?:number}={}) {
-  await requireCrmAccess();
-  const [connection,chats,leads]=await Promise.allSettled([inboxConnection(),inboxChats(),pg.raw<InboxLead>(SELECT_LEADS+' ORDER BY c.ultima_interacao DESC NULLS LAST,c.id DESC')]);
+export async function getInbox(options:{search?:string;filter?:AtendimentoFilter;responsavel?:string;etiqueta?:number;page?:number}={}) {
+  const access=await requireCrmAccess();
+  const [connection,chats,leads,meta,team]=await Promise.allSettled([inboxConnection(),inboxChats(),pg.raw<InboxLead>(SELECT_LEADS+' ORDER BY c.ultima_interacao DESC NULLS LAST,c.id DESC'),carregarAtendimento(),listarResponsaveis(access)]);
   if(leads.status==='rejected')return {success:false as const,error:'Não foi possível carregar os contatos do CRM.'};
   const state=connection.status==='fulfilled'?connection.value:'unknown';
   const providerWarning=chats.status==='rejected'?'Não foi possível sincronizar as conversas do WhatsApp. Exibindo contatos cadastrados.':null;
@@ -47,13 +49,17 @@ export async function getInbox(options:{search?:string;filter?:'all'|'leads'|'pe
     chatJids.add(lead.remote_jid);
     rows.push({jid:lead.remote_jid,alias:null,nome:lead.nome,telefone:lead.telefone||telefoneJid(lead.remote_jid),preview:'',at:evoDate(lead.ultima_interacao),unread:0,fromMe:false,lead});
   }
+  const mine=accessKey(access), now=Date.now();
+  for(const row of rows) row.atendimento=(row.lead&&meta.status==='fulfilled'?meta.value.get(row.lead.id):undefined)??EMPTY_ATENDIMENTO;
+  const counts={unread:rows.filter(r=>r.unread>0).length,reply:rows.filter(r=>matchesAtendimento(r,'reply',mine,now)).length,due:rows.filter(r=>matchesAtendimento(r,'due',mine,now)).length};
   const filter=options.filter||'all', search=(options.search||'').trim().toLocaleLowerCase('pt-BR').slice(0,150);
-  const filtered=rows.filter(r=>(filter==='all'||filter==='leads'&&!!r.lead||filter==='pending'&&!!r.lead?.atendimento_pendente_em||filter==='unread'&&r.unread>0)&&
+  const filtered=rows.filter(r=>matchesAtendimento(r,filter,mine,now)&&
+    (!options.responsavel||r.atendimento?.responsavel?.key===options.responsavel)&&
     (!options.etiqueta||r.lead?.etiquetas.some(e=>e.id===options.etiqueta))&&
     (!search||[r.nome,r.telefone,r.preview].some(v=>v?.toLocaleLowerCase('pt-BR').includes(search))));
-  filtered.sort((a,b)=>String(b.at||'').localeCompare(String(a.at||'')));
+  filtered.sort((a,b)=>filter==='return'||filter==='due'?String(a.atendimento?.retorno?.em||'').localeCompare(String(b.atendimento?.retorno?.em||'')):String(b.at||'').localeCompare(String(a.at||'')));
   const page=Number.isSafeInteger(options.page)&&options.page!>0?Math.min(options.page!,10000):1;
-  return {success:true as const,state,providerWarning,rows:filtered.slice((page-1)*60,page*60),total:filtered.length,page,pages:Math.ceil(filtered.length/60)};
+  return {success:true as const,state,providerWarning,metaWarning:meta.status==='rejected'||team.status==='rejected'?'Não foi possível carregar os dados de atendimento.':null,team:team.status==='fulfilled'?team.value:[],mine,counts,rows:filtered.slice((page-1)*60,page*60),total:filtered.length,page,pages:Math.ceil(filtered.length/60)};
 }
 
 async function saveLead(jid:string,phone:string|null,nome:string|null):Promise<InboxLead> {
@@ -274,4 +280,27 @@ export async function removerEtiquetaInbox(leadId:number,tagId:number){
 export async function concluirAtendimentoInbox(id:number){
  const access=await requireCrmAccess();
  try{return await concluirAtendimentoContato(id,access.username)?{success:true as const}:{success:false as const,error:'Nenhum atendimento pendente.'};}catch{return {success:false as const,error:'Não foi possível concluir o atendimento.'}}
+}
+
+// Assignment and follow-up are internal CRM records only; no WhatsApp or scheduling side effects.
+export async function atribuirResponsavelInbox(leadId:number,key:string|null){
+ const access=await requireCrmAccess();
+ try {
+   const team=await listarResponsaveis(access);
+   const responsavel=key===null?null:team.find(r=>r.key===key);
+   if(key!==null&&!responsavel)return {success:false as const,error:'Responsável não está ativo na equipe.'};
+   await registrarMetaAtendimento(access,leadId,ASSIGN_EVENT,{responsavel:responsavel??null});
+   return {success:true as const,responsavel:responsavel??null};
+ }catch{return {success:false as const,error:'Não foi possível atribuir o responsável.'}}
+}
+export async function salvarRetornoInbox(leadId:number,em:string|null,nota=''){
+ const access=await requireCrmAccess();
+ try {
+   if(typeof nota!=='string'||nota.length>500)return {success:false as const,error:'A nota deve ter até 500 caracteres.'};
+   const date=typeof em==='string'?new Date(em):null;
+   if(em!==null&&(!date||!Number.isFinite(date.getTime())||date.getTime()<Date.now()-60000||date.getTime()>Date.now()+366*86400000))return {success:false as const,error:'Escolha data e hora futuras (até um ano).'};
+   const retorno=date?{em:date.toISOString(),nota:nota.trim()}:null;
+   await registrarMetaAtendimento(access,leadId,RETURN_EVENT,{retorno});
+   return {success:true as const,retorno};
+ }catch{return {success:false as const,error:'Não foi possível salvar o retorno.'}}
 }
