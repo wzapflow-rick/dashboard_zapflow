@@ -1,4 +1,5 @@
 'use client';
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { Tag, Plus, Pencil, Zap } from 'lucide-react';
 import { getEtiquetas, getMensagens, type RemarketingEtiqueta, type RemarketingMensagem } from '@/app/actions/remarketing';
@@ -20,6 +21,7 @@ export default function EtiquetasPage() {
   useEffect(()=>{queueMicrotask(load)},[]); // eslint-disable-line react-hooks/exhaustive-deps
   if(loadError)return <RemarketingLoadError title="Etiquetas" retry={load}/>;
   return <div className="space-y-4">
+    <Link href="/admin/remarketing/cadencias" className="inline-flex text-sm text-emerald-400 hover:underline">Automações de status existentes →</Link>
     <header className="flex justify-between gap-2 items-center"><div><h2 className="text-xl font-bold text-white">Etiquetas e automações</h2><p className="text-sm text-slate-400 mt-1">Organize contatos e programe mensagens com uma etiqueta.</p></div><button type="button" disabled={loading} onClick={()=>setEditor('nova')} className="flex shrink-0 items-center gap-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-lg px-3 py-2 text-sm text-white"><Plus className="size-5"/> Nova etiqueta</button></header>
     <div className="rounded-xl border border-[#29292d] bg-[#111113] divide-y divide-[#29292d]">
       {loading?<p className="p-10 text-center text-slate-400">Carregando etiquetas…</p>:!etiquetas.length?<p className="p-10 text-center text-slate-400">Nenhuma etiqueta cadastrada</p>:etiquetas.map(e=>{
