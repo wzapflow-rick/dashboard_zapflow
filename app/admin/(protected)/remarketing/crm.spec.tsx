@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import InboxPage from '@/components/admin/crm-inbox';
-import {getInbox,getConversaInbox,getEtiquetasInbox,getNotasInbox,adicionarNotaInbox,enviarMensagemInbox,salvarConversaComoLead,adicionarProspecto,atribuirResponsavelInbox,salvarRetornoInbox} from '@/app/actions/crm-inbox';
-jest.mock('@/app/actions/crm-inbox',()=>({getInbox:jest.fn(),getConversaInbox:jest.fn(),getEtiquetasInbox:jest.fn(),getNotasInbox:jest.fn(),adicionarNotaInbox:jest.fn(),enviarMensagemInbox:jest.fn(),salvarConversaComoLead:jest.fn(),adicionarProspecto:jest.fn(),getLeadInbox:jest.fn(),aplicarEtiquetaInbox:jest.fn(),removerEtiquetaInbox:jest.fn(),concluirAtendimentoInbox:jest.fn(),getMidiaInbox:jest.fn(),atribuirResponsavelInbox:jest.fn(),salvarRetornoInbox:jest.fn()}));
+import {getInbox,getConversaInbox,getEtiquetasInbox,getNotasInbox,adicionarNotaInbox,enviarMensagemInbox,salvarConversaComoLead,adicionarProspecto,atribuirResponsavelInbox,salvarRetornoInbox,alterarEstagioInbox,aplicarEtiquetaInbox,getLeadInbox} from '@/app/actions/crm-inbox';
+jest.mock('@/app/actions/crm-inbox',()=>({getInbox:jest.fn(),getConversaInbox:jest.fn(),getEtiquetasInbox:jest.fn(),getNotasInbox:jest.fn(),adicionarNotaInbox:jest.fn(),enviarMensagemInbox:jest.fn(),salvarConversaComoLead:jest.fn(),adicionarProspecto:jest.fn(),getLeadInbox:jest.fn(),aplicarEtiquetaInbox:jest.fn(),removerEtiquetaInbox:jest.fn(),concluirAtendimentoInbox:jest.fn(),getMidiaInbox:jest.fn(),atribuirResponsavelInbox:jest.fn(),salvarRetornoInbox:jest.fn(),alterarEstagioInbox:jest.fn()}));
 jest.mock('@/app/actions/funil',()=>({moverContatoEstagio:jest.fn(),retomarAutomacao:jest.fn()}));
 jest.mock('@/app/actions/crm',()=>({salvarEtiquetaCRM:jest.fn()}));
 const lead={id:12,nome:'Pizzaria Teste',telefone:'5511980000000',estagio:'lead_morno',etiquetas:[],ativo:true,bloqueado:false,consentimento_status:'concedido',remote_jid:'5511980000000@s.whatsapp.net'};
@@ -78,4 +78,37 @@ test('filters are applied to complete inbox on server',async()=>{
  fireEvent.click(screen.getByRole('button',{name:'Mais filtros'}));
  fireEvent.change(screen.getByLabelText('Filtrar por responsável'),{target:{value:'operator:colega'}});
  await waitFor(()=>expect(getInbox).toHaveBeenCalledWith(expect.objectContaining({responsavel:'operator:colega'})));
+});
+
+test('existing lead stages and custom tags are available to an operator without creating duplicates',async()=>{
+ (getEtiquetasInbox as jest.Mock).mockResolvedValue({success:true,etiquetas:[{id:7,nome:'VIP existente',cor:'#22c55e',ativo:true},{id:8,nome:'Etiqueta antiga',cor:'#64748b',ativo:false}],mensagens:[],regras:[],rulesAvailable:true,templatesAvailable:true});
+ (alterarEstagioInbox as jest.Mock).mockResolvedValue({success:true,alterado:true});
+ (getLeadInbox as jest.Mock).mockResolvedValue({success:true,lead:{...lead,estagio:'lead_quente'}});
+ render(<InboxPage operator/>);fireEvent.click(await screen.findByRole('button',{name:/Pizzaria Teste/}));
+ fireEvent.click(screen.getByRole('button',{name:'Classificar lead e etiquetas'}));
+ expect(await screen.findByRole('button',{name:'Lead frio'})).toBeEnabled();
+ expect(screen.getByRole('button',{name:'Lead morno'})).toHaveAttribute('aria-pressed','true');
+ expect(screen.getByRole('button',{name:'VIP existente'})).toBeEnabled();
+ expect(screen.getByRole('button',{name:/Etiqueta antiga/})).toBeDisabled();
+ fireEvent.click(screen.getByRole('button',{name:'Lead quente'}));
+ await waitFor(()=>expect(alterarEstagioInbox).toHaveBeenCalledWith(12,'lead_quente',true));
+ expect(aplicarEtiquetaInbox).not.toHaveBeenCalled();
+ expect(enviarMensagemInbox).not.toHaveBeenCalled();
+});
+test('failed catalog is not presented as no tags; stages remain available',async()=>{
+ (getEtiquetasInbox as jest.Mock).mockResolvedValue({success:false,error:'Não foi possível carregar as etiquetas cadastradas. Tente novamente.'});
+ render(<InboxPage/>);fireEvent.click(await screen.findByRole('button',{name:/Pizzaria Teste/}));
+ fireEvent.click(screen.getByRole('button',{name:'Classificar lead e etiquetas'}));
+ expect(await screen.findByText(/Não foi possível carregar as etiquetas cadastradas/)).toBeInTheDocument();
+ expect(screen.queryByText(/Nenhuma etiqueta personalizada cadastrada/)).not.toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'Criar etiqueta na ficha'})).not.toBeInTheDocument();
+ expect(screen.getByRole('button',{name:'Lead frio'})).toBeEnabled();
+});
+test('partial failure still shows existing active tags, but blocks unconfirmed automation',async()=>{
+ (getEtiquetasInbox as jest.Mock).mockResolvedValue({success:true,etiquetas:[{id:9,nome:'Lead antigo',cor:'#22c55e',ativo:true}],mensagens:[],regras:[],rulesAvailable:false,templatesAvailable:false});
+ render(<InboxPage/>);fireEvent.click(await screen.findByRole('button',{name:/Pizzaria Teste/}));
+ fireEvent.click(screen.getByRole('button',{name:'Classificar lead e etiquetas'}));
+ expect(await screen.findByRole('button',{name:'Lead antigo'})).toBeDisabled();
+ expect(screen.getByText(/As etiquetas foram carregadas, mas as automações não/)).toBeInTheDocument();
+ expect(screen.queryByText(/Nenhuma etiqueta personalizada cadastrada/)).not.toBeInTheDocument();
 });
