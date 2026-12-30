@@ -3,14 +3,16 @@ import { pg } from '@/lib/postgres';
 import { createAssinatura } from '@/lib/assinaturas';
 import { createQuotaTrialCompany, isOrderQuotaEnabled } from '@/lib/order-quota-enrollment';
 import { after } from 'next/server';
+import { sendTrialWelcomeMessage } from '@/lib/whatsapp';
 
+jest.mock('@/lib/whatsapp', () => ({ sendTrialWelcomeMessage: jest.fn() }));
 jest.mock('next/server', () => ({ after: jest.fn() }));
 jest.mock('next/headers', () => ({ cookies: jest.fn(async () => ({ set: jest.fn() })) }));
 jest.mock('@/lib/postgres', () => ({ pg: { list: jest.fn(), create: jest.fn() } }));
 jest.mock('@/lib/assinaturas', () => ({ createAssinatura: jest.fn() }));
 jest.mock('@/lib/order-quota-enrollment', () => ({ createQuotaTrialCompany: jest.fn(), isOrderQuotaEnabled: jest.fn() }));
 jest.mock('@/lib/session', () => ({ encrypt: jest.fn(async () => 'session-qa') }));
-jest.mock('@/lib/discord', () => ({ notifyNewCompany: jest.fn(), notifyError: jest.fn() }));
+jest.mock('@/lib/discord', () => ({ notifyNewCompany: jest.fn(async () => {}), notifyError: jest.fn() }));
 jest.mock('bcryptjs', () => ({ __esModule: true, default: { hash: jest.fn(async () => 'hash-qa') } }));
 
 const input = { nome: 'Loja QA', email: 'loja@example.invalid', telefone: '00123456789', password: 'teste-qa' };
@@ -54,4 +56,14 @@ test('modo de cotas permanece separado e não fabrica assinatura legada', async 
     if (previous === undefined) delete process.env.ZAPFLASH_QUOTA_PIX_ENABLED;
     else process.env.ZAPFLASH_QUOTA_PIX_ENABLED = previous;
   }
+});
+
+test('envio de boas-vindas rejeitado não invalida cadastro nem gera outra assinatura', async () => {
+  jest.mocked(sendTrialWelcomeMessage).mockResolvedValue(false);
+  expect(await createTrialAccount(input)).toMatchObject({ success: true, empresaId: 71 });
+  const callback = jest.mocked(after).mock.calls[0][0];
+  expect(typeof callback).toBe('function');
+  await (callback as () => Promise<void>)();
+  expect(sendTrialWelcomeMessage).toHaveBeenCalledWith(input.telefone, input.nome, input.email, false, 71);
+  expect(createAssinatura).toHaveBeenCalledTimes(1);
 });

@@ -614,7 +614,7 @@ export async function completeSignup(token: string, password: string) {
     try {
       const { sendWelcomeMessage } = await import('@/lib/whatsapp');
       const passwordHint = getSignupPasswordHint(password);
-      await sendWelcomeMessage(signup.telefone, signup.nome, signup.email, signup.plano, passwordHint);
+      await sendWelcomeMessage(signup.telefone, signup.nome, signup.email, signup.plano, passwordHint, empresaId);
     } catch (waError) {
       console.error('[Signup] Erro ao enviar WhatsApp de boas-vindas');
     }
