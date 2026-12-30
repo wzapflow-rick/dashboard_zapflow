@@ -125,7 +125,7 @@ export async function createTrialAccount(data: TrialAccountData) {
     // A senha nunca é enviada por WhatsApp; o usuário acabou de defini-la no cadastro.
     after(async () => {
       const welcomeTask = import('@/lib/whatsapp')
-        .then(({ sendTrialWelcomeMessage }) => sendTrialWelcomeMessage(telefone, nome, email, quotaTrial))
+        .then(({ sendTrialWelcomeMessage }) => sendTrialWelcomeMessage(telefone, nome, email, quotaTrial, empresaId))
         .catch((waError) => {
           console.error('[TrialSignup] Erro ao enviar WhatsApp de boas-vindas');
         });

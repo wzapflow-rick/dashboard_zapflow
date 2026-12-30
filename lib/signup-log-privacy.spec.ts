@@ -1,7 +1,7 @@
 import { logWebhook } from './webhook-logger';
 import { pg } from './postgres';
 
-jest.mock('./postgres', () => ({ pg: { query: jest.fn(async () => ({ rows: [{ existe: true }] })) } }));
+jest.mock('./postgres', () => ({ pg: { query: jest.fn(async () => ({ rows: [{ existe: true }] })), raw: jest.fn(async () => [{ empresa_id: 71 }]) } }));
 jest.mock('./order-tracking', () => ({ getTrackingPath: jest.fn() }));
 
 test.each([
@@ -50,16 +50,20 @@ test('boas-vindas exibem máscara fixa e os dois últimos caracteres, sem altera
     process.env.EVOLUTION_API_KEY = 'evolution-test-key';
     try {
         const fetchMock = jest.mocked(global.fetch);
-        const success = { ok: true, status: 200, text: async () => '{}' } as Response;
-        fetchMock.mockResolvedValueOnce(success).mockResolvedValueOnce(success);
+        const jid = '5511912345678@s.whatsapp.net';
+        const success = { ok: true, status: 200, json: async () => ({ key: { id: 'qa', fromMe: true, remoteJid: jid } }) } as Response;
+        const connected = { ok: true, status: 200, json: async () => ({ instance: { state: 'open' } }) } as Response;
+        const verified = { ok: true, status: 200, json: async () => [{ exists: true, jid }] } as Response;
+        fetchMock.mockResolvedValueOnce(connected).mockResolvedValueOnce(verified).mockResolvedValueOnce(success)
+            .mockResolvedValueOnce(connected).mockResolvedValueOnce(verified).mockResolvedValueOnce(success);
         let whatsapp!: typeof import('./whatsapp');
         jest.isolateModules(() => { whatsapp = require('./whatsapp'); });
         const { getSignupPasswordHint } = await import('./signup-password-hint');
         const password = 'outro-prefixo-privado7@';
         const email = 'cliente@example.invalid';
-        expect(await whatsapp.sendWelcomeMessage('11912345678', 'Cadastro QA', email, 'elite', getSignupPasswordHint(password))).toBe(true);
-        expect(await whatsapp.sendTrialWelcomeMessage('11912345678', 'Cadastro QA', email)).toBe(true);
-        const [paid, trial] = fetchMock.mock.calls.slice(-2).map(([, init]) => JSON.parse(init?.body as string).text);
+        expect(await whatsapp.sendWelcomeMessage('11912345678', 'Cadastro QA', email, 'elite', getSignupPasswordHint(password), 71)).toBe(true);
+        expect(await whatsapp.sendTrialWelcomeMessage('11912345678', 'Cadastro QA', email, false, 72)).toBe(true);
+        const [paid, trial] = fetchMock.mock.calls.filter(([url]) => String(url).includes('/message/sendText/')).slice(-2).map(([, init]) => JSON.parse(init?.body as string).text);
         expect(paid).toContain('Final da senha: ``` ******7@ ```');
         expect(paid).toContain('use a senha completa que você criou no cadastro');
         expect(paid).toContain(email);

@@ -121,7 +121,7 @@ test.each([
         [1, input.plano, 'authorized', expect.any(Number), paymentId, input.plano, expect.any(String), expect.any(String), digits, brand]);
     expect(fetchMock).toHaveBeenCalledTimes(paymentField === 'mp_subscription_id' ? 1 : 0);
     expect(sendWelcomeMessage).toHaveBeenCalledTimes(1);
-    expect(sendWelcomeMessage).toHaveBeenCalledWith(input.telefone, input.nome, input.email, input.plano, '******Q!');
+    expect(sendWelcomeMessage).toHaveBeenCalledWith(input.telefone, input.nome, input.email, input.plano, '******Q!', 1);
     expect(JSON.stringify(jest.mocked(sendWelcomeMessage).mock.calls)).not.toContain(password);
     expect(pg.create).toHaveBeenCalledWith('empresas', expect.objectContaining({ senha_hash: expect.not.stringContaining(password) }));
     expect(logText()).not.toContain(password);

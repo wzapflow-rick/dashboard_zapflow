@@ -1,5 +1,6 @@
 import { getOrderCreatedMessage, getOwnerNewOrderMessage, getStatusMessage, WhatsAppMessages } from '@/llm/messages';
 import { getTrackingPath } from '@/lib/order-tracking';
+import { sendSignupWelcome } from '@/lib/signup-welcome-delivery';
 import type { SignupPasswordHint } from '@/lib/signup-password-hint';
 
 const EVO_API_URL = process.env.EVOLUTION_API_URL || process.env.EVOLUTION_URL || 'https://evo.wzapflow.com.br';
@@ -404,7 +405,8 @@ export async function sendWelcomeMessage(
     nome: string,
     email: string,
     plano: string,
-    passwordHint: SignupPasswordHint | null
+    passwordHint: SignupPasswordHint | null,
+    empresaId: number
 ): Promise<boolean> {
     const planNames: Record<string, string> = {
         start: 'Start',
@@ -436,7 +438,7 @@ Qualquer dúvida, estamos por aqui para te ajudar 🤝
 Boas vendas!
 — Equipe ZapFlash`;
 
-    return sendWhatsAppMessage(phone, message);
+    return (await sendSignupWelcome(empresaId, 'paid', phone, message)).status === 'accepted';
 }
 
 /**
@@ -446,7 +448,8 @@ export async function sendTrialWelcomeMessage(
     phone: string,
     nome: string,
     email: string,
-    quotaTrial = false,
+    quotaTrial: boolean,
+    empresaId: number,
 ): Promise<boolean> {
     const message = quotaTrial ? `🎉 Bem-vindo ao ZapFlash, ${nome}!
 
@@ -479,7 +482,7 @@ Qualquer dúvida, estamos por aqui para te ajudar 🤝
 Boas vendas!
 — Equipe ZapFlash`;
 
-    return sendWhatsAppMessage(phone, message);
+    return (await sendSignupWelcome(empresaId, 'trial', phone, message)).status === 'accepted';
 }
 
 // ============================================================
