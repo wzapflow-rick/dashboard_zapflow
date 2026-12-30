@@ -27,8 +27,9 @@ interface Empresa {
   slug: string;
   url_slug?: string;
   email: string;
-  telefone: string;
-  whatsapp?: string;
+  telefone_loja?: string | null;
+  telefone?: string | null;
+  whatsapp?: string | null;
   status: string;
   plano: string;
   assinatura_plano?: string;
@@ -786,7 +787,7 @@ function EditEmpresaModal({ empresa, onClose, onSuccess }: { empresa: Empresa; o
     nome_fantasia: empresa.nome_fantasia || '',
     slug: empresa.slug || '',
     email: empresa.email || '',
-    telefone: empresa.telefone || empresa.whatsapp || '',
+    telefone: empresa.telefone_loja || empresa.telefone || empresa.whatsapp || '',
   });
 
   const handleBrandImageUpload = async (
